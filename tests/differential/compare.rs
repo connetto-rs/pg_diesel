@@ -1932,6 +1932,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             view.is_security_invoker().to_string(),
         );
         self.text(
+            format!("{subject} / check option"),
+            format!("{:?}", view.check_option()),
+        );
+        self.text(
             format!("{subject} / owner"),
             format!("{:?}", view.owner(self.database)?),
         );
