@@ -13,14 +13,16 @@ use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection,
     QueryDsl, RunQueryDsl,
     dsl::sql,
-    sql_types::{Bool, Oid},
+    sql_types::{Array, Bool, Oid, Text},
 };
 use sql_traits::{
     structs::{SequenceParameters, SequenceType},
     traits::SequenceOrigin,
 };
+use sqlparser::ast::Action;
 
 use crate::{
+    impls::string_to_action,
     schema::pg_catalog::{
         pg_attrdef::pg_attrdef, pg_depend::pg_depend, pg_namespace::pg_namespace,
         pg_sequence::pg_sequence,
@@ -51,6 +53,10 @@ struct SequenceRow {
     seqcache: i64,
     /// Whether the sequence restarts at its bound when it reaches the other.
     seqcycle: bool,
+    /// The stored name of the role owning the sequence.
+    owner_role: String,
+    /// The privileges the owning role's own `pg_class.relacl` entry holds.
+    owner_entry: Vec<String>,
 }
 
 /// The owning-column rows a read of `pg_depend` answers, one per sequence.
@@ -110,9 +116,17 @@ pub struct PgSequenceEntry {
     origin: SequenceOrigin,
     /// The values the sequence counts with, as `pg_sequence` records them.
     parameters: SequenceParameters,
+    /// The stored name of the role owning the sequence.
+    authorization: String,
+    /// The privileges the owning role's own `pg_class.relacl` entry holds.
+    authorization_privileges: Vec<Action>,
 }
 
 impl PgSequenceEntry {
+    /// The privileges `GRANT ALL` on a sequence hands over, the full set the
+    /// server materializes for it.
+    pub(crate) const ALL_PRIVILEGES: [&'static str; 3] = ["USAGE", "SELECT", "UPDATE"];
+
     /// Returns the name of the sequence.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -135,6 +149,19 @@ impl PgSequenceEntry {
     #[must_use]
     pub fn origin(&self) -> SequenceOrigin {
         self.origin
+    }
+
+    /// Returns the role owning the sequence.
+    #[must_use]
+    pub fn authorization(&self) -> &str {
+        &self.authorization
+    }
+
+    /// Returns the privileges the owning role's own entry holds, in the
+    /// order `GRANT ALL` lists them.
+    #[must_use]
+    pub fn authorization_privileges(&self) -> &[Action] {
+        &self.authorization_privileges
     }
 
     /// Returns the values the sequence counts with, as `pg_sequence`
@@ -176,12 +203,19 @@ impl PgSequenceEntry {
                     });
                     Self::origin_for(owned, draws)
                 });
+                let authorization_privileges = Self::ALL_PRIVILEGES
+                    .iter()
+                    .filter(|privilege| row.owner_entry.iter().any(|entry| entry == *privilege))
+                    .filter_map(|privilege| string_to_action(privilege))
+                    .collect();
                 Self {
                     oid: row.seqrelid,
                     name: row.relname,
                     schema: row.nspname,
                     owner,
                     origin,
+                    authorization: row.owner_role,
+                    authorization_privileges,
                     parameters: SequenceParameters::new(
                         Self::sequence_type(row.seqtypid),
                         row.seqincrement,
@@ -219,6 +253,14 @@ impl PgSequenceEntry {
         schemas: &[String],
         conn: &mut PgConnection,
     ) -> Result<Vec<SequenceRow>, diesel::result::Error> {
+        // `aclexplode` is a table function the DSL cannot place in a `FROM`,
+        // so the owner's entry is read through a fragment. `acldefault` stands
+        // for the ACL a sequence holds while `relacl` is `NULL`.
+        let owner_entry = sql::<Array<Text>>(
+            "ARRAY(SELECT entry.privilege_type \
+             FROM aclexplode(coalesce(pg_class.relacl, acldefault('s', pg_class.relowner))) AS entry \
+             WHERE entry.grantee = pg_class.relowner)",
+        );
         pg_sequence::table
             .inner_join(pg_class::table.on(pg_sequence::seqrelid.eq(pg_class::oid)))
             .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
@@ -234,6 +276,8 @@ impl PgSequenceEntry {
                 pg_sequence::seqmin,
                 pg_sequence::seqcache,
                 pg_sequence::seqcycle,
+                sql::<Text>("pg_get_userbyid(pg_class.relowner)::text"),
+                owner_entry,
             ))
             .load(conn)
     }

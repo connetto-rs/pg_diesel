@@ -958,6 +958,82 @@ async fn view_privileges() {
 }
 
 #[tokio::test]
+async fn sequence_privileges() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "sequence_privileges";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE ROLE mover;
+            CREATE SEQUENCE public.ticket_seq;
+            ALTER SEQUENCE public.ticket_seq OWNER TO mover;
+            CREATE SEQUENCE public.trimmed_seq;
+            ALTER SEQUENCE public.trimmed_seq OWNER TO mover;
+            REVOKE UPDATE ON SEQUENCE public.trimmed_seq FROM mover;
+            CREATE TABLE public.notes (id SERIAL PRIMARY KEY);
+            ALTER TABLE public.notes OWNER TO mover;
+            ",
+        )
+        .expect("the sequence fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("public")
+            .try_into()
+            .expect("the public schema loads");
+        let sequence = |name: &str| {
+            database
+                .sequences()
+                .find(|sequence| sequence.sequence_name() == name)
+                .unwrap_or_else(|| panic!("the sequence {name} is recorded"))
+        };
+        let held = |name: &str| {
+            SequenceLike::authorization_privileges(sequence(name))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        for name in ["ticket_seq", "trimmed_seq", "notes_id_seq"] {
+            assert_eq!(
+                SequenceLike::authorization(sequence(name)),
+                Some("mover"),
+                "{name} is owned by the role its owner change named on PostgreSQL {major}"
+            );
+        }
+        assert_eq!(
+            held("ticket_seq"),
+            ["USAGE", "SELECT", "UPDATE"],
+            "an untouched owner entry holds every privilege on PostgreSQL {major}"
+        );
+        assert_eq!(
+            held("notes_id_seq"),
+            ["USAGE", "SELECT", "UPDATE"],
+            "a table owner change hands its sequence's entry over on PostgreSQL {major}"
+        );
+        assert_eq!(
+            held("trimmed_seq"),
+            ["USAGE", "SELECT"],
+            "a revoke takes from the owner's entry on PostgreSQL {major}"
+        );
+
+        let trimmed = sequence("trimmed_seq")
+            .privileges(
+                database.role("mover").expect("the role is recorded"),
+                &database,
+            )
+            .expect("in database");
+        assert!(
+            trimmed.usage && trimmed.select && !trimmed.update,
+            "the owner holds what its own entry keeps on PostgreSQL {major}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn function_extension_membership() {
     for &major in COMPILED_MAJORS {
         let database_name = "function_extension_membership";

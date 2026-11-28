@@ -7,6 +7,7 @@ use sql_traits::{
         DatabaseLike, Metadata, SequenceLike, SequenceOrigin, SequenceOwner, TableLike, ViewLike,
     },
 };
+use sqlparser::ast::Action;
 
 use crate::{PgDieselDatabase, model_metadata::PgSequenceEntry};
 
@@ -94,5 +95,13 @@ impl SequenceLike for PgSequenceEntry {
 
     fn origin(&self) -> SequenceOrigin {
         PgSequenceEntry::origin(self)
+    }
+
+    fn authorization(&self) -> Option<&str> {
+        Some(PgSequenceEntry::authorization(self))
+    }
+
+    fn authorization_privileges(&self) -> impl Iterator<Item = &Action> {
+        PgSequenceEntry::authorization_privileges(self).iter()
     }
 }

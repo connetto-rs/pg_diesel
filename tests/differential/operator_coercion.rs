@@ -265,6 +265,13 @@ impl Catalog {
                     expression =
                         unary("COERCEVIAIO", "coerceformat", source_type, None, expression);
                 }
+                CoercionStep::AutomaticInOut { target: reader } => {
+                    binary_target = None;
+                    source_type = self.type_oid(reader);
+                    source_typmod = -1;
+                    expression =
+                        unary("COERCEVIAIO", "coerceformat", source_type, None, expression);
+                }
                 CoercionStep::Array { element } => {
                     binary_target = None;
                     let (array, _) = self.base(target, -1);
