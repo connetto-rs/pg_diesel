@@ -60,10 +60,6 @@ fn session_search_path(
 /// hands over, the full set the server materializes for it.
 const VIEW_ALL_PRIVILEGES: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "DELETE"];
 
-/// The privileges `GRANT ALL` on a sequence hands over, the full set the
-/// server materializes for it.
-const SEQUENCE_ALL_PRIVILEGES: [&str; 3] = ["USAGE", "SELECT", "UPDATE"];
-
 /// The full privilege set a `GRANT ALL` on a relation of kind `relkind`
 /// materializes on a server of `version`, empty when the kind is no relation
 /// the grant reaches.
@@ -71,7 +67,7 @@ fn all_privileges_for(relkind: &str, version: ServerVersion) -> &'static [&'stat
     match relkind {
         "r" | "p" => version.table_privileges(),
         "v" | "m" | "f" => &VIEW_ALL_PRIVILEGES,
-        "S" => &SEQUENCE_ALL_PRIVILEGES,
+        "S" => &PgSequenceEntry::ALL_PRIVILEGES,
         _ => &[],
     }
 }

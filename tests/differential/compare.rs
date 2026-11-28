@@ -2433,6 +2433,14 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             });
             self.text(format!("{subject} / owner"), format!("{owner:?}"));
             self.text(
+                format!("{subject} / authorization"),
+                format!("{:?}", sequence.authorization()),
+            );
+            self.text(
+                format!("{subject} / authorization privileges"),
+                set(sequence.authorization_privileges().map(ToString::to_string)),
+            );
+            self.text(
                 format!("{subject} / parameters"),
                 format!("{:?}", sequence.parameters()),
             );

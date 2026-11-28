@@ -221,6 +221,7 @@ fn assert_operands<DB: DatabaseLike>(
                 OperandType::Known { type_name, .. } => type_name.clone(),
                 OperandType::UntypedLiteral => target("pg_catalog", "unknown"),
                 OperandType::Unknown => panic!("a selected operand has a known type"),
+                OperandType::Sqlite { .. } => panic!("a PostgreSQL operand has no SQLite type"),
             }
         } else {
             declaration
