@@ -9,7 +9,7 @@ use sql_traits::{
     traits::{
         ArrayDimension, CharacterLengthUnit, ColumnCollation, DataTypeLike, Enumeration,
         EnumerationKind, EnumerationMember, IntervalFields, MapEntry, NamedColumnCollation,
-        StructureKind, StructuredField, VectorKind, VectorType,
+        StructureKind, StructuredField, TypeModifier, VectorKind, VectorType,
     },
     utils::scalar_family::ScalarFamily,
 };
@@ -31,6 +31,8 @@ pub struct PgDataType {
     base_type: Option<Box<PgDataType>>,
     /// The array dimensions the column declares.
     dimensions: Option<NonZeroU32>,
+    /// The modifier the catalog records, the element's for an array.
+    typmod: TypeModifier,
     /// The most characters a value of the type can hold.
     max_character_length: Option<u64>,
     /// The most bits a value of a bit-string type can hold.
@@ -105,6 +107,7 @@ impl PgDataType {
                 element: None,
                 base_type: Some(Box::new(base_type)),
                 dimensions: None,
+                typmod: type_modifier(typmod),
                 max_character_length: None,
                 max_bit_length: None,
                 numeric_precision: None,
@@ -132,6 +135,7 @@ impl PgDataType {
                 name,
                 element: Some(Box::new(element)),
                 dimensions,
+                typmod: type_modifier(typmod),
                 base_type: None,
                 max_character_length: None,
                 max_bit_length: None,
@@ -163,6 +167,16 @@ const VARHDRSZ: i32 = 4;
 /// The array dimensions a column declares, or `None` when it declares none.
 fn declared_dimensions(ndims: i32) -> Option<NonZeroU32> {
     u32::try_from(ndims).ok().and_then(NonZeroU32::new)
+}
+
+/// The modifier a catalog `typmod` records, `PostgreSQL` storing a negative
+/// value for none.
+fn type_modifier(typmod: i32) -> TypeModifier {
+    if typmod < 0 {
+        TypeModifier::Unmodified
+    } else {
+        TypeModifier::Modified(typmod)
+    }
 }
 
 /// The name of an array of `dimensions` elements, each of `element`.
@@ -256,6 +270,7 @@ fn scalar(
         element: None,
         base_type: None,
         dimensions: None,
+        typmod: type_modifier(typmod),
         max_character_length,
         max_bit_length: match pg_type.typname.as_str() {
             "bit" | "varbit" => u64::try_from(typmod).ok(),
@@ -487,6 +502,10 @@ impl DataTypeLike for PgDataType {
         self.interval_fields
     }
 
+    fn typmod(&self, _database: &Self::DB) -> Option<TypeModifier> {
+        Some(self.typmod)
+    }
+
     fn vector(&self, _database: &Self::DB) -> Option<VectorType> {
         self.vector
     }
@@ -713,6 +732,7 @@ mod tests {
             element: None,
             base_type: None,
             dimensions: None,
+            typmod: TypeModifier::Unmodified,
             max_character_length: None,
             max_bit_length: None,
             numeric_precision: None,

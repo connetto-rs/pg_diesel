@@ -1294,6 +1294,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             format!("{:?}", data_type.interval_fields(database)),
         );
         self.text(
+            format!("{subject} / typmod"),
+            format!("{:?}", data_type.typmod(database)),
+        );
+        self.text(
             format!("{subject} / array dimensions"),
             format!("{:?}", data_type.array_dimensions(database)),
         );
