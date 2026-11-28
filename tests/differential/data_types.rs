@@ -431,6 +431,75 @@ async fn lengths_and_units_preserve_declared_type_boundaries() {
 }
 
 #[tokio::test]
+async fn temporal_modifiers_tell_an_unspecified_precision_from_an_explicit_one() {
+    for &major in COMPILED_MAJORS {
+        use pg_diesel::sql_traits::traits::TypeModifier::{Modified, Unmodified};
+
+        let docker = reference_docker(major, "temporal_modifiers").await.unwrap();
+        let mut connection: PgConnection =
+            establish_connection(docker.port, "temporal_modifiers").unwrap();
+        connection
+            .batch_execute(
+                r"
+        CREATE DOMAIN span AS interval day to second(3);
+        CREATE DOMAIN short_span AS span;
+        CREATE TABLE temporal_values (
+            plain_timestamp timestamp,
+            explicit_timestamp timestamp(6),
+            instant timestamptz,
+            clock time(3),
+            zoned_clock timetz,
+            duration interval hour,
+            stamps timestamptz(3)[],
+            spans span,
+            short_spans short_span
+        );
+        ",
+            )
+            .unwrap();
+        let cache = CatalogCache::load(&mut connection).unwrap();
+        let database: PgDieselDatabase =
+            GenericDBBuilder::new("temporal_modifiers".to_owned(), PostgresDialect).into();
+        let row = declared_type(&mut connection, &cache, "temporal_values").unwrap();
+        let facts: Vec<_> = row
+            .structured_fields(&database)
+            .unwrap()
+            .map(|field| {
+                let data_type = field.data_type();
+                let nested = data_type
+                    .base_type(&database)
+                    .or_else(|| data_type.array_element(&database))
+                    .unwrap_or(data_type);
+                (
+                    field.name().unwrap(),
+                    data_type.typmod(&database).unwrap(),
+                    nested.typmod(&database).unwrap(),
+                    nested.fractional_seconds_precision(&database),
+                )
+            })
+            .collect();
+        // The range sits in the upper half and the precision in the lower,
+        // `0xffff` marking a precision left unspecified.
+        let hour = Modified((1024 << 16) | 0xffff);
+        let day_to_second = Modified((7176 << 16) | 3);
+        assert_eq!(
+            facts,
+            [
+                ("plain_timestamp", Unmodified, Unmodified, Some(6)),
+                ("explicit_timestamp", Modified(6), Modified(6), Some(6)),
+                ("instant", Unmodified, Unmodified, Some(6)),
+                ("clock", Modified(3), Modified(3), Some(3)),
+                ("zoned_clock", Unmodified, Unmodified, Some(6)),
+                ("duration", hour, hour, None),
+                ("stamps", Modified(3), Modified(3), Some(3)),
+                ("spans", Unmodified, day_to_second, Some(3)),
+                ("short_spans", Unmodified, day_to_second, Some(3)),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
 async fn arrays_preserve_declared_dimensions_and_domain_boundaries() {
     for &major in COMPILED_MAJORS {
         let docker = reference_docker(major, "array_dimensions").await.unwrap();

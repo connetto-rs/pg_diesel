@@ -4,5 +4,6 @@ CREATE TABLE t_col_interval (
     b interval year to month,
     c interval day to second NOT NULL,
     d interval day to second(3) DEFAULT '1 day',
-    e interval(3)
+    e interval(3),
+    f interval hour
 );
