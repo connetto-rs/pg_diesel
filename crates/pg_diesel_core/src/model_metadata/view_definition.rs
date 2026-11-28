@@ -1,5 +1,6 @@
 //! The relation kind a `pg_views` or `pg_matviews` row becomes.
 
+use sql_traits::structs::ViewCheckOption;
 use sqlparser::{
     ast::{Action, Query},
     dialect::PostgreSqlDialect,
@@ -27,6 +28,9 @@ pub struct PgViewDefinition {
     /// Whether the view runs with the rights of its reader, from its
     /// `pg_class.reloptions`.
     security_invoker: bool,
+    /// The check option of the view, from its `pg_class.reloptions`, which a
+    /// materialized view never carries.
+    check_option: Option<ViewCheckOption>,
     /// The relation-level privileges the owner's own `pg_class.relacl`
     /// entry holds.
     owner_privileges: Vec<Action>,
@@ -106,6 +110,21 @@ fn relation_option_is_set(options: &[String], name: &str) -> bool {
     })
 }
 
+/// Returns the check option `options` records, whose value `PostgreSQL`
+/// matches in any case.
+fn recorded_check_option(options: &[String]) -> Option<ViewCheckOption> {
+    options.iter().find_map(|entry| {
+        let value = entry.strip_prefix("check_option=")?;
+        if value.eq_ignore_ascii_case("local") {
+            Some(ViewCheckOption::Local)
+        } else if value.eq_ignore_ascii_case("cascaded") {
+            Some(ViewCheckOption::Cascaded)
+        } else {
+            None
+        }
+    })
+}
+
 impl PgViewDefinition {
     /// Reads a plain view from a `pg_catalog.pg_views` row, of which
     /// `pg_class` records `facts`.
@@ -128,6 +147,7 @@ impl PgViewDefinition {
             materialized: false,
             security_barrier: relation_option_is_set(&facts.options, "security_barrier"),
             security_invoker: relation_option_is_set(&facts.options, "security_invoker"),
+            check_option: recorded_check_option(&facts.options),
             owner_privileges: facts.owner_privileges,
             definition,
         })
@@ -154,6 +174,7 @@ impl PgViewDefinition {
             materialized: true,
             security_barrier: relation_option_is_set(&facts.options, "security_barrier"),
             security_invoker: relation_option_is_set(&facts.options, "security_invoker"),
+            check_option: None,
             owner_privileges: facts.owner_privileges,
             definition,
         })
@@ -199,6 +220,12 @@ impl PgViewDefinition {
     #[must_use]
     pub fn is_security_invoker(&self) -> bool {
         self.security_invoker
+    }
+
+    /// Returns the check option writes through the view are held to.
+    #[must_use]
+    pub fn check_option(&self) -> Option<ViewCheckOption> {
+        self.check_option
     }
 
     /// Returns the query defining the view.

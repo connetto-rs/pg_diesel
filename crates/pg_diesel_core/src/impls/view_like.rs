@@ -2,6 +2,7 @@
 
 use sql_traits::{
     errors::{LookupError, ObjectKind},
+    structs::ViewCheckOption,
     traits::{DatabaseLike, Metadata, ViewLike},
 };
 use sqlparser::ast::{Action, Query};
@@ -42,6 +43,10 @@ impl ViewLike for PgViewDefinition {
 
     fn is_security_barrier(&self) -> bool {
         PgViewDefinition::is_security_barrier(self)
+    }
+
+    fn check_option(&self) -> Option<ViewCheckOption> {
+        PgViewDefinition::check_option(self)
     }
 
     fn owner<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
