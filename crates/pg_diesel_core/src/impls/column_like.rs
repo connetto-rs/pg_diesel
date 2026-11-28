@@ -42,6 +42,40 @@ fn metadata<'db>(
 impl ColumnLike for PgColumn {
     type DB = PgDieselDatabase;
 
+    fn expression_bindings<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<Option<sql_traits::structs::ExpressionBindings<'db, Self::DB>>, LookupError> {
+        metadata(self, database)?;
+        let Some(catalog) = database.ingestion() else {
+            return Ok(None);
+        };
+        let model = self.model();
+        let Some(tree) =
+            catalog
+                .stored
+                .column(&model.table_schema, &model.table_name, &model.column_name)
+        else {
+            return Ok(None);
+        };
+        let Some(expression) = self
+            .generation_expression()
+            .or_else(|| self.default_expression())
+        else {
+            return Ok(None);
+        };
+        let mut bindings = sql_traits::structs::ExpressionBindings::new();
+        catalog.stored.bind(
+            expression,
+            tree,
+            sql_traits::traits::DataTypeLike::typmod(self.declared_type(), database)
+                .map(|modifier| modifier.value().unwrap_or(-1)),
+            database,
+            &mut bindings,
+        );
+        Ok(Some(bindings))
+    }
+
     fn column_name(&self) -> &str {
         self.column_name()
     }

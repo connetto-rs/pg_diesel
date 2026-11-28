@@ -1,6 +1,10 @@
 //! Metadata wrappers providing enriched information about database objects.
 
 pub(crate) mod catalog_identity;
+mod stored_expression;
+mod stored_node;
+mod stored_operations;
+pub(crate) use stored_expression::StoredExpressions;
 mod constraint_deferral;
 pub(crate) use constraint_deferral::decode_deferral;
 mod pg_cast_entry;

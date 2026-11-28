@@ -7,11 +7,12 @@ use pg_diesel::{
     PgDieselDatabase,
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_type::pg_type},
     sql_traits::{
-        structs::{CoercionStep, OperandEvidence, TargetName},
+        structs::{CastHandle, CatalogType, OperandEvidence, TargetName},
         traits::{CastLike, DatabaseLike, FunctionLike},
         utils::normalize_postgres_type,
     },
 };
+use sqlparser_expr_eval::{CoercionStep, Type as ExpressionType};
 
 use super::node_tree::Tree;
 
@@ -167,6 +168,22 @@ impl Catalog {
         self.spelling_oid(&name.to_string())
     }
 
+    /// Resolves an exact evaluator type identity.
+    fn identity_oid<Database: DatabaseLike>(
+        &self,
+        database: &Database,
+        identity: &ExpressionType<CatalogType>,
+    ) -> u32 {
+        match identity {
+            ExpressionType::Builtin(builtin) => builtin.oid(),
+            ExpressionType::Catalog(handle) => self.type_oid(
+                &handle
+                    .type_name(database)
+                    .expect("the catalog type identity must be loaded"),
+            ),
+        }
+    }
+
     /// Identifies a function by schema, name and input argument types.
     fn signature<DB: DatabaseLike>(&self, db: &DB, function: &DB::Function) -> Signature {
         let target = function.target_name();
@@ -220,10 +237,14 @@ impl Catalog {
     }
 
     /// Builds every wrapper from conversion evidence and source catalog facts.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Every coercion variant updates the same expression state"
+    )]
     fn convert<DB: DatabaseLike>(
         &self,
         db: &DB,
-        steps: &[CoercionStep<'_, DB>],
+        steps: &[CoercionStep<CastHandle<'_, DB>, CatalogType>],
         target: u32,
         mut expression: Expected,
         mut source_type: u32,
@@ -233,21 +254,22 @@ impl Catalog {
         for step in steps {
             match step {
                 CoercionStep::LiteralInput { type_name } => {
-                    source_type = self.type_oid(type_name);
+                    source_type = self.identity_oid(db, type_name);
                     source_typmod = -1;
                     expression = literal_input(source_type, &expression);
                 }
                 CoercionStep::DomainToBase { base } => {
                     source_typmod = self.base(source_type, source_typmod).1;
-                    source_type = self.type_oid(base);
+                    source_type = self.identity_oid(db, base);
                     binary_target = Some(source_type);
                 }
                 CoercionStep::Relabel(cast) => {
-                    source_type = self.type_oid(&cast.target_type(db));
+                    source_type = self.type_oid(&catalog_cast(db, cast).target_type(db));
                     source_typmod = -1;
                     binary_target = Some(source_type);
                 }
                 CoercionStep::Function(cast) | CoercionStep::LengthCoercion { cast, .. } => {
+                    let cast = catalog_cast(db, cast);
                     binary_target = None;
                     let typmod = if let CoercionStep::LengthCoercion { typmod, .. } = step {
                         *typmod
@@ -260,14 +282,14 @@ impl Catalog {
                 }
                 CoercionStep::InOut(cast) => {
                     binary_target = None;
-                    source_type = self.type_oid(&cast.target_type(db));
+                    source_type = self.type_oid(&catalog_cast(db, cast).target_type(db));
                     source_typmod = -1;
                     expression =
                         unary("COERCEVIAIO", "coerceformat", source_type, None, expression);
                 }
                 CoercionStep::AutomaticInOut { target: reader } => {
                     binary_target = None;
-                    source_type = self.type_oid(reader);
+                    source_type = self.identity_oid(db, reader);
                     source_typmod = -1;
                     expression =
                         unary("COERCEVIAIO", "coerceformat", source_type, None, expression);
@@ -275,9 +297,13 @@ impl Catalog {
                 CoercionStep::Array { element } => {
                     binary_target = None;
                     let (array, _) = self.base(target, -1);
+                    assert_eq!(
+                        self.identity_oid(db, &element.target),
+                        self.types[&array].element
+                    );
                     expression = self.array_expression(
                         db,
-                        element,
+                        &element.steps,
                         array,
                         source_type,
                         source_typmod,
@@ -312,7 +338,11 @@ impl Catalog {
                 }
                 CoercionStep::DomainCheck { domain } => {
                     binary_target = None;
-                    source_type = self.type_oid(domain);
+                    source_type = self.type_oid(
+                        &domain
+                            .type_name(db)
+                            .expect("the domain identity must be loaded"),
+                    );
                     source_typmod = -1;
                     expression = unary(
                         "COERCETODOMAIN",
@@ -363,7 +393,7 @@ impl Catalog {
     fn array_expression<DB: DatabaseLike>(
         &self,
         db: &DB,
-        element: &[CoercionStep<'_, DB>],
+        element: &[CoercionStep<CastHandle<'_, DB>, CatalogType>],
         target: u32,
         source_type: u32,
         source_typmod: i32,
@@ -577,4 +607,16 @@ fn datum<const N: usize>(tree: &Tree) -> [u8; N] {
         *byte = value.parse::<i16>().unwrap().to_le_bytes()[0];
     }
     bytes
+}
+
+/// Resolves a coercion handle to the matching catalog row.
+fn catalog_cast<'database, Database: DatabaseLike>(
+    database: &'database Database,
+    handle: &CastHandle<'_, Database>,
+) -> &'database Database::Cast {
+    database
+        .casts()
+        .expect("the cast catalog must be loaded")
+        .find(|cast| CastHandle::new(*cast, database) == *handle)
+        .expect("the coercion must identify a catalog cast")
 }

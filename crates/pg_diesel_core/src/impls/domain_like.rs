@@ -19,6 +19,41 @@ impl Metadata for PgDomainEntry {
 impl DomainLike for PgDomainEntry {
     type DB = PgDieselDatabase;
 
+    fn expression_bindings<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<Option<sql_traits::structs::ExpressionBindings<'db, Self::DB>>, LookupError> {
+        database
+            .domain_metadata(self)
+            .ok_or_else(|| ObjectKind::Domain.not_in_database(self.name()))?;
+        let Some(catalog) = database.ingestion() else {
+            return Ok(None);
+        };
+        let Some((checks, default)) = catalog.stored.domain(self.schema(), self.name()) else {
+            return Ok(None);
+        };
+        if checks.len() != self.check_expressions().len() {
+            return Ok(None);
+        }
+        let mut bindings = sql_traits::structs::ExpressionBindings::new();
+        for (expression, tree) in self.check_expressions().iter().zip(checks) {
+            catalog
+                .stored
+                .bind(expression, tree, None, database, &mut bindings);
+        }
+        if let Some((expression, tree)) = self.default_expression().zip(default) {
+            catalog.stored.bind(
+                expression,
+                tree,
+                sql_traits::traits::DataTypeLike::typmod(self.data_type(), database)
+                    .map(|modifier| modifier.value().unwrap_or(-1)),
+                database,
+                &mut bindings,
+            );
+        }
+        Ok(Some(bindings))
+    }
+
     fn name(&self) -> &str {
         PgDomainEntry::name(self)
     }

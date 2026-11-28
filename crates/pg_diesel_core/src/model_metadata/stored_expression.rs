@@ -1,0 +1,280 @@
+//! Catalog identities captured in stored expressions.
+
+use std::collections::BTreeMap;
+
+use diesel::{
+    BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
+    dsl::sql,
+    sql_types::{Nullable, Text},
+};
+use sql_traits::structs::{CatalogType, ExpressionBindings, OperandType, TargetName};
+use sql_values::postgres::BuiltinType;
+use sqlparser::ast::Expr;
+use sqlparser_expr_eval::Type;
+
+use crate::{PgDieselDatabase, database::CatalogCache};
+
+use super::stored_node;
+/// A type's exact stored identity and array element.
+#[derive(Debug)]
+struct StoredType {
+    /// The namespace name.
+    schema: String,
+    /// The type name.
+    name: String,
+    /// The element OID, or zero.
+    element: u32,
+    /// The immediate domain base, or zero.
+    base: u32,
+    /// The domain's declared base modifier.
+    modifier: i32,
+}
+
+/// Stored expressions indexed by their owning catalog objects.
+#[derive(Debug, Default)]
+pub(crate) struct StoredExpressions {
+    /// Relation and domain OIDs indexed by namespace and name.
+    objects: BTreeMap<String, BTreeMap<String, u32>>,
+    /// Table checks indexed by relation OID and constraint name.
+    checks: BTreeMap<u32, BTreeMap<String, String>>,
+    /// Column defaults and generated expressions indexed by relation and name.
+    columns: BTreeMap<u32, BTreeMap<String, String>>,
+    /// Domain checks in constraint-name order.
+    domains: BTreeMap<u32, Vec<String>>,
+    /// Domain default expressions.
+    defaults: BTreeMap<u32, String>,
+    /// Stored type identities indexed by OID.
+    types: BTreeMap<u32, StoredType>,
+}
+
+impl StoredExpressions {
+    /// Loads stored nodes without resolving their printed names.
+    pub(crate) fn load(
+        connection: &mut PgConnection,
+        cache: &CatalogCache,
+    ) -> Result<Self, diesel::result::Error> {
+        use crate::{
+            schema::pg_catalog::{pg_attrdef::pg_attrdef, pg_type::pg_type},
+            shared::schema::pg_catalog::{pg_attribute, pg_class, pg_constraint},
+        };
+        let mut stored = Self::default();
+        for (oid, namespace, name) in pg_class::table
+            .select((pg_class::oid, pg_class::relnamespace, pg_class::relname))
+            .load::<(u32, u32, String)>(connection)?
+        {
+            if let Some(schema) = cache.namespace(namespace) {
+                stored
+                    .objects
+                    .entry(schema.to_owned())
+                    .or_default()
+                    .insert(name, oid);
+            }
+        }
+        for (oid, namespace, name, element, base, modifier, default) in pg_type::table
+            .select((
+                pg_type::oid,
+                pg_type::typnamespace,
+                pg_type::typname,
+                pg_type::typelem,
+                pg_type::typbasetype,
+                pg_type::typtypmod,
+                sql::<Nullable<Text>>("typdefaultbin::text"),
+            ))
+            .load::<(u32, u32, String, u32, u32, i32, Option<String>)>(connection)?
+        {
+            if let Some(schema) = cache.namespace(namespace) {
+                stored
+                    .objects
+                    .entry(schema.to_owned())
+                    .or_default()
+                    .entry(name.clone())
+                    .or_insert(oid);
+                stored.types.insert(
+                    oid,
+                    StoredType {
+                        schema: schema.to_owned(),
+                        name,
+                        element,
+                        base,
+                        modifier,
+                    },
+                );
+                if let Some(default) = default {
+                    stored.defaults.insert(oid, default);
+                }
+            }
+        }
+        for (relation, domain, name, tree) in pg_constraint::table
+            .filter(pg_constraint::contype.eq("c"))
+            .order(pg_constraint::conname)
+            .select((
+                pg_constraint::conrelid,
+                pg_constraint::contypid,
+                pg_constraint::conname,
+                pg_constraint::conbin,
+            ))
+            .load::<(u32, u32, String, Option<String>)>(connection)?
+        {
+            if let Some(tree) = tree {
+                if domain == 0 {
+                    stored
+                        .checks
+                        .entry(relation)
+                        .or_default()
+                        .insert(name, tree);
+                } else {
+                    stored.domains.entry(domain).or_default().push(tree);
+                }
+            }
+        }
+        for (relation, name, tree) in pg_attrdef::table
+            .inner_join(
+                pg_attribute::table.on(pg_attribute::attrelid
+                    .eq(pg_attrdef::adrelid)
+                    .and(pg_attribute::attnum.eq(pg_attrdef::adnum))),
+            )
+            .select((
+                pg_attrdef::adrelid,
+                pg_attribute::attname,
+                pg_attrdef::adbin,
+            ))
+            .load::<(u32, String, String)>(connection)?
+        {
+            stored
+                .columns
+                .entry(relation)
+                .or_default()
+                .insert(name, tree);
+        }
+        Ok(stored)
+    }
+
+    /// Finds a table check's stored node tree.
+    pub(crate) fn check(&self, schema: &str, table: &str, name: &str) -> Option<&str> {
+        self.checks
+            .get(self.objects.get(schema)?.get(table)?)?
+            .get(name)
+            .map(String::as_str)
+    }
+
+    /// Finds a column's stored node tree.
+    pub(crate) fn column(&self, schema: &str, table: &str, name: &str) -> Option<&str> {
+        self.columns
+            .get(self.objects.get(schema)?.get(table)?)?
+            .get(name)
+            .map(String::as_str)
+    }
+
+    /// Returns a domain's check trees and optional default.
+    pub(crate) fn domain(&self, schema: &str, name: &str) -> Option<(&[String], Option<&str>)> {
+        let oid = self.objects.get(schema)?.get(name)?;
+        Some((
+            self.domains.get(oid).map_or(&[], Vec::as_slice),
+            self.defaults.get(oid).map(String::as_str),
+        ))
+    }
+
+    /// Records an expression's exact stored operation selections.
+    pub(crate) fn bind<'database>(
+        &self,
+        expression: &Expr,
+        tree: &str,
+        modifier: Option<i32>,
+        database: &'database PgDieselDatabase,
+        bindings: &mut ExpressionBindings<'database, PgDieselDatabase>,
+    ) {
+        if let Ok(node) = stored_node::parse(tree)
+            && let Some(conversion) = super::stored_operations::bind_root(
+                self, expression, &node, database, bindings, modifier,
+            )
+        {
+            bindings.insert_root_conversion(expression, conversion);
+        }
+    }
+
+    /// Returns a domain's terminal base.
+    pub(super) fn domain_base(&self, mut oid: u32) -> Option<u32> {
+        let mut base = self.types.get(&oid)?.base;
+        if base == 0 {
+            return None;
+        }
+        while base != 0 {
+            oid = base;
+            base = self.types.get(&oid)?.base;
+        }
+        Some(oid)
+    }
+
+    /// Returns a domain's declared modifier.
+    pub(super) fn domain_modifier(&self, oid: u32) -> Option<i32> {
+        let stored = self.types.get(&oid)?;
+        (stored.base != 0).then_some(stored.modifier)
+    }
+
+    /// Compares printed cast syntax to an already selected catalog type.
+    pub(super) fn written_type_matches(
+        &self,
+        data_type: &sqlparser::ast::DataType,
+        oid: u32,
+    ) -> bool {
+        if let Some(builtin) = sqlparser_expr_eval::builtin_type(data_type) {
+            return builtin.oid() == oid;
+        }
+        let sqlparser::ast::DataType::Custom(name, _) = data_type else {
+            return false;
+        };
+        let Some(stored) = self.types.get(&oid) else {
+            return false;
+        };
+        let mut parts = name.0.iter().rev();
+        let matches = |part: &sqlparser::ast::ObjectNamePart, expected: &str| {
+            part.as_ident().is_some_and(|ident| {
+                sql_traits::utils::identifier_resolution::stored_identifier(
+                    &ident.value,
+                    ident.quote_style.is_some(),
+                ) == expected
+            })
+        };
+        parts.next().is_some_and(|part| matches(part, &stored.name))
+            && parts
+                .next()
+                .is_none_or(|part| matches(part, &stored.schema))
+            && parts.next().is_none()
+    }
+
+    /// The evaluator identity of a stored type.
+    pub(super) fn identity(&self, oid: u32, modifier: i32) -> Option<Type<CatalogType>> {
+        let stored = self.types.get(&oid)?;
+        if stored.schema == "pg_catalog"
+            && let Some(builtin) = BuiltinType::from_oid(oid)
+        {
+            return builtin.with_typmod(modifier).map(Type::Builtin);
+        }
+        if stored.element != 0 {
+            return match self.identity(stored.element, modifier)? {
+                Type::Catalog(element) => Some(Type::Catalog(element.array())),
+                Type::Builtin(_) => None,
+            };
+        }
+        Some(Type::Catalog(CatalogType::new(
+            &TargetName::new(&stored.name, true).with_schema(&stored.schema, true),
+        )))
+    }
+
+    /// The element identity of a stored array type.
+    pub(super) fn element_identity(&self, oid: u32, modifier: i32) -> Option<Type<CatalogType>> {
+        self.identity(self.types.get(&oid)?.element, modifier)
+    }
+
+    /// The catalog spelling and modifier of a stored type.
+    pub(super) fn operand(&self, oid: u32, modifier: i32) -> OperandType<'static> {
+        self.types
+            .get(&oid)
+            .map_or(OperandType::Unknown, |stored| OperandType::Known {
+                type_name: TargetName::new(&stored.name, true)
+                    .with_schema(&stored.schema, true)
+                    .into_owned(),
+                typmod: (modifier >= 0).then_some(modifier),
+            })
+    }
+}

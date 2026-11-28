@@ -5,7 +5,7 @@ use std::sync::Arc;
 use diesel::{PgConnection, RunQueryDsl, SelectableHelper};
 use sql_traits::{
     structs::TargetName,
-    traits::{CastContext, CastLike, CastMethod, Metadata},
+    traits::{CastContext, CastLike, CastMethod, CatalogOrigin, Metadata},
 };
 
 use crate::{PgDieselDatabase, models::PgCast};
@@ -18,6 +18,10 @@ use super::{
 /// A cast resolved by catalog type and function OIDs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PgCastEntry {
+    /// The cast's catalog OID.
+    oid: u32,
+    /// Whether both type OIDs belong to the system catalog.
+    system_types: bool,
     /// The qualified source type stored in `pg_type`.
     source: Arc<CatalogIdentity>,
     /// The qualified target type stored in `pg_type`.
@@ -31,6 +35,12 @@ pub struct PgCastEntry {
 }
 
 impl PgCastEntry {
+    /// Returns the cast's catalog OID.
+    #[must_use]
+    pub const fn oid(&self) -> u32 {
+        self.oid
+    }
+
     /// Loads casts with their stored type identities and exact loaded functions.
     ///
     /// # Errors
@@ -69,6 +79,9 @@ impl PgCastEntry {
                     }
                 };
                 Ok(Self {
+                    oid: model.oid,
+                    system_types: (1..16384).contains(&model.castsource)
+                        && (1..16384).contains(&model.casttarget),
                     source: objects
                         .type_identity(model.castsource)
                         .ok_or(diesel::result::Error::NotFound)?,
@@ -94,6 +107,18 @@ impl Metadata for PgCastEntry {
 
 impl CastLike for PgCastEntry {
     type DB = PgDieselDatabase;
+
+    fn origin(&self, _database: &Self::DB) -> CatalogOrigin {
+        if (1..16384).contains(&self.oid)
+            && self.system_types
+            && self.source.schema.as_ref() == "pg_catalog"
+            && self.target.schema.as_ref() == "pg_catalog"
+        {
+            CatalogOrigin::Builtin
+        } else {
+            CatalogOrigin::Declared
+        }
+    }
 
     fn source_type<'db>(&'db self, _database: &'db Self::DB) -> TargetName<'db> {
         self.source.target()
