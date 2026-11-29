@@ -9,6 +9,7 @@ CREATE TABLE t_drawn (
     reset int8 DEFAULT setval('t_drawn_b', 1),
     constant regclass DEFAULT 't_drawn_a'::regclass,
     late_bound int8 DEFAULT nextval('t_drawn_a'::text),
+    computed int8 DEFAULT nextval(to_regclass('t_drawn_a')),
     numbered serial,
     identity int8 GENERATED ALWAYS AS IDENTITY,
     plain int8
