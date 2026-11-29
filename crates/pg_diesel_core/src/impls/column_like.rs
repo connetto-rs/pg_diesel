@@ -132,6 +132,16 @@ impl ColumnLike for PgColumn {
         PgColumn::default_expression(self)
     }
 
+    fn drawn_sequences<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> impl Iterator<Item = &'db <Self::DB as DatabaseLike>::Sequence> + 'db {
+        database
+            .column_metadata(self)
+            .expect("Column must exist in database")
+            .drawn_sequences()
+    }
+
     fn generation_expression(&self) -> Option<&Expr> {
         PgColumn::generation_expression(self)
     }

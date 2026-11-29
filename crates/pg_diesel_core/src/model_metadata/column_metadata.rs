@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sql_traits::structs::metadata::ExpressionCalls;
 
 use crate::{
-    model_metadata::{PgFunction, PgTable},
+    model_metadata::{PgFunction, PgSequenceEntry, PgTable},
     models::PgDescription,
 };
 
@@ -24,10 +24,14 @@ pub struct ColumnMetadata {
     default_calls: ExpressionCalls<PgFunction>,
     /// The functions each call of the generation expression may reach.
     generation_calls: ExpressionCalls<PgFunction>,
+    /// The sequences the default expression calls `nextval` on, each once,
+    /// in the order the default first calls them.
+    drawn_sequences: Vec<Arc<PgSequenceEntry>>,
 }
 
 impl ColumnMetadata {
-    /// Creates a new `ColumnMetadata` instance, with no calls resolved.
+    /// Creates a new `ColumnMetadata` instance, with no calls resolved and
+    /// no sequence drawn from.
     #[must_use]
     pub fn new(
         table: Arc<PgTable>,
@@ -40,6 +44,7 @@ impl ColumnMetadata {
             collation_is_deterministic,
             default_calls: ExpressionCalls::default(),
             generation_calls: ExpressionCalls::default(),
+            drawn_sequences: Vec::new(),
         }
     }
 
@@ -55,6 +60,20 @@ impl ColumnMetadata {
         self.default_calls = default_calls;
         self.generation_calls = generation_calls;
         self
+    }
+
+    /// Sets the sequences the default expression calls `nextval` on, each
+    /// once, in the order the default first calls them.
+    #[must_use]
+    pub fn with_drawn_sequences(mut self, drawn_sequences: Vec<Arc<PgSequenceEntry>>) -> Self {
+        self.drawn_sequences = drawn_sequences;
+        self
+    }
+
+    /// Returns the sequences the default expression calls `nextval` on, each
+    /// once, in the order the default first calls them.
+    pub fn drawn_sequences(&self) -> impl Iterator<Item = &PgSequenceEntry> {
+        self.drawn_sequences.iter().map(AsRef::as_ref)
     }
 
     /// Returns the call record of the default expression.
