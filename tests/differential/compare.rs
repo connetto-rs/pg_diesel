@@ -1248,6 +1248,17 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             format!("{subject} / serial"),
             column.is_serial(database).to_string(),
         );
+        let drawn: Vec<String> = column
+            .drawn_sequences(database)
+            .map(|sequence| {
+                format!(
+                    "{}.{}",
+                    self.scope.schema(sequence.stored_sequence_schema()),
+                    sequence.stored_sequence_name()
+                )
+            })
+            .collect();
+        self.text(format!("{subject} / drawn sequences"), drawn.join(", "));
         self.text(
             format!("{subject} / collation"),
             format!("{:?}", column.collation(database)?),

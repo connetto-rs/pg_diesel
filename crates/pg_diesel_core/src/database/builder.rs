@@ -543,6 +543,11 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 super::type_facts::PgTypeCatalog::load(connection, &cache, &mut objects)?,
             )
         };
+        let sequences: Vec<Arc<PgSequenceEntry>> =
+            PgSequenceEntry::load_all(&table_schemas, connection)?
+                .into_iter()
+                .map(Arc::new)
+                .collect();
 
         let mut tables = Vec::new();
         let mut table_oids = value.tables.as_ref().map(|_| Vec::new());
@@ -592,7 +597,11 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                     .with_calls(
                         expression_calls(column.default_expression(), &functions, &search_path),
                         expression_calls(column.generation_expression(), &functions, &search_path),
-                    );
+                    )
+                    .with_drawn_sequences(PgSequenceEntry::drawn_by(
+                        column.default_expression(),
+                        &sequences,
+                    ));
                 generic_builder = generic_builder.add_column(Arc::clone(column), metadata);
             }
 
@@ -695,8 +704,8 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             generic_builder = generic_builder.add_materialized_view(view, ());
         }
 
-        for sequence in PgSequenceEntry::load_all(&table_schemas, connection)? {
-            generic_builder = generic_builder.add_sequence(Arc::new(sequence), ());
+        for sequence in sequences {
+            generic_builder = generic_builder.add_sequence(sequence, ());
         }
 
         for row in PgRuleEntry::load_filtered(&table_schemas, table_oids.as_deref(), connection)? {

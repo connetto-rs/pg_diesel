@@ -7,7 +7,11 @@
 //! `pg_attribute.attidentity`. A serial column is told by the normal
 //! `pg_depend` row from its `pg_attrdef` row on the sequence.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::ControlFlow,
+    sync::Arc,
+};
 
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection,
@@ -19,7 +23,10 @@ use sql_traits::{
     structs::{SequenceParameters, SequenceType},
     traits::SequenceOrigin,
 };
-use sqlparser::ast::Action;
+use sqlparser::ast::{
+    Action, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    ObjectNamePart, Value, ValueWithSpan, visit_expressions,
+};
 
 use crate::{
     impls::string_to_action,
@@ -57,6 +64,8 @@ struct SequenceRow {
     owner_role: String,
     /// The privileges the owning role's own `pg_class.relacl` entry holds.
     owner_entry: Vec<String>,
+    /// The text the reading session prints the sequence's `regclass` as.
+    regclass: String,
 }
 
 /// The owning-column rows a read of `pg_depend` answers, one per sequence.
@@ -120,6 +129,9 @@ pub struct PgSequenceEntry {
     authorization: String,
     /// The privileges the owning role's own `pg_class.relacl` entry holds.
     authorization_privileges: Vec<Action>,
+    /// The text the reading session prints the sequence's `regclass` as,
+    /// the spelling `pg_get_expr` gives a constant bound to the sequence.
+    regclass: String,
 }
 
 impl PgSequenceEntry {
@@ -216,6 +228,7 @@ impl PgSequenceEntry {
                     origin,
                     authorization: row.owner_role,
                     authorization_privileges,
+                    regclass: row.regclass,
                     parameters: SequenceParameters::new(
                         Self::sequence_type(row.seqtypid),
                         row.seqincrement,
@@ -278,6 +291,7 @@ impl PgSequenceEntry {
                 pg_sequence::seqcycle,
                 sql::<Text>("pg_get_userbyid(pg_class.relowner)::text"),
                 owner_entry,
+                sql::<Text>("pg_class.oid::regclass::text"),
             ))
             .load(conn)
     }
@@ -366,6 +380,76 @@ impl PgSequenceEntry {
             .select((pg_depend::objid, pg_depend::refobjid))
             .load::<(u32, u32)>(conn)
             .map(|rows| rows.into_iter().collect())
+    }
+
+    /// Returns the sequences among `sequences` that `default` calls
+    /// `nextval` on, each once, in the order the default first calls them.
+    ///
+    /// `PostgreSQL` binds a `regclass` constant to its sequence by OID, and
+    /// `pg_get_expr` prints it the way the reading session prints that
+    /// sequence's `regclass`, so the printed text names the bound sequence
+    /// whatever it or its schema has been renamed to.
+    pub(crate) fn drawn_by(default: Option<&Expr>, sequences: &[Arc<Self>]) -> Vec<Arc<Self>> {
+        let mut drawn: Vec<Arc<Self>> = Vec::new();
+        if let Some(default) = default {
+            let _ = visit_expressions(default, |expression| {
+                if let Some(regclass) = Self::nextval_constant(expression)
+                    && let Some(sequence) = sequences
+                        .iter()
+                        .find(|sequence| sequence.regclass == regclass)
+                    && !drawn.iter().any(|held| Arc::ptr_eq(held, sequence))
+                {
+                    drawn.push(Arc::clone(sequence));
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        drawn
+    }
+
+    /// Returns the text of the `regclass` constant `expression` calls
+    /// `nextval` on, or `None` for any other expression.
+    ///
+    /// A name cast to `text` is resolved anew on every call, so
+    /// `pg_get_expr` prints it as a cast of the `text` constant, which binds
+    /// no sequence.
+    fn nextval_constant(expression: &Expr) -> Option<&str> {
+        let Expr::Function(Function {
+            name,
+            args: FunctionArguments::List(list),
+            ..
+        }) = expression
+        else {
+            return None;
+        };
+        let calls_nextval = match name.0.as_slice() {
+            [ObjectNamePart::Identifier(function)] => function.value == "nextval",
+            [
+                ObjectNamePart::Identifier(schema),
+                ObjectNamePart::Identifier(function),
+            ] => schema.value == "pg_catalog" && function.value == "nextval",
+            _ => false,
+        };
+        if !calls_nextval {
+            return None;
+        }
+        let [
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Cast {
+                expr,
+                data_type: DataType::Regclass,
+                ..
+            })),
+        ] = list.args.as_slice()
+        else {
+            return None;
+        };
+        match expr.as_ref() {
+            Expr::Value(ValueWithSpan {
+                value: Value::SingleQuotedString(text),
+                ..
+            }) => Some(text.as_str()),
+            _ => None,
+        }
     }
 }
 

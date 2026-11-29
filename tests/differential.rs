@@ -22,6 +22,8 @@ mod compare;
 mod data_types;
 #[path = "differential/deparse.rs"]
 mod deparse;
+#[path = "differential/drawn_sequences.rs"]
+mod drawn_sequences;
 #[path = "differential/expected.rs"]
 mod expected;
 #[path = "differential/node_tree.rs"]
