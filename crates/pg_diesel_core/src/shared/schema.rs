@@ -405,6 +405,7 @@ pub(crate) mod pg_catalog {
     diesel::allow_tables_to_appear_in_same_query!(pg_class, pg_attrdef);
     diesel::allow_tables_to_appear_in_same_query!(pg_class, pg_depend);
     diesel::allow_tables_to_appear_in_same_query!(pg_class, pg_description);
+    diesel::allow_tables_to_appear_in_same_query!(pg_constraint, pg_description);
     diesel::allow_tables_to_appear_in_same_query!(pg_class, pg_namespace);
     diesel::allow_tables_to_appear_in_same_query!(pg_class, pg_proc);
     diesel::allow_tables_to_appear_in_same_query!(pg_class, pg_rewrite);

@@ -51,6 +51,8 @@ impl ReplicaIdentitySetting {
 pub struct TableMetadataDetails {
     /// The description of the table, if any.
     pub description: Option<PgDescription>,
+    /// The comment on each constraint of the table, by constraint name.
+    pub constraint_descriptions: HashMap<String, String>,
     /// The policies defined on the table.
     pub policies: Vec<Arc<PgPolicy>>,
     /// The tables this one inherits from through `INHERITS`.
@@ -72,6 +74,8 @@ pub struct TableMetadata {
     metadata: sql_traits::structs::TableMetadata<PgTable>,
     /// The description of the table, if any.
     description: Option<PgDescription>,
+    /// The comment on each constraint of the table, by constraint name.
+    constraint_descriptions: HashMap<String, String>,
     /// The policies defined on the table.
     policies: Vec<Arc<PgPolicy>>,
     /// The tables this one inherits from through `INHERITS`.
@@ -96,6 +100,7 @@ impl TableMetadata {
         Self {
             metadata,
             description: details.description,
+            constraint_descriptions: details.constraint_descriptions,
             policies: details.policies,
             parents: details.parents,
             partition_root: details.partition_root,
@@ -194,6 +199,12 @@ impl TableMetadata {
     #[must_use]
     pub fn description(&self) -> Option<&PgDescription> {
         self.description.as_ref()
+    }
+
+    /// Returns the comment on the constraint `name` of the table, if any.
+    #[must_use]
+    pub fn constraint_description(&self, name: &str) -> Option<&str> {
+        self.constraint_descriptions.get(name).map(String::as_str)
     }
 
     /// Returns an iterator over the policies of the table.

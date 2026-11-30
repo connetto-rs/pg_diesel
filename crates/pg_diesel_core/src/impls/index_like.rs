@@ -12,6 +12,7 @@ use sqlparser::ast::{Expr, IndexType};
 
 use crate::{
     PgDieselDatabase,
+    impls::table_like,
     model_metadata::{IndexMetadata, IndexedRelation, OnTable, PgColumn, PgIndexEntry},
 };
 
@@ -49,6 +50,21 @@ impl<On: IndexedRelation> IndexLike for PgIndexEntry<On> {
     ) -> Result<Option<Cow<'db, str>>, LookupError> {
         let _ = metadata(self, database)?;
         Ok(PgIndexEntry::constraint_name(self).map(Cow::Borrowed))
+    }
+
+    fn constraint_doc<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<Option<&'db str>, LookupError>
+    where
+        Self: 'db,
+    {
+        let relation = On::relation(metadata(self, database)?.relation());
+        let (Some(name), Relation::Table(table)) = (PgIndexEntry::constraint_name(self), relation)
+        else {
+            return Ok(None);
+        };
+        Ok(table_like::metadata(table, database)?.constraint_description(name))
     }
 
     fn expression<'db>(&'db self, database: &'db Self::DB) -> Result<&'db Expr, LookupError>

@@ -1212,6 +1212,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             format!("{subject} / not null constraint name"),
             format!("{:?}", column.not_null_constraint_name(database)?),
         );
+        self.text(
+            format!("{subject} / not null constraint comment"),
+            format!("{:?}", column.not_null_constraint_doc(database)?),
+        );
         if let Some(default) = column.default_expression() {
             let bound = bound_text(default, |call| {
                 column
@@ -1394,6 +1398,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                 format!("{:?}", check.constraint_name(database)?),
             );
             self.text(
+                format!("{check_subject} / constraint comment"),
+                format!("{:?}", check.constraint_doc(database)?),
+            );
+            self.text(
                 format!("{check_subject} / validated"),
                 check.is_validated(database)?.to_string(),
             );
@@ -1433,6 +1441,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             self.text(
                 format!("{key_subject} / constraint name"),
                 format!("{constraint_name:?}"),
+            );
+            self.text(
+                format!("{key_subject} / constraint comment"),
+                format!("{:?}", key.constraint_doc(database)?),
             );
             let referenced = key.referenced_table(database)?;
             let (schema, referenced_name) = self.table_name(referenced);
@@ -1494,6 +1506,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             self.text(
                 format!("{index_subject} / constraint name"),
                 format!("{constraint_name:?}"),
+            );
+            self.text(
+                format!("{index_subject} / constraint comment"),
+                format!("{:?}", index.constraint_doc(database)?),
             );
             self.text(
                 format!("{index_subject} / primary key"),
@@ -1582,6 +1598,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
         self.text(
             format!("{index_subject} / unique"),
             index.is_unique().to_string(),
+        );
+        self.text(
+            format!("{index_subject} / constraint comment"),
+            format!("{:?}", index.constraint_doc(database)?),
         );
         self.text(
             format!("{index_subject} / schema"),

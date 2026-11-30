@@ -22,7 +22,7 @@ impl Metadata for PgTable {
 }
 
 /// Returns the metadata `database` holds for `table`.
-fn metadata<'db>(
+pub(super) fn metadata<'db>(
     table: &PgTable,
     database: &'db PgDieselDatabase,
 ) -> Result<&'db TableMetadata, LookupError> {
