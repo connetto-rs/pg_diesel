@@ -14,6 +14,7 @@ use sqlparser::ast::{Expr, GeneratedExpressionMode};
 
 use crate::{
     PgDieselDatabase,
+    impls::table_like,
     model_metadata::{ColumnMetadata, PgColumn},
 };
 
@@ -126,6 +127,18 @@ impl ColumnLike for PgColumn {
     ) -> Result<Option<Cow<'db, str>>, LookupError> {
         metadata(self, database)?;
         Ok(PgColumn::not_null_constraint_name(self).map(Cow::Borrowed))
+    }
+
+    fn not_null_constraint_doc<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<Option<&'db str>, LookupError>
+    where
+        Self: 'db,
+    {
+        let table = table_like::metadata(metadata(self, database)?.table(), database)?;
+        Ok(PgColumn::not_null_constraint_name(self)
+            .and_then(|name| table.constraint_description(name)))
     }
 
     fn default_expression(&self) -> Option<&Expr> {

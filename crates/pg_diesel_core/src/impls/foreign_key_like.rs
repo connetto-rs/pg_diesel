@@ -8,7 +8,10 @@ use sql_traits::{
     traits::{DatabaseLike, ForeignKeyLike, Metadata, TableLike},
 };
 
-use crate::{PgDieselDatabase, database::KeyColumnUsageMetadata, model_metadata::PgForeignKey};
+use crate::{
+    PgDieselDatabase, database::KeyColumnUsageMetadata, impls::table_like,
+    model_metadata::PgForeignKey,
+};
 
 impl Metadata for PgForeignKey {
     type Meta = KeyColumnUsageMetadata;
@@ -40,6 +43,19 @@ impl ForeignKeyLike for PgForeignKey {
     ) -> Result<Option<Cow<'db, str>>, LookupError> {
         metadata(self, database)?;
         Ok(Some(Cow::Borrowed(self.model().constraint_name.as_str())))
+    }
+
+    fn constraint_doc<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<Option<&'db str>, LookupError>
+    where
+        Self: 'db,
+    {
+        Ok(
+            table_like::metadata(metadata(self, database)?.host_table(), database)?
+                .constraint_description(&self.model().constraint_name),
+        )
     }
 
     fn referenced_table_name(&self) -> TargetName<'_> {

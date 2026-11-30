@@ -8,7 +8,7 @@ use sql_traits::{
     traits::{CheckConstraintLike, DatabaseLike, Metadata},
 };
 
-use crate::{PgDieselDatabase, model_metadata::PgCheckConstraint};
+use crate::{PgDieselDatabase, impls::table_like, model_metadata::PgCheckConstraint};
 
 impl Metadata for PgCheckConstraint {
     type Meta = CheckMetadata<Self>;
@@ -77,6 +77,19 @@ impl CheckConstraintLike for PgCheckConstraint {
     ) -> Result<Option<Cow<'db, str>>, LookupError> {
         metadata(self, database)?;
         Ok(Some(Cow::Borrowed(self.name())))
+    }
+
+    fn constraint_doc<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<Option<&'db str>, LookupError>
+    where
+        Self: 'db,
+    {
+        Ok(
+            table_like::metadata(PgCheckConstraint::table(self), database)?
+                .constraint_description(self.name()),
+        )
     }
 
     fn is_validated(&self, _database: &Self::DB) -> Result<bool, LookupError> {

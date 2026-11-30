@@ -265,6 +265,7 @@ impl Table {
         let facts = cached_queries::table_facts(self, conn)?;
         let attributes = cached_queries::attributes(facts.oid, conn)?;
         let descriptions = cached_queries::descriptions(facts.oid, conn)?;
+        let constraint_descriptions = cached_queries::constraint_descriptions(facts.oid, conn)?;
         let serial_numbers = cached_queries::serial_attributes(facts.oid, conn)?;
         let not_null_names = cached_queries::not_null_constraint_names(facts.oid, conn)?;
 
@@ -437,6 +438,7 @@ impl Table {
                 description: descriptions
                     .into_iter()
                     .find(|description| description.objsubid == 0),
+                constraint_descriptions,
                 policies,
                 parents,
                 partition_root,

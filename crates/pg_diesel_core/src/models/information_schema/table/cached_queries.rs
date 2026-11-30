@@ -1,10 +1,12 @@
 //! Submodule defining the cached queries methods used in the [`Table`] struct.
 
+use std::collections::HashMap;
+
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods,
     OptionalExtension, PgConnection, QueryDsl, Queryable, RunQueryDsl, SelectableHelper,
     dsl::sql,
-    sql_types::{Bool, Nullable, Text},
+    sql_types::{Bool, Nullable, Oid, Text},
 };
 
 use crate::{
@@ -345,6 +347,28 @@ pub(crate) fn not_null_constraint_names(
                 .first()
                 .map(|attnum| (i32::from(*attnum), name))
         })
+        .collect())
+}
+
+/// Returns the comment `COMMENT ON CONSTRAINT` gave each constraint of the
+/// table with OID `table_oid`, by the name the constraint is recorded under,
+/// which `PostgreSQL` keeps unique within the table.
+pub(crate) fn constraint_descriptions(
+    table_oid: u32,
+    conn: &mut PgConnection,
+) -> Result<HashMap<String, String>, diesel::result::Error> {
+    use crate::{
+        schema::pg_catalog::pg_description::pg_description,
+        shared::schema::pg_catalog::pg_constraint,
+    };
+
+    Ok(pg_description::table
+        .inner_join(pg_constraint::table.on(pg_description::objoid.eq(pg_constraint::oid)))
+        .filter(pg_description::classoid.eq(sql::<Oid>("'pg_catalog.pg_constraint'::regclass")))
+        .filter(pg_constraint::conrelid.eq(table_oid))
+        .select((pg_constraint::conname, pg_description::description))
+        .load::<(String, String)>(conn)?
+        .into_iter()
         .collect())
 }
 
