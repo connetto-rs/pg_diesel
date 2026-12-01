@@ -332,21 +332,24 @@ impl Table {
                 generation_expression.zip(generation_storage),
             )));
         }
-        for check_constraint in PgCheckConstraint::load(table, facts.oid, conn)? {
+        for check_constraint in PgCheckConstraint::load(table, facts.oid, version, conn)? {
             sql_metadata.add_check_constraint(Arc::new(check_constraint));
         }
         for foreign_key in cached_queries::foreign_keys(self, conn)? {
             let (schema, name) = foreign_key.referenced_relation(conn)?;
-            let columns = cached_queries::referenced_column_names(
+            let constraint = cached_queries::foreign_key_constraint(
                 facts.oid,
                 &foreign_key.constraint_name,
+                version,
                 conn,
             )?;
             sql_metadata.add_foreign_key(Arc::new(PgForeignKey::new(
                 foreign_key,
                 schema,
                 name,
-                columns,
+                constraint.referenced_attnames,
+                constraint.validated,
+                constraint.enforced,
             )));
         }
         let mut constraints = index_constraints(facts.oid, conn)?

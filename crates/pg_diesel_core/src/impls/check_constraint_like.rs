@@ -96,6 +96,10 @@ impl CheckConstraintLike for PgCheckConstraint {
         Ok(PgCheckConstraint::is_validated(self))
     }
 
+    fn is_enforced(&self) -> bool {
+        PgCheckConstraint::is_enforced(self)
+    }
+
     fn no_inherit(&self) -> bool {
         PgCheckConstraint::no_inherit(self)
     }

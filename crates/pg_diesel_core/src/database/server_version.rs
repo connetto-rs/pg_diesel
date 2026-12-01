@@ -1,7 +1,12 @@
 //! Submodule providing [`ServerVersion`], the version of the server a catalog
 //! is read from.
 
-use diesel::{PgConnection, RunQueryDsl, dsl::sql, sql_types::Oid};
+use diesel::{
+    PgConnection, RunQueryDsl,
+    dsl::sql,
+    expression::SqlLiteral,
+    sql_types::{Bool, Oid},
+};
 
 /// The table privileges every supported `PostgreSQL` hands the owner of a
 /// table and folds into `GRANT ALL`, in the order the server lists them.
@@ -64,6 +69,17 @@ impl ServerVersion {
     /// `pg_index.indnullsnotdistinct`.
     pub(crate) fn records_nulls_not_distinct(self) -> bool {
         self.major() >= NULLS_NOT_DISTINCT_SINCE
+    }
+
+    /// Returns the selection of whether a `pg_constraint` row is enforced,
+    /// its `conenforced` on a server that records `NOT ENFORCED`, and `true`
+    /// before `PostgreSQL` 18, where every constraint is enforced.
+    pub(crate) fn constraint_enforced(self) -> SqlLiteral<Bool> {
+        sql::<Bool>(if self.major() >= 18 {
+            "conenforced"
+        } else {
+            "true"
+        })
     }
 }
 
