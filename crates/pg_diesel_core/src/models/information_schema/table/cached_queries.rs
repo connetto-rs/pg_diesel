@@ -411,8 +411,7 @@ pub(crate) fn foreign_key_constraint(
         .filter(pg_attribute::attnum.eq_any(&key))
         .select((pg_attribute::attnum, pg_attribute::attname))
         .load::<(i16, String)>(conn)?;
-    let referenced_attnames = key
-        .iter()
+    key.iter()
         .map(|number| {
             names
                 .iter_mut()
@@ -420,12 +419,12 @@ pub(crate) fn foreign_key_constraint(
                 .map(|(_, name)| std::mem::take(name))
                 .ok_or(diesel::result::Error::NotFound)
         })
-        .collect::<Result<_, _>>()?;
-    Ok(ForeignKeyConstraint {
-        referenced_attnames,
-        validated,
-        enforced,
-    })
+        .collect::<Result<_, _>>()
+        .map(|referenced_attnames| ForeignKeyConstraint {
+            referenced_attnames,
+            validated,
+            enforced,
+        })
 }
 
 /// Returns the policies associated with the table, ordered by name, the
