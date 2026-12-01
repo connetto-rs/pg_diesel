@@ -13,8 +13,8 @@ use sqlparser_expr_eval::{
     OperatorCoercions, QuantifiedCoercions, QuantifiedElements,
 };
 
-use super::{stored_expression::StoredExpressions, stored_node::Node};
-use crate::PgDieselDatabase;
+use super::stored_expression::StoredExpressions;
+use crate::{PgDieselDatabase, node_tree::Node};
 
 /// One stored input conversion.
 type Conversion<'database> = Coercion<CastHandle<'database, PgDieselDatabase>, CatalogType>;
@@ -685,7 +685,7 @@ fn boolean_inputs<'expression>(
 #[cfg(test)]
 mod tests {
     use super::integer_constant;
-    use crate::model_metadata::stored_node::parse;
+    use crate::node_tree::parse;
 
     /// Datum sign extension distinguishes the two machine byte orders.
     #[test]

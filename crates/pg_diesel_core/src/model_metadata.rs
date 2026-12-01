@@ -2,7 +2,6 @@
 
 pub(crate) mod catalog_identity;
 mod stored_expression;
-mod stored_node;
 mod stored_operations;
 pub(crate) use stored_expression::StoredExpressions;
 mod constraint_deferral;

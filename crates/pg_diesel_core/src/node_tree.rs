@@ -1,8 +1,8 @@
 //! Borrows the tokens written by `PostgreSQL`'s `nodeToString`.
 
 /// A stored expression value with borrowed scalar tokens.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Node<'text> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node<'text> {
     /// A tagged node with named fields.
     Record {
         /// The normalized node tag.
@@ -18,7 +18,8 @@ pub(super) enum Node<'text> {
 
 impl Node<'_> {
     /// Returns the normalized tag of a record.
-    pub(super) fn kind(&self) -> Option<&str> {
+    #[must_use]
+    pub fn kind(&self) -> Option<&str> {
         match self {
             Self::Record { kind, .. } => Some(kind),
             Self::List(_) | Self::Atom(_) => None,
@@ -26,7 +27,8 @@ impl Node<'_> {
     }
 
     /// Finds a record field by its unprefixed name.
-    pub(super) fn field(&self, name: &str) -> Option<&Self> {
+    #[must_use]
+    pub fn field(&self, name: &str) -> Option<&Self> {
         match self {
             Self::Record { fields, .. } => fields
                 .iter()
@@ -37,7 +39,8 @@ impl Node<'_> {
     }
 
     /// Returns the original scalar token.
-    pub(super) fn atom(&self) -> Option<&str> {
+    #[must_use]
+    pub fn atom(&self) -> Option<&str> {
         match self {
             Self::Atom(value) => Some(value),
             Self::Record { .. } | Self::List(_) => None,
@@ -45,18 +48,39 @@ impl Node<'_> {
     }
 
     /// Returns list elements, treating `<>` as an empty list.
-    pub(super) fn list(&self) -> Option<&[Self]> {
+    #[must_use]
+    pub fn list(&self) -> Option<&[Self]> {
         match self {
             Self::List(values) => Some(values),
             Self::Atom("<>") => Some(&[]),
             Self::Record { .. } | Self::Atom(_) => None,
         }
     }
+
+    /// Removes named fields from every record in the tree.
+    pub fn strip(&mut self, fields: &[&str]) {
+        match self {
+            Self::Record {
+                fields: own_fields, ..
+            } => {
+                own_fields.retain(|(name, _)| !fields.contains(name));
+                for (_, value) in own_fields {
+                    value.strip(fields);
+                }
+            }
+            Self::List(values) => {
+                for value in values {
+                    value.strip(fields);
+                }
+            }
+            Self::Atom(_) => {}
+        }
+    }
 }
 
 /// A malformed node serialization.
 #[derive(Debug, thiserror::Error)]
-enum ParseError {
+pub enum ParseError {
     /// A required syntactic element is absent.
     #[error("expected {0} in node tree")]
     Expected(&'static str),
@@ -202,15 +226,15 @@ fn current_tag(kind: &str) -> &str {
 /// # Errors
 ///
 /// Returns an error for malformed or trailing input.
-pub(super) fn parse(text: &str) -> Result<Node<'_>, String> {
+pub fn parse(text: &str) -> Result<Node<'_>, ParseError> {
     let mut reader = Reader {
         remaining: text,
         token: None,
     };
-    reader.advance().map_err(|error| error.to_string())?;
-    let node = reader.value().map_err(|error| error.to_string())?;
+    reader.advance()?;
+    let node = reader.value()?;
     if reader.token.is_some() {
-        return Err(ParseError::Expected("the end of the text").to_string());
+        return Err(ParseError::Expected("the end of the text"));
     }
     Ok(node)
 }
@@ -287,6 +311,26 @@ mod tests {
     fn normalizes_legacy_node_tags() {
         assert_eq!(parse("{CASE}").expect("node").kind(), Some("CASEEXPR"));
         assert_eq!(parse("{RTE}").expect("node").kind(), Some("RANGETBLENTRY"));
+    }
+
+    /// Stripping reaches nested records and preserves retained borrowed values.
+    #[test]
+    fn strips_nested_fields() {
+        let text = "{ROOT :location 1 :items ({CHILD :location 2 :value kept}) :datum 4 [ 1 2 ]}";
+        let mut tree = parse(text).expect("tree");
+        tree.strip(&["location"]);
+        assert_eq!(
+            tree,
+            parse("{ROOT :items ({CHILD :value kept}) :datum 4 [ 1 2 ]}").expect("tree")
+        );
+        let value = tree.field("items").and_then(Node::list).expect("items")[0]
+            .field("value")
+            .and_then(Node::atom)
+            .expect("value");
+        assert_eq!(
+            value.as_ptr(),
+            text[text.find("kept").expect("token")..].as_ptr()
+        );
     }
 
     /// Incomplete and mismatched structures are rejected.

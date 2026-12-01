@@ -12,11 +12,12 @@ use pg_diesel::{
     sqlparser::dialect::PostgreSqlDialect,
 };
 
+use pg_diesel_core::node_tree::{self, Node};
+
 use super::{
     COMPILED_MAJORS, PgConnection, PgDieselDatabaseBuilder, SimpleConnection,
     catalog::pg_class,
     establish_connection,
-    node_tree::{self, Tree},
     operator_coercion::Catalog,
     operator_fixtures::{SERVER_DDL, SHARED_DDL, catalog},
     reference_docker,
@@ -92,25 +93,24 @@ fn binary(name: &'static str, operator: &'static str, left: Operand, right: Oper
 }
 
 /// Reads a fixture view's stored query with the typed catalog schema.
-fn stored_query(connection: &mut PgConnection, name: &str) -> Tree {
-    let action: String = pg_rewrite::table
+fn stored_query(connection: &mut PgConnection, name: &str) -> String {
+    pg_rewrite::table
         .inner_join(pg_class::table.on(pg_class::oid.eq(pg_rewrite::ev_class)))
         .filter(pg_class::relname.eq(name))
         .filter(pg_rewrite::rulename.eq("_RETURN"))
         .select(pg_rewrite::ev_action)
         .first(connection)
-        .unwrap();
-    node_tree::parse(&action).unwrap()
+        .unwrap()
 }
 
 /// Returns one result expression of a stored view query.
-fn expression(query: &Tree, index: usize) -> &Tree {
-    let Tree::List(queries) = query else {
+fn expression<'tree, 'text>(query: &'tree Node<'text>, index: usize) -> &'tree Node<'text> {
+    let Node::List(queries) = query else {
         panic!("the rewrite action must contain queries");
     };
-    &queries[0].list("targetList").unwrap()[index]
+    queries[0].field("targetList").and_then(Node::list).unwrap()[index]
         .field("expr")
-        .unwrap()[0]
+        .unwrap()
 }
 
 /// Loads the live model under the connection's current search path.
@@ -143,7 +143,7 @@ fn selection_sql(case: &Case) -> String {
 }
 
 /// Preserves unknown literals inside null tests when recording source nodes.
-fn source_query(connection: &mut PgConnection, case: &Case) -> Tree {
+fn source_query(connection: &mut PgConnection, case: &Case) -> String {
     let right = case.right.expression;
     let projections = case.left.as_ref().map_or_else(
         || format!("({right}) IS NULL AS r"),
@@ -189,8 +189,8 @@ fn assert_operands<DB: DatabaseLike>(
     database: &DB,
     selected: &SelectedOperator<'_, DB>,
     case: &Case,
-    sources: &Tree,
-    operator: &Tree,
+    sources: &Node,
+    operator: &Node,
     catalog: &Catalog,
 ) {
     let evidence = selected.left().into_iter().chain([selected.right()]);
@@ -200,7 +200,7 @@ fn assert_operands<DB: DatabaseLike>(
         .left_type(database)
         .into_iter()
         .chain([selected.operator().right_type(database).unwrap()]);
-    let arguments = operator.list("args").unwrap();
+    let arguments = operator.field("args").and_then(Node::list).unwrap();
     assert_eq!(arguments.len(), if case.left.is_some() { 2 } else { 1 });
     for (index, ((evidence, input), declaration)) in
         evidence.zip(inputs).zip(declarations).enumerate()
@@ -228,7 +228,7 @@ fn assert_operands<DB: DatabaseLike>(
         };
         assert_target(evidence.target(), &expected);
         assert_eq!(evidence.is_polymorphic_binding(), polymorphic);
-        let source = &expression(sources, index).field("arg").unwrap()[0];
+        let source = expression(sources, index).field("arg").unwrap();
         catalog.assert_operand(database, evidence, source, &arguments[index]);
     }
 }
@@ -244,9 +244,11 @@ fn compare_case<DB: DatabaseLike>(
     eprintln!("operator case {}", case.name);
     connection.batch_execute(&selection_sql(case)).unwrap();
     let query = stored_query(connection, "selected");
+    let query = node_tree::parse(&query).unwrap();
     let operator = expression(&query, 0);
-    assert_eq!(operator.name(), Some("OPEXPR"));
+    assert_eq!(operator.kind(), Some("OPEXPR"));
     let sources = source_query(connection, case);
+    let sources = node_tree::parse(&sources).unwrap();
     let left = || case.left.as_ref().map(|operand| operand.data_type.clone());
     let OperatorResolution::Selected(selected) = live.resolve_operator(
         case.operator.clone(),
@@ -258,7 +260,12 @@ fn compare_case<DB: DatabaseLike>(
     };
     assert_eq!(
         selected.operator().oid(),
-        operator.atom("opno").unwrap().parse::<u32>().unwrap(),
+        operator
+            .field("opno")
+            .and_then(Node::atom)
+            .unwrap()
+            .parse::<u32>()
+            .unwrap(),
         "{}",
         case.name
     );
@@ -632,7 +639,11 @@ async fn unsupported_facts_stay_undetermined_for_valid_server_expressions() {
         for case in cases {
             connection.batch_execute(&selection_sql(&case)).unwrap();
             assert_eq!(
-                expression(&stored_query(&mut connection, "selected"), 0).name(),
+                expression(
+                    &node_tree::parse(&stored_query(&mut connection, "selected")).unwrap(),
+                    0
+                )
+                .kind(),
                 Some("OPEXPR")
             );
             assert_undetermined(&live, &case);

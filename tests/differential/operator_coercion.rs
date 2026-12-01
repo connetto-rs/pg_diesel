@@ -14,7 +14,7 @@ use pg_diesel::{
 };
 use sqlparser_expr_eval::{CoercionStep, Type as ExpressionType};
 
-use super::node_tree::Tree;
+use pg_diesel_core::node_tree::Node;
 
 #[derive(Debug)]
 struct Type {
@@ -40,12 +40,16 @@ pub(super) struct Catalog {
 }
 
 #[derive(Debug)]
-enum Expected {
-    Source(Tree),
+enum Expected<'text> {
+    Source(Node<'text>),
+    Composite {
+        source: Node<'text>,
+        target: u32,
+    },
     Node {
         name: &'static str,
         attributes: Vec<(&'static str, String)>,
-        children: Vec<(&'static str, bool, Vec<Expected>)>,
+        children: Vec<(&'static str, bool, Vec<Expected<'text>>)>,
     },
     Integer(i32),
     Boolean(bool),
@@ -128,8 +132,8 @@ impl Catalog {
         &self,
         db: &DB,
         evidence: &OperandEvidence<'_, DB>,
-        source: &Tree,
-        actual: &Tree,
+        source: &Node,
+        actual: &Node,
     ) {
         let expected = self.convert(
             db,
@@ -241,15 +245,15 @@ impl Catalog {
         clippy::too_many_lines,
         reason = "Every coercion variant updates the same expression state"
     )]
-    fn convert<DB: DatabaseLike>(
+    fn convert<'text, DB: DatabaseLike>(
         &self,
         db: &DB,
         steps: &[CoercionStep<CastHandle<'_, DB>, CatalogType>],
         target: u32,
-        mut expression: Expected,
+        mut expression: Expected<'text>,
         mut source_type: u32,
         mut source_typmod: i32,
-    ) -> Expected {
+    ) -> Expected<'text> {
         let mut binary_target = None;
         for step in steps {
             match step {
@@ -314,12 +318,11 @@ impl Catalog {
                 }
                 CoercionStep::RecordToComposite => {
                     assert!(binary_target.is_none());
-                    let Expected::Source(source) = &mut expression else {
+                    let Expected::Source(source) = expression else {
                         panic!("record conversion must consume a row constructor");
                     };
-                    assert_eq!(source.name(), Some("ROWEXPR"));
-                    set_atom(source, "row_typeid", target.to_string());
-                    set_atom(source, "row_format", "2".into());
+                    assert_eq!(source.kind(), Some("ROWEXPR"));
+                    expression = Expected::Composite { source, target };
                     source_type = target;
                     source_typmod = -1;
                 }
@@ -361,13 +364,13 @@ impl Catalog {
     }
 
     /// Applies a cast function with its modifier and explicitness arguments.
-    fn cast_expression<DB: DatabaseLike>(
+    fn cast_expression<'text, DB: DatabaseLike>(
         &self,
         db: &DB,
         cast: &DB::Cast,
         typmod: i32,
-        expression: Expected,
-    ) -> Expected {
+        expression: Expected<'text>,
+    ) -> Expected<'text> {
         let (function, arity) = self.function_oid(db, cast);
         assert!((1..=3).contains(&arity));
         let target = self.type_oid(&cast.target_type(db));
@@ -390,15 +393,15 @@ impl Catalog {
     }
 
     /// Converts each array element over the server's case-test placeholder.
-    fn array_expression<DB: DatabaseLike>(
+    fn array_expression<'text, DB: DatabaseLike>(
         &self,
         db: &DB,
         element: &[CoercionStep<CastHandle<'_, DB>, CatalogType>],
         target: u32,
         source_type: u32,
         source_typmod: i32,
-        expression: Expected,
-    ) -> Expected {
+        expression: Expected<'text>,
+    ) -> Expected<'text> {
         let target_element = self.types[&target].element;
         let (source_array, element_typmod) = self.base(source_type, source_typmod);
         let source_element = self.types[&source_array].element;
@@ -435,23 +438,34 @@ impl Catalog {
     }
 
     /// Compares wrapper attributes, child expressions and cast auxiliary constants.
-    fn assert_expression(&self, expected: &Expected, actual: &Tree) {
+    fn assert_expression(&self, expected: &Expected, actual: &Node) {
         match expected {
             Expected::Source(source) => assert_eq!(*source, meaningful(actual)),
+            Expected::Composite { source, target } => {
+                let target = target.to_string();
+                let mut source = source.clone();
+                set_atom(&mut source, "row_typeid", &target);
+                set_atom(&mut source, "row_format", "2");
+                assert_eq!(source, meaningful(actual));
+            }
             Expected::Node {
                 name,
                 attributes,
                 children,
             } => {
-                assert_eq!(actual.name(), Some(*name));
+                assert_eq!(actual.kind(), Some(*name));
                 for (field, value) in attributes {
-                    assert_eq!(actual.atom(field), Some(value.as_str()), "{name}.{field}");
+                    assert_eq!(
+                        actual.field(field).and_then(Node::atom),
+                        Some(value.as_str()),
+                        "{name}.{field}"
+                    );
                 }
                 for (field, list, expected) in children {
                     let actual = if *list {
-                        actual.list(field)
+                        actual.field(field).and_then(Node::list)
                     } else {
-                        actual.field(field)
+                        actual.field(field).map(std::slice::from_ref)
                     }
                     .unwrap();
                     assert_eq!(expected.len(), actual.len(), "{name}.{field}");
@@ -472,14 +486,17 @@ impl Catalog {
     }
 
     /// Checks the type and modifier of a non-null auxiliary constant.
-    fn assert_constant(&self, actual: &Tree, type_name: &str) {
-        assert_eq!(actual.name(), Some("CONST"));
+    fn assert_constant(&self, actual: &Node, type_name: &str) {
+        assert_eq!(actual.kind(), Some("CONST"));
         assert_eq!(
             expression_type(actual),
             self.type_oid(&TargetName::new(type_name, true).with_schema("pg_catalog", true))
         );
-        assert_eq!(actual.atom("consttypmod"), Some("-1"));
-        assert_eq!(actual.atom("constisnull"), Some("false"));
+        assert_eq!(actual.field("consttypmod").and_then(Node::atom), Some("-1"));
+        assert_eq!(
+            actual.field("constisnull").and_then(Node::atom),
+            Some("false")
+        );
     }
 }
 
@@ -493,11 +510,11 @@ fn stored(name: &str, quoted: bool) -> String {
 }
 
 /// Builds an expected expression node.
-fn node<const N: usize>(
+fn node<'text, const N: usize>(
     name: &'static str,
     attributes: [(&'static str, String); N],
-    children: Vec<(&'static str, bool, Vec<Expected>)>,
-) -> Expected {
+    children: Vec<(&'static str, bool, Vec<Expected<'text>>)>,
+) -> Expected<'text> {
     Expected::Node {
         name,
         attributes: Vec::from(attributes),
@@ -506,30 +523,37 @@ fn node<const N: usize>(
 }
 
 /// Applies literal input while preserving the literal's nullness.
-fn literal_input(target: u32, expression: &Expected) -> Expected {
+fn literal_input(target: u32, expression: &Expected<'_>) -> Expected<'static> {
     let Expected::Source(source) = expression else {
         panic!("literal input must consume a source constant");
     };
-    assert_eq!(source.name(), Some("CONST"));
+    assert_eq!(source.kind(), Some("CONST"));
     node(
         "CONST",
         [
             ("consttype", target.to_string()),
             ("consttypmod", "-1".into()),
-            ("constisnull", source.atom("constisnull").unwrap().into()),
+            (
+                "constisnull",
+                source
+                    .field("constisnull")
+                    .and_then(Node::atom)
+                    .unwrap()
+                    .into(),
+            ),
         ],
         vec![],
     )
 }
 
 /// Builds an implicit unary conversion with an optional result modifier.
-fn unary(
+fn unary<'text>(
     name: &'static str,
     format: &'static str,
     target: u32,
     typmod: Option<i32>,
-    expression: Expected,
-) -> Expected {
+    expression: Expected<'text>,
+) -> Expected<'text> {
     let mut attributes = Vec::with_capacity(2 + usize::from(typmod.is_some()));
     attributes.push(("resulttype", target.to_string()));
     attributes.push((format, "2".into()));
@@ -544,24 +568,24 @@ fn unary(
 }
 
 /// Removes source locations and row labels without changing row children.
-fn meaningful(tree: &Tree) -> Tree {
+fn meaningful<'text>(tree: &Node<'text>) -> Node<'text> {
     let mut tree = tree.clone();
     tree.strip(&["location", "colnames"]);
     tree
 }
 
 /// Replaces one required scalar field of a source expression.
-fn set_atom(tree: &mut Tree, field: &str, value: String) {
-    let Tree::Node { fields, .. } = tree else {
+fn set_atom<'text>(tree: &mut Node<'text>, field: &str, value: &'text str) {
+    let Node::Record { fields, .. } = tree else {
         panic!("expression must be a node")
     };
-    let (_, values) = fields.iter_mut().find(|(name, _)| name == field).unwrap();
-    *values = vec![Tree::Atom(value)];
+    let (_, values) = fields.iter_mut().find(|(name, _)| *name == field).unwrap();
+    *values = Node::Atom(value);
 }
 
 /// Reads the exposed type of a source expression.
-fn expression_type(tree: &Tree) -> u32 {
-    let field = match tree.name().unwrap() {
+fn expression_type(tree: &Node) -> u32 {
+    let field = match tree.kind().unwrap() {
         "VAR" => "vartype",
         "CONST" => "consttype",
         "PARAM" => "paramtype",
@@ -574,11 +598,15 @@ fn expression_type(tree: &Tree) -> u32 {
         | "COERCETODOMAIN" => "resulttype",
         name => panic!("unsupported source expression {name}"),
     };
-    tree.atom(field).unwrap().parse().unwrap()
+    tree.field(field)
+        .and_then(Node::atom)
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 /// Reads an explicit source modifier, defaulting to an unconstrained type.
-fn expression_typmod(tree: &Tree) -> i32 {
+fn expression_typmod(tree: &Node) -> i32 {
     [
         "vartypmod",
         "consttypmod",
@@ -587,21 +615,17 @@ fn expression_typmod(tree: &Tree) -> i32 {
         "resulttypmod",
     ]
     .into_iter()
-    .find_map(|field| tree.atom(field))
+    .find_map(|field| tree.field(field).and_then(Node::atom))
     .map_or(-1, |value| value.parse().unwrap())
 }
 
 /// Reads native datum bytes from a stored by-value constant.
-fn datum<const N: usize>(tree: &Tree) -> [u8; N] {
-    let values = tree.field("constvalue").unwrap();
-    let start = values
-        .iter()
-        .position(|value| matches!(value, Tree::Atom(atom) if atom == "["))
-        .unwrap()
-        + 1;
+fn datum<const N: usize>(tree: &Node) -> [u8; N] {
+    let values = tree.field("constvalue").and_then(Node::list).unwrap();
+    let values = values[1].list().unwrap();
     let mut bytes = [0; N];
-    for (byte, value) in bytes.iter_mut().zip(&values[start..start + N]) {
-        let Tree::Atom(value) = value else {
+    for (byte, value) in bytes.iter_mut().zip(&values[..N]) {
+        let Node::Atom(value) = value else {
             panic!("datum byte must be an atom")
         };
         *byte = value.parse::<i16>().unwrap().to_le_bytes()[0];

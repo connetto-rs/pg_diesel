@@ -12,9 +12,8 @@ use sql_values::postgres::BuiltinType;
 use sqlparser::ast::Expr;
 use sqlparser_expr_eval::Type;
 
-use crate::{PgDieselDatabase, database::CatalogCache};
+use crate::{PgDieselDatabase, database::CatalogCache, node_tree};
 
-use super::stored_node;
 /// A type's exact stored identity and array element.
 #[derive(Debug)]
 struct StoredType {
@@ -183,7 +182,7 @@ impl StoredExpressions {
         database: &'database PgDieselDatabase,
         bindings: &mut ExpressionBindings<'database, PgDieselDatabase>,
     ) {
-        if let Ok(node) = stored_node::parse(tree)
+        if let Ok(node) = node_tree::parse(tree)
             && let Some(conversion) = super::stored_operations::bind_root(
                 self, expression, &node, database, bindings, modifier,
             )
