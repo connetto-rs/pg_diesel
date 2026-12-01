@@ -1406,6 +1406,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                 check.is_validated(database)?.to_string(),
             );
             self.text(
+                format!("{check_subject} / enforced"),
+                check.is_enforced().to_string(),
+            );
+            self.text(
                 format!("{check_subject} / no inherit"),
                 check.no_inherit().to_string(),
             );
@@ -1482,6 +1486,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             self.text(
                 format!("{key_subject} / validated"),
                 key.is_validated(database)?.to_string(),
+            );
+            self.text(
+                format!("{key_subject} / enforced"),
+                key.is_enforced(database).to_string(),
             );
         }
         Ok(())

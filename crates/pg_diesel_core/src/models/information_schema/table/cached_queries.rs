@@ -372,21 +372,39 @@ pub(crate) fn constraint_descriptions(
         .collect())
 }
 
-/// Returns the names of the columns the foreign key `constraint_name` of the
-/// table references, in the order its `confkey` lists them.
-pub(crate) fn referenced_column_names(
+/// What `pg_constraint` records for a foreign key beyond the referencing
+/// columns `key_column_usage` lists.
+pub(crate) struct ForeignKeyConstraint {
+    /// The `attname` of each referenced column, in the order of `confkey`.
+    pub(crate) referenced_attnames: Vec<String>,
+    /// Whether the rows the table held when the key arrived have been
+    /// checked against it.
+    pub(crate) validated: bool,
+    /// Whether rows are checked against the key at all.
+    pub(crate) enforced: bool,
+}
+
+/// Returns what `pg_constraint` records for the foreign key
+/// `constraint_name` of the table, read from a server of `version`.
+pub(crate) fn foreign_key_constraint(
     table_oid: u32,
     constraint_name: &str,
+    version: ServerVersion,
     conn: &mut PgConnection,
-) -> Result<Vec<String>, diesel::result::Error> {
+) -> Result<ForeignKeyConstraint, diesel::result::Error> {
     use crate::shared::schema::pg_catalog::{pg_attribute, pg_constraint};
 
-    let (referenced_oid, key) = pg_constraint::table
+    let (referenced_oid, key, validated, enforced) = pg_constraint::table
         .filter(pg_constraint::conrelid.eq(table_oid))
         .filter(pg_constraint::conname.eq(constraint_name))
         .filter(pg_constraint::contype.eq("f"))
-        .select((pg_constraint::confrelid, pg_constraint::confkey))
-        .first::<(u32, Option<Vec<i16>>)>(conn)?;
+        .select((
+            pg_constraint::confrelid,
+            pg_constraint::confkey,
+            pg_constraint::convalidated,
+            version.constraint_enforced(),
+        ))
+        .first::<(u32, Option<Vec<i16>>, bool, bool)>(conn)?;
     let key = key.ok_or(diesel::result::Error::NotFound)?;
     let mut names = pg_attribute::table
         .filter(pg_attribute::attrelid.eq(referenced_oid))
@@ -401,7 +419,12 @@ pub(crate) fn referenced_column_names(
                 .map(|(_, name)| std::mem::take(name))
                 .ok_or(diesel::result::Error::NotFound)
         })
-        .collect()
+        .collect::<Result<_, _>>()
+        .map(|referenced_attnames| ForeignKeyConstraint {
+            referenced_attnames,
+            validated,
+            enforced,
+        })
 }
 
 /// Returns the policies associated with the table, ordered by name, the

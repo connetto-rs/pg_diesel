@@ -3,10 +3,10 @@
 use crate::models::KeyColumnUsage;
 
 /// A `key_column_usage` row paired with the relation and the columns it
-/// references.
+/// references, and with the validity and enforcement `pg_constraint` records.
 ///
-/// `ForeignKeyLike` asks for those names without handing over a database, and
-/// the row describes only the referencing side.
+/// `ForeignKeyLike` asks for the referenced names without handing over a
+/// database, and the row describes only the referencing side.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PgForeignKey {
     /// The `information_schema.key_column_usage` row describing the key.
@@ -17,23 +17,32 @@ pub struct PgForeignKey {
     referenced_name: String,
     /// The `attname` of each referenced column, in the order of `confkey`.
     referenced_attnames: Vec<String>,
+    /// Whether the rows the table held when the key arrived have been
+    /// checked against it.
+    validated: bool,
+    /// Whether rows are checked against the key at all.
+    enforced: bool,
 }
 
 impl PgForeignKey {
     /// Pairs a `key_column_usage` row with the relation and the columns it
-    /// references.
+    /// references, and with whether the key is validated and enforced.
     #[must_use]
     pub fn new(
         model: KeyColumnUsage,
         referenced_schema: String,
         referenced_name: String,
         referenced_attnames: Vec<String>,
+        validated: bool,
+        enforced: bool,
     ) -> Self {
         Self {
             model,
             referenced_schema,
             referenced_name,
             referenced_attnames,
+            validated,
+            enforced,
         }
     }
 
@@ -60,5 +69,18 @@ impl PgForeignKey {
     #[must_use]
     pub fn referenced_attnames(&self) -> &[String] {
         &self.referenced_attnames
+    }
+
+    /// Returns whether the rows the table held when the key arrived have
+    /// been checked against it.
+    #[must_use]
+    pub fn is_validated(&self) -> bool {
+        self.validated
+    }
+
+    /// Returns whether rows are checked against the key at all.
+    #[must_use]
+    pub fn is_enforced(&self) -> bool {
+        self.enforced
     }
 }

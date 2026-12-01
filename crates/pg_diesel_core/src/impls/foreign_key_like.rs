@@ -120,6 +120,14 @@ impl ForeignKeyLike for PgForeignKey {
             .deferral()
     }
 
+    fn is_validated(&self, _database: &Self::DB) -> Result<bool, LookupError> {
+        Ok(PgForeignKey::is_validated(self))
+    }
+
+    fn is_enforced(&self, _database: &Self::DB) -> bool {
+        PgForeignKey::is_enforced(self)
+    }
+
     fn host_columns<'db>(
         &'db self,
         database: &'db Self::DB,

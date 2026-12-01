@@ -16,7 +16,10 @@ use sql_traits::{
 };
 use sqlparser::{ast::Expr, dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::model_metadata::{PgFunction, PgTable, TableMetadata};
+use crate::{
+    database::ServerVersion,
+    model_metadata::{PgFunction, PgTable, TableMetadata},
+};
 
 /// A check constraint as `pg_constraint` records it for its table, with the
 /// expression `pg_get_expr` prints for the row's `conbin`.
@@ -31,13 +34,16 @@ pub struct PgCheckConstraint {
     /// Whether the rows the table held when the check arrived have been
     /// checked against it.
     validated: bool,
+    /// Whether rows are checked against the constraint at all.
+    enforced: bool,
     /// Whether the constraint stops where the table's inheritance ends.
     no_inherit: bool,
 }
 
 impl PgCheckConstraint {
     /// Loads the check constraints `pg_constraint` records for the table
-    /// `oid`, each holding the expression `pg_get_expr` prints for it.
+    /// `oid` on a server of `version`, each holding the expression
+    /// `pg_get_expr` prints for it.
     ///
     /// # Errors
     ///
@@ -45,6 +51,7 @@ impl PgCheckConstraint {
     pub fn load(
         table: &Arc<PgTable>,
         oid: u32,
+        version: ServerVersion,
         conn: &mut PgConnection,
     ) -> Result<Vec<Self>, diesel::result::Error> {
         use crate::shared::schema::pg_catalog::pg_constraint;
@@ -56,12 +63,13 @@ impl PgCheckConstraint {
                 pg_constraint::conname,
                 sql::<Nullable<Text>>("pg_get_expr(conbin, conrelid)"),
                 pg_constraint::convalidated,
+                version.constraint_enforced(),
                 pg_constraint::connoinherit,
             ))
-            .load::<(String, Option<String>, bool, bool)>(conn)?;
+            .load::<(String, Option<String>, bool, bool, bool)>(conn)?;
 
         let mut checks = Vec::with_capacity(rows.len());
-        for (name, printed, validated, no_inherit) in rows {
+        for (name, printed, validated, enforced, no_inherit) in rows {
             let printed = printed.expect("pg_get_expr prints a check constraint expression");
             let expression = Parser::new(&PostgreSqlDialect {})
                 .try_with_sql(&printed)
@@ -73,6 +81,7 @@ impl PgCheckConstraint {
                 table: Arc::clone(table),
                 expression,
                 validated,
+                enforced,
                 no_inherit,
             });
         }
@@ -135,6 +144,12 @@ impl PgCheckConstraint {
     #[must_use]
     pub fn is_validated(&self) -> bool {
         self.validated
+    }
+
+    /// Returns whether rows are checked against the constraint at all.
+    #[must_use]
+    pub fn is_enforced(&self) -> bool {
+        self.enforced
     }
 
     /// Returns whether the constraint stops where the table's inheritance
