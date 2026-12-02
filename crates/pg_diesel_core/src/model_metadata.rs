@@ -13,7 +13,7 @@ pub use table_metadata::{ReplicaIdentitySetting, TableMetadata, TableMetadataDet
 mod column_metadata;
 pub use column_metadata::ColumnMetadata;
 mod pg_check_constraint;
-pub use pg_check_constraint::PgCheckConstraint;
+pub use pg_check_constraint::{CheckDefinitionError, PgCheckConstraint};
 mod pg_column;
 pub use pg_column::PgColumn;
 mod pg_data_type;

@@ -13,9 +13,9 @@ use crate::{
     database::{CatalogCache, ServerVersion},
     impls::string_to_action,
     model_metadata::{
-        ColumnMetadata, IndexDefinitionError, PgCheckConstraint, PgColumn, PgDataType,
-        PgForeignKey, PgIndexEntry, PgPolicy, PgTable, ReplicaIdentitySetting, TableMetadata,
-        TableMetadataDetails, parse_printed_expression, storage_option_entries,
+        CheckDefinitionError, ColumnMetadata, IndexDefinitionError, PgCheckConstraint, PgColumn,
+        PgDataType, PgForeignKey, PgIndexEntry, PgPolicy, PgTable, ReplicaIdentitySetting,
+        TableMetadata, TableMetadataDetails, parse_printed_expression, storage_option_entries,
     },
     models::Column,
 };
@@ -142,6 +142,9 @@ pub enum TableMetadataError {
     /// index.
     #[error(transparent)]
     IndexDefinition(#[from] IndexDefinitionError),
+    /// A check constraint of the table does not read as one.
+    #[error(transparent)]
+    CheckDefinition(#[from] CheckDefinitionError),
     /// `pg_class.relreplident` records a replica identity `PostgreSQL` does
     /// not document.
     #[error("table {schema}.{table} records the undocumented replica identity `{letter}`")]
