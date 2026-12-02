@@ -21,6 +21,7 @@ use pg_diesel::{
 };
 
 use crate::catalog::{pg_attribute, pg_class, pg_index};
+use pg_diesel_core::node_tree::{self, Node, ParseError};
 
 use crate::{
     compare::{
@@ -29,7 +30,6 @@ use crate::{
         rewritten_item, rewritten_term, role_privilege_fact, schema_usage_fact,
         table_privilege_fact,
     },
-    node_tree::{self, NodeTreeError, Tree},
     test_utils::docker_helpers::database_url,
 };
 
@@ -247,15 +247,15 @@ pub enum RowSecurityProbeError {
     Session(#[from] postgres::Error),
     /// A stored policy clause is no node tree.
     #[error(transparent)]
-    NodeTree(#[from] NodeTreeError),
+    NodeTree(#[from] ParseError),
 }
 
 /// One policy clause of a table, as `pg_policy` stores it.
-struct StoredClause {
+struct StoredClause<'text> {
     /// The term the describer names the clause by.
-    term: String,
+    term: &'text str,
     /// The stored expression, without the fields expansion changes.
-    tree: Tree,
+    tree: Node<'text>,
 }
 
 /// What the probing session needs about one table.
@@ -270,7 +270,7 @@ struct ProbedTable {
     /// `ON CONFLICT` arbiter.
     arbiter: Option<String>,
     /// Every policy clause of the table.
-    clauses: Vec<StoredClause>,
+    clauses: Vec<(String, String)>,
 }
 
 /// The fields left out when matching an expression with the policy clause it
@@ -437,12 +437,7 @@ fn probed_table(
             (PolicyClause::WithCheck, check),
         ] {
             if let Some(text) = text {
-                let mut tree = node_tree::parse(&text)?;
-                tree.strip(&IGNORED_FIELDS);
-                clauses.push(StoredClause {
-                    term: rewritten_term(&policy, clause),
-                    tree,
-                });
+                clauses.push((rewritten_term(&policy, clause), text));
             }
         }
     }
@@ -457,11 +452,11 @@ fn probed_table(
 
 /// Returns the term of the policy clause `qualification` is, or `None` when
 /// it is none of the table's clauses.
-fn clause_term(qualification: &Tree, clauses: &[StoredClause]) -> Result<Option<String>, String> {
+fn clause_term(qualification: &Node, clauses: &[StoredClause]) -> Result<Option<String>, String> {
     let matching: Vec<&str> = clauses
         .iter()
         .filter(|clause| clause.tree == *qualification)
-        .map(|clause| clause.term.as_str())
+        .map(|clause| clause.term)
         .collect();
     match matching.as_slice() {
         [] => Ok(None),
@@ -474,22 +469,22 @@ fn clause_term(qualification: &Tree, clauses: &[StoredClause]) -> Result<Option<
 }
 
 /// Returns whether `tree` is the constant `false`.
-fn is_false(tree: &Tree) -> bool {
-    tree.name() == Some("CONST")
-        && tree.atom("consttype") == Some("16")
-        && tree.atom("constisnull") == Some("false")
-        && tree.field("constvalue").is_some_and(|value| {
-            value
-                .iter()
-                .skip(2)
-                .all(|byte| matches!(byte, Tree::Atom(byte) if byte == "0" || byte == "]"))
-        })
+fn is_false(tree: &Node) -> bool {
+    tree.kind() == Some("CONST")
+        && tree.field("consttype").and_then(Node::atom) == Some("16")
+        && tree.field("constisnull").and_then(Node::atom) == Some("false")
+        && tree
+            .field("constvalue")
+            .and_then(Node::list)
+            .and_then(|values| values.get(1))
+            .and_then(Node::list)
+            .is_some_and(|bytes| bytes.iter().all(|byte| byte.atom() == Some("0")))
 }
 
 /// Returns the policy clauses a qualification holds on any of, empty for
 /// `false`.
 fn qualification_terms(
-    qualification: &Tree,
+    qualification: &Node,
     clauses: &[StoredClause],
 ) -> Result<Vec<String>, String> {
     let mut qualification = qualification.clone();
@@ -500,8 +495,13 @@ fn qualification_terms(
     if is_false(&qualification) {
         return Ok(Vec::new());
     }
-    if qualification.name() == Some("BOOLEXPR") && qualification.atom("boolop") == Some("or") {
-        let arguments = qualification.list("args").unwrap_or_default();
+    if qualification.kind() == Some("BOOLEXPR")
+        && qualification.field("boolop").and_then(Node::atom) == Some("or")
+    {
+        let arguments = qualification
+            .field("args")
+            .and_then(Node::list)
+            .unwrap_or_default();
         let terms: Vec<Option<String>> = arguments
             .iter()
             .map(|argument| clause_term(argument, clauses))
@@ -512,18 +512,18 @@ fn qualification_terms(
     }
     Err(format!(
         "a {} qualification matches no policy clause",
-        qualification.name().unwrap_or("non-node")
+        qualification.kind().unwrap_or("non-node")
     ))
 }
 
 /// Returns the row-level security the rewritten query `tree` of `statement`
 /// carries, in the terms the describer uses.
 fn rewritten_answer(
-    tree: &Tree,
+    tree: &Node,
     statement: RowStatement,
     clauses: &[StoredClause],
 ) -> Result<String, String> {
-    let Tree::List(queries) = tree else {
+    let Node::List(queries) = tree else {
         return Err("the rewritten tree is no list of queries".to_owned());
     };
     let [query] = queries.as_slice() else {
@@ -532,32 +532,45 @@ fn rewritten_answer(
             queries.len()
         ));
     };
-    let rtable = query.list("rtable").ok_or("the query has no range table")?;
+    let rtable = query
+        .field("rtable")
+        .and_then(Node::list)
+        .ok_or("the query has no range table")?;
     let result: usize = query
-        .atom("resultRelation")
+        .field("resultRelation")
+        .and_then(Node::atom)
         .and_then(|number| number.parse().ok())
         .ok_or("the query has no result relation")?;
     let target = rtable
         .get(result.saturating_sub(1))
         .ok_or("the range table lacks the probed table")?;
     let mut items = BTreeSet::new();
-    for qualification in target.list("securityQuals").unwrap_or_default() {
+    for qualification in target
+        .field("securityQuals")
+        .and_then(Node::list)
+        .unwrap_or_default()
+    {
         items.insert(rewritten_item(
             "filter",
             qualification_terms(qualification, clauses)?,
         ));
     }
     let checked = checked_kinds(statement);
-    for option in query.list("withCheckOptions").unwrap_or_default() {
+    for option in query
+        .field("withCheckOptions")
+        .and_then(Node::list)
+        .unwrap_or_default()
+    {
         let kind = option
-            .atom("kind")
+            .field("kind")
+            .and_then(Node::atom)
             .and_then(|kind| kind.parse::<usize>().ok())
             .and_then(|kind| WITH_CHECK_KINDS.get(kind))
             .ok_or("a WithCheckOption of unknown kind")?;
         if !checked.contains(kind) {
             continue;
         }
-        let [qualification] = option.field("qual").unwrap_or_default() else {
+        let Some(qualification) = option.field("qual") else {
             return Err(format!("a {kind} without one qualification"));
         };
         items.insert(rewritten_item(
@@ -582,6 +595,7 @@ fn probe(
     client: &mut postgres::Client,
     log: &Mutex<Vec<String>>,
     table: &ProbedTable,
+    clauses: &[StoredClause<'_>],
     role: &str,
     sql: &str,
     statement: RowStatement,
@@ -600,7 +614,7 @@ fn probe(
     let answer = match (logged.as_slice(), outcome) {
         ([tree], _) => node_tree::parse(tree)
             .map_err(|error| error.to_string())
-            .and_then(|tree| rewritten_answer(&tree, statement, &table.clauses)),
+            .and_then(|tree| rewritten_answer(&tree, statement, clauses)),
         ([], Err(error)) => match error.as_db_error() {
             Some(refusal) if refusal.code().code() == "42P17" => Ok(refusal.message().to_owned()),
             _ => Err(format!(
@@ -662,12 +676,22 @@ pub fn server_row_security(
                     .connect(postgres::NoTls)?;
                 let mut facts = Facts::new();
                 for table in &probed {
+                    let clauses = table
+                        .clauses
+                        .iter()
+                        .map(|(term, text)| {
+                            let mut tree = node_tree::parse(text)?;
+                            tree.strip(&IGNORED_FIELDS);
+                            Ok(StoredClause { term, tree })
+                        })
+                        .collect::<Result<Vec<_>, ParseError>>()?;
                     for role in roles {
                         for (statement, label) in ROW_STATEMENTS {
                             let Some(sql) = probe_statement(statement, table, server_major) else {
                                 continue;
                             };
-                            let answer = probe(&mut client, &log, table, role, &sql, statement)?;
+                            let answer =
+                                probe(&mut client, &log, table, &clauses, role, &sql, statement)?;
                             facts.insert(
                                 rewritten_fact(&table.schema, &table.name, role, label),
                                 Value::Text(answer),

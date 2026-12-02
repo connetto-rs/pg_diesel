@@ -10,6 +10,7 @@ pub mod dialect;
 pub mod impls;
 pub mod model_metadata;
 pub mod models;
+pub mod node_tree;
 pub mod schema;
 mod shared;
 pub mod traits;

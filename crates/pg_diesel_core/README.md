@@ -1,3 +1,3 @@
 # `pg_diesel_core`
 
-The part of [`pg_diesel`](https://github.com/connetto-rs/pg_diesel) every `PostgreSQL` version shares: the `DatabaseLike` catalog a connection is read into, its loaders, and the tables and models whose columns do not change between server versions. Depend on `pg_diesel`, which adds the version-specific catalogs on top.
+The shared catalog reader for [`pg_diesel`](https://github.com/connetto-rs/pg_diesel) loads `DatabaseLike` metadata across supported `PostgreSQL` versions. Catalog provenance follows system object identities, and stored checks, domain expressions, defaults and generated columns retain their bound operation identities. Depend on `pg_diesel` for the version-specific catalogs.

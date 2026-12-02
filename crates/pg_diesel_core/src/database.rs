@@ -42,6 +42,8 @@ pub struct PgCatalogMetadata {
     casts: Box<[PgCastEntry]>,
     /// The conversion facts loaded from `pg_type`.
     types: type_facts::PgTypeCatalog,
+    /// The node trees and identities captured for stored expressions.
+    pub(crate) stored: crate::model_metadata::StoredExpressions,
 }
 
 /// The kinds of schema object a database read through `pg_catalog` holds.

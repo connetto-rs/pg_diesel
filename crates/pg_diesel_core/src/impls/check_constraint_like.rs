@@ -30,6 +30,28 @@ fn metadata<'db>(
 impl CheckConstraintLike for PgCheckConstraint {
     type DB = PgDieselDatabase;
 
+    fn expression_bindings<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<Option<sql_traits::structs::ExpressionBindings<'db, Self::DB>>, LookupError> {
+        metadata(self, database)?;
+        let Some(catalog) = database.ingestion() else {
+            return Ok(None);
+        };
+        let table = PgCheckConstraint::table(self);
+        let Some(tree) = catalog
+            .stored
+            .check(table.schema(), table.name(), self.name())
+        else {
+            return Ok(None);
+        };
+        let mut bindings = sql_traits::structs::ExpressionBindings::new();
+        catalog
+            .stored
+            .bind(self.expression(), tree, None, database, &mut bindings);
+        Ok(Some(bindings))
+    }
+
     fn expression<'db>(&'db self, _database: &'db Self::DB) -> &'db sqlparser::ast::Expr {
         PgCheckConstraint::expression(self)
     }

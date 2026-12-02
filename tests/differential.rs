@@ -26,8 +26,6 @@ mod deparse;
 mod drawn_sequences;
 #[path = "differential/expected.rs"]
 mod expected;
-#[path = "differential/node_tree.rs"]
-mod node_tree;
 #[path = "differential/operator_coercion.rs"]
 mod operator_coercion;
 #[path = "differential/operator_fixtures.rs"]

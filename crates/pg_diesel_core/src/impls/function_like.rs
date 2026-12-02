@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use sql_traits::{
     errors::{LookupError, ObjectKind},
     structs::{AggregateKind, FunctionBody, FunctionKind, PrivilegeHolder, TargetName},
-    traits::{DatabaseLike, FunctionLike, Metadata, RoleLike},
+    traits::{CatalogOrigin, DatabaseLike, FunctionLike, Metadata, RoleLike},
     utils::{identifier_resolution::SearchPath, postgres_null_returning_arguments},
 };
 use sqlparser::ast::{
@@ -34,6 +34,14 @@ fn metadata<'db>(
 
 impl FunctionLike for PgFunction {
     type DB = PgDieselDatabase;
+
+    fn origin(&self, _database: &Self::DB) -> CatalogOrigin {
+        if (1..16384).contains(&self.oid()) && self.schema() == "pg_catalog" {
+            CatalogOrigin::Builtin
+        } else {
+            CatalogOrigin::Declared
+        }
+    }
 
     fn name(&self) -> &str {
         &self.model().proname

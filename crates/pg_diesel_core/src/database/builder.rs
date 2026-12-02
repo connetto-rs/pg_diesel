@@ -901,6 +901,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 operators: operators.into(),
                 casts: casts.into(),
                 types,
+                stored: crate::model_metadata::StoredExpressions::load(connection, &cache)?,
             }))))
     }
 }
