@@ -2,11 +2,7 @@
 
 use std::sync::Arc;
 
-use diesel::{
-    ExpressionMethods, PgConnection, QueryDsl, RunQueryDsl,
-    dsl::sql,
-    sql_types::{Nullable, Text},
-};
+use diesel::{ExpressionMethods, PgConnection, QueryDsl, RunQueryDsl, dsl::sql, sql_types::Text};
 use sql_traits::{
     structs::{
         IdentifierCase, TargetName,
@@ -14,12 +10,37 @@ use sql_traits::{
     },
     utils::columns_in_expression,
 };
-use sqlparser::{ast::Expr, dialect::PostgreSqlDialect, parser::Parser};
+use sqlparser::{ast::Expr, dialect::PostgreSqlDialect, parser::ParserError};
 
 use crate::{
     database::ServerVersion,
-    model_metadata::{PgFunction, PgTable, TableMetadata},
+    model_metadata::{PgFunction, PgTable, TableMetadata, parse_printed_expression},
 };
+
+/// What stopped a `pg_constraint` row from becoming a [`PgCheckConstraint`].
+#[derive(Debug, thiserror::Error)]
+pub enum CheckDefinitionError {
+    /// A query failed.
+    #[error(transparent)]
+    Query(#[from] diesel::result::Error),
+    /// The expression `pg_get_expr` prints for a check constraint does not
+    /// parse.
+    #[error(
+        "the expression `{expression}` of check constraint {constraint} of table {schema}.{table} does not parse: {source}"
+    )]
+    UnparsableExpression {
+        /// The schema of the table.
+        schema: String,
+        /// The name of the table.
+        table: String,
+        /// The name of the constraint.
+        constraint: String,
+        /// The expression as `PostgreSQL` printed it.
+        expression: String,
+        /// Why the parser rejected it, boxed to keep the error small.
+        source: Box<ParserError>,
+    },
+}
 
 /// A check constraint as `pg_constraint` records it for its table, with the
 /// expression `pg_get_expr` prints for the row's `conbin`.
@@ -47,13 +68,15 @@ impl PgCheckConstraint {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database query fails.
+    /// Returns [`CheckDefinitionError::Query`] if the database query fails,
+    /// and [`CheckDefinitionError::UnparsableExpression`] if the expression
+    /// of a constraint does not parse.
     pub fn load(
         table: &Arc<PgTable>,
         oid: u32,
         version: ServerVersion,
         conn: &mut PgConnection,
-    ) -> Result<Vec<Self>, diesel::result::Error> {
+    ) -> Result<Vec<Self>, CheckDefinitionError> {
         use crate::shared::schema::pg_catalog::pg_constraint;
 
         let rows = pg_constraint::table
@@ -61,21 +84,24 @@ impl PgCheckConstraint {
             .filter(pg_constraint::contype.eq("c"))
             .select((
                 pg_constraint::conname,
-                sql::<Nullable<Text>>("pg_get_expr(conbin, conrelid)"),
+                sql::<Text>("pg_get_expr(conbin, conrelid)"),
                 pg_constraint::convalidated,
                 version.constraint_enforced(),
                 pg_constraint::connoinherit,
             ))
-            .load::<(String, Option<String>, bool, bool, bool)>(conn)?;
+            .load::<(String, String, bool, bool, bool)>(conn)?;
 
         let mut checks = Vec::with_capacity(rows.len());
         for (name, printed, validated, enforced, no_inherit) in rows {
-            let printed = printed.expect("pg_get_expr prints a check constraint expression");
-            let expression = Parser::new(&PostgreSqlDialect {})
-                .try_with_sql(&printed)
-                .expect("the catalog prints a readable expression")
-                .parse_expr()
-                .expect("the catalog prints a check constraint expression");
+            let expression = parse_printed_expression(&printed).map_err(|source| {
+                CheckDefinitionError::UnparsableExpression {
+                    schema: table.schema().to_owned(),
+                    table: table.name().to_owned(),
+                    constraint: name.clone(),
+                    expression: printed,
+                    source: Box::new(source),
+                }
+            })?;
             checks.push(Self {
                 name,
                 table: Arc::clone(table),

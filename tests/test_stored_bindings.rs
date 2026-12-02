@@ -3,7 +3,12 @@
 #![cfg(feature = "postgres-18")]
 
 use diesel::{Connection, PgConnection, connection::SimpleConnection};
-use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder};
+use pg_diesel::{
+    PgDieselDatabase,
+    database::{PgDatabaseBuildError, PgDieselDatabaseBuilder},
+    model_metadata::CheckDefinitionError,
+    models::TableMetadataError,
+};
 use sql_traits::{
     structs::{IdentifierCase, TargetName},
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, DomainLike, TableLike},
@@ -13,6 +18,63 @@ use testcontainers::{
     core::{IntoContainerPort, WaitFor},
     runners::AsyncRunner,
 };
+
+/// A check `pg_get_expr` prints in a form `sqlparser` does not read fails the
+/// load with the constraint and its printed expression.
+#[tokio::test]
+async fn unreadable_check_fails_the_load() {
+    let container = GenericImage::new("postgres", "18.7")
+        .with_exposed_port(5432.tcp())
+        .with_wait_for(WaitFor::message_on_stderr(
+            "database system is ready to accept connections",
+        ))
+        .with_env_var("POSTGRES_PASSWORD", "password")
+        .start()
+        .await
+        .expect("PostgreSQL starts");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("published port");
+    let mut connection = PgConnection::establish(&format!(
+        "postgres://postgres:password@localhost:{port}/postgres"
+    ))
+    .expect("connection");
+    connection
+        .batch_execute(
+            "CREATE TABLE documents (body xml CONSTRAINT whole CHECK (body IS DOCUMENT));",
+        )
+        .expect("fixture");
+    let loaded: Result<PgDieselDatabase, _> = PgDieselDatabaseBuilder::default()
+        .connection(&mut connection)
+        .catalog("postgres")
+        .schema("public")
+        .try_into();
+    let Err(error) = loaded else {
+        panic!("the unreadable check fails the load");
+    };
+    let PgDatabaseBuildError::TableMetadata(TableMetadataError::CheckDefinition(
+        CheckDefinitionError::UnparsableExpression {
+            schema,
+            table,
+            constraint,
+            expression,
+            ..
+        },
+    )) = &error
+    else {
+        panic!("the load fails on the check constraint, not {error}");
+    };
+    assert_eq!(
+        (
+            schema.as_str(),
+            table.as_str(),
+            constraint.as_str(),
+            expression.as_str()
+        ),
+        ("public", "documents", "whole", "(body IS DOCUMENT)")
+    );
+}
 
 #[tokio::test]
 async fn stored_checks_defaults_and_generated_columns_have_bindings() {
