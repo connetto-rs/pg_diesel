@@ -124,6 +124,19 @@ pub(super) fn load_extension_memberships(
         .load(conn)
 }
 
+/// Loads the `COMMENT ON` text of every documented `pg_proc` row, as
+/// `(function, description)` pairs.
+pub(super) fn load_descriptions(
+    conn: &mut PgConnection,
+) -> Result<Vec<(u32, String)>, diesel::result::Error> {
+    use crate::schema::pg_catalog::pg_description::pg_description;
+    pg_description::table
+        .filter(pg_description::classoid.eq(sql::<Oid>("'pg_catalog.pg_proc'::regclass")))
+        .filter(pg_description::objsubid.eq(0))
+        .select((pg_description::objoid, pg_description::description))
+        .load(conn)
+}
+
 /// Loads the kind of every aggregate `pg_aggregate` records, beside the OID
 /// of its `pg_proc` row.
 pub(super) fn load_aggregate_kinds(

@@ -493,12 +493,15 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             PgProc::load_extension_memberships(connection)?
                 .into_iter()
                 .collect();
+        let mut descriptions: HashMap<u32, String> =
+            PgProc::load_descriptions(connection)?.into_iter().collect();
         let mut loaded = Vec::new();
         for function in PgProc::load_all(connection)? {
             let acls = function_acls.remove(&function.oid);
             let metadata = crate::database::PgProcMetadata::new(&function, &cache, acls.as_deref())
                 .with_aggregate_kind(aggregate_kinds.remove(&function.oid))
-                .with_extension(extension_memberships.remove(&function.oid));
+                .with_extension(extension_memberships.remove(&function.oid))
+                .with_description(descriptions.remove(&function.oid));
             let schema = cache
                 .namespace(function.pronamespace)
                 .unwrap_or_default()
@@ -712,10 +715,12 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             generic_builder = generic_builder.add_rule(Arc::new(PgRuleEntry::new(row)?), ());
         }
 
-        for row in
+        for mut row in
             TriggerMetadata::load_filtered(&table_schemas, table_oids.as_deref(), connection)?
         {
-            generic_builder = generic_builder.add_trigger(Arc::new(TriggerMetadata::new(row)?), ());
+            let description = row.description.take();
+            generic_builder =
+                generic_builder.add_trigger(Arc::new(TriggerMetadata::new(row)?), description);
         }
 
         for extension in PgExtensionEntry::load_all(connection)? {

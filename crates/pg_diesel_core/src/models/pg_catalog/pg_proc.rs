@@ -133,6 +133,18 @@ impl PgProc {
         cached_queries::load_extension_memberships(conn)
     }
 
+    /// Loads `(function, description)` pairs, one per function a
+    /// `COMMENT ON` documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `diesel::result::Error` if the query fails.
+    pub fn load_descriptions(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
+        cached_queries::load_descriptions(conn)
+    }
+
     /// Loads `(function, kind)` pairs, one per aggregate `pg_aggregate`
     /// records.
     ///
