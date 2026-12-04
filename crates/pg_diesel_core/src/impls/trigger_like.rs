@@ -133,3 +133,52 @@ impl TriggerLike for TriggerMetadata {
         &[]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dialect::PostgresDialect, model_metadata::TargetRelation, models::PgTrigger};
+
+    #[test]
+    fn a_trigger_the_database_does_not_hold_reports_it_missing() {
+        let trigger = TriggerMetadata {
+            model: PgTrigger {
+                oid: 1,
+                tgrelid: 2,
+                tgparentid: 0,
+                tgname: "audit".to_string(),
+                tgfoid: 3,
+                tgtype: 0,
+                tgenabled: "O".to_string(),
+                tgisinternal: false,
+                tgconstrrelid: 0,
+                tgconstrindid: 0,
+                tgconstraint: 0,
+                tgdeferrable: false,
+                tginitdeferred: false,
+                tgnargs: 0,
+                tgattr: Vec::new(),
+                tgargs: Vec::new(),
+                tgoldtable: None,
+                tgnewtable: None,
+                tgqual: None,
+            },
+            target: TargetRelation::new("app".to_string(), "notes".to_string(), "r"),
+            events: vec![TriggerEvent::Insert],
+            timing: Some(TriggerPeriod::After),
+            orientation: Some(TriggerObjectKind::ForEach(
+                sqlparser::ast::TriggerObject::Row,
+            )),
+            function_oid: 3,
+            function_name: "touch".to_string(),
+            condition: None,
+            enablement: TriggerEnablement::Origin,
+        };
+        let database: PgDieselDatabase =
+            PgDieselDatabase::new("catalog".to_string(), PostgresDialect).into();
+        assert_eq!(
+            trigger.trigger_doc(&database),
+            Err(ObjectKind::Trigger.not_in_database("audit"))
+        );
+    }
+}
