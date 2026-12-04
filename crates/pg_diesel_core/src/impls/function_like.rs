@@ -228,6 +228,10 @@ impl FunctionLike for PgFunction {
         Ok(metadata(self, database)?.owner())
     }
 
+    fn function_doc<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
+        Ok(metadata(self, database)?.description())
+    }
+
     fn extension<'db>(
         &self,
         database: &'db Self::DB,

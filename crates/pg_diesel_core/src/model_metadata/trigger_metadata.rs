@@ -79,6 +79,9 @@ pub struct TriggerRow {
     /// The stored names of the columns an `UPDATE OF` fires the trigger on,
     /// in the order `pg_trigger.tgattr` lists them.
     update_columns: Vec<String>,
+    /// The `COMMENT ON TRIGGER` text, which the database keeps as the
+    /// trigger's metadata.
+    pub(crate) description: Option<String>,
 }
 
 /// What stopped a `pg_trigger` row from becoming a [`TriggerMetadata`].
@@ -209,6 +212,7 @@ impl TriggerMetadata {
                      ON attribute.attrelid = pg_trigger.tgrelid AND attribute.attnum = fired.number \
                      ORDER BY fired.position)",
                 ),
+                sql::<Nullable<Text>>("obj_description(pg_trigger.oid, 'pg_trigger')"),
             ))
             .into_boxed();
         if let Some(oids) = table_oids {
@@ -236,6 +240,7 @@ impl TriggerMetadata {
             relname,
             relkind,
             update_columns,
+            description: _,
         } = row;
         let condition = match definition {
             Some(definition) => match when_condition(&definition) {
@@ -386,6 +391,7 @@ mod tests {
             relname: "note_view".to_string(),
             relkind: "v".to_string(),
             update_columns: Vec::new(),
+            description: None,
         };
         let error = TriggerMetadata::new(row).expect_err("the definition does not parse");
         assert!(matches!(

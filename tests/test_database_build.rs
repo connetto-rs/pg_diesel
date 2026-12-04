@@ -66,6 +66,7 @@ CREATE FUNCTION app.doubled(value INTEGER) RETURNS INTEGER
     SET search_path = app
     AS 'SELECT value * 2';
 ALTER FUNCTION app.doubled(INTEGER) OWNER TO app_owner;
+COMMENT ON FUNCTION app.doubled(INTEGER) IS 'twice the value';
 CREATE POLICY parents_are_doubled ON app.parents FOR UPDATE TO app_owner
     USING (app.doubled(id) > 0)
     WITH CHECK (app.doubled(id) > 0);
@@ -82,6 +83,7 @@ CREATE FUNCTION app.keep_row() RETURNS trigger
     AS $$ BEGIN RETURN NEW; END; $$;
 CREATE TRIGGER children_are_kept BEFORE INSERT ON app.children
     FOR EACH ROW EXECUTE FUNCTION app.keep_row();
+COMMENT ON TRIGGER children_are_kept ON app.children IS 'keeps every child';
 
 CREATE TABLE app.notes (id INTEGER PRIMARY KEY);
 CREATE TABLE app.secret_notes (classification TEXT) INHERITS (app.notes);
@@ -142,6 +144,9 @@ ALTER TABLE app.children
 
 CREATE TRIGGER events_truncated BEFORE TRUNCATE ON app.events
     FOR EACH STATEMENT EXECUTE FUNCTION app.keep_row();
+CREATE TRIGGER events_kept BEFORE INSERT ON app.events
+    FOR EACH ROW EXECUTE FUNCTION app.keep_row();
+COMMENT ON TRIGGER events_kept ON app.events IS 'keeps every event';
 CREATE TRIGGER children_parent_kept BEFORE UPDATE OF parent_id ON app.children
     FOR EACH ROW EXECUTE FUNCTION app.keep_row();
 
@@ -2065,6 +2070,19 @@ async fn test_database_build() {
             function.owner(&database).expect("in database"),
             Some("app_owner")
         );
+        assert_eq!(
+            function.function_doc(&database).expect("in database"),
+            Some("twice the value")
+        );
+        assert_eq!(
+            database
+                .functions()
+                .find(|function| function.name() == "keep_row")
+                .expect("the function is recorded")
+                .function_doc(&database)
+                .expect("in database"),
+            None
+        );
         assert_eq!(function.security_mode(), FunctionSecurity::Definer);
         assert_eq!(function.null_input_behavior(), FunctionCalledOnNull::Strict);
         assert!(!function.returns_set());
@@ -2174,6 +2192,27 @@ async fn test_database_build() {
             .expect("the trigger is recorded");
         assert_eq!(trigger.target_relation_name().name(), "children");
         assert_eq!(trigger.target_relation_name().schema(), Some("app"));
+        // `COMMENT ON TRIGGER` documents a trigger, and the copy of a
+        // partitioned table's row trigger on each partition has no comment.
+        let trigger_doc = |relation: &str, name: &str| {
+            table(&database, relation)
+                .triggers(&database)
+                .expect("in database")
+                .find(|trigger| TriggerLike::name(*trigger) == name)
+                .unwrap_or_else(|| panic!("the trigger {name} on {relation} is recorded"))
+                .trigger_doc(&database)
+                .expect("in database")
+        };
+        assert_eq!(
+            trigger_doc("children", "children_are_kept"),
+            Some("keeps every child")
+        );
+        assert_eq!(trigger_doc("children", "children_parent_kept"), None);
+        assert_eq!(
+            trigger_doc("events", "events_kept"),
+            Some("keeps every event")
+        );
+        assert_eq!(trigger_doc("events_north", "events_kept"), None);
         let Relation::Table(on) = TriggerLike::relation(trigger, &database).expect("in database")
         else {
             panic!("the trigger is on a table")

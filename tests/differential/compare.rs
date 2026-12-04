@@ -1759,6 +1759,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                 format!("{:?}", trigger.enablement(database)?),
             );
             self.text(
+                format!("{trigger_subject} / comment"),
+                format!("{:?}", trigger.trigger_doc(database)?),
+            );
+            self.text(
                 format!("{trigger_subject} / deferral"),
                 format!("{:?}", trigger.deferral()),
             );
@@ -1796,31 +1800,44 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                 format!("{trigger_subject} / statements"),
                 format!("{:?}", trigger.statements()),
             );
-            if let Some(condition) = trigger.condition() {
-                let events = trigger
-                    .events()
-                    .iter()
-                    .map(trigger_event)
-                    .collect::<Vec<_>>()
-                    .join(" OR ");
-                let written = format!(
-                    "CREATE TRIGGER pgdiff_trigger {} {events} ON {}.{} {} WHEN ({condition}) \
-                     EXECUTE FUNCTION pg_temp.pgdiff_trigger()",
-                    trigger
-                        .timing()
-                        .map_or_else(String::new, |timing| timing.to_string()),
-                    quoted(schema),
-                    quoted(relation_name),
-                    trigger
-                        .orientation()
-                        .map_or_else(String::new, |orientation| orientation.to_string()),
+            self.trigger_condition(&trigger_subject, schema, relation_name, trigger)?;
+        }
+        Ok(())
+    }
+
+    /// Records the `WHEN` condition of `trigger` on the relation
+    /// `schema.relation_name`, brought into the form `PostgreSQL` stores.
+    fn trigger_condition(
+        &mut self,
+        trigger_subject: &str,
+        schema: &str,
+        relation_name: &str,
+        trigger: &DB::Trigger,
+    ) -> Result<(), DescribeError> {
+        if let Some(condition) = trigger.condition() {
+            let events = trigger
+                .events()
+                .iter()
+                .map(trigger_event)
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let written = format!(
+                "CREATE TRIGGER pgdiff_trigger {} {events} ON {}.{} {} WHEN ({condition}) \
+                 EXECUTE FUNCTION pg_temp.pgdiff_trigger()",
+                trigger
+                    .timing()
+                    .map_or_else(String::new, |timing| timing.to_string()),
+                quoted(schema),
+                quoted(relation_name),
+                trigger
+                    .orientation()
+                    .map_or_else(String::new, |orientation| orientation.to_string()),
+            );
+            if let Some(stored) = self.stored.trigger(&written)?.condition {
+                self.facts.insert(
+                    format!("{trigger_subject} / condition"),
+                    Value::Expr(Box::new(stored)),
                 );
-                if let Some(stored) = self.stored.trigger(&written)?.condition {
-                    self.facts.insert(
-                        format!("{trigger_subject} / condition"),
-                        Value::Expr(Box::new(stored)),
-                    );
-                }
             }
         }
         Ok(())
@@ -2090,9 +2107,9 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
         Ok(())
     }
 
-    /// Records a function's row estimate, configuration, result type, null
-    /// behaviour per argument, bound body calls and `EXECUTE` privileges, for
-    /// a function taking `inputs` arguments.
+    /// Records a function's comment, row estimate, configuration, result
+    /// type, null behaviour per argument, bound body calls and `EXECUTE`
+    /// privileges, for a function taking `inputs` arguments.
     fn function_details(
         &mut self,
         subject: &str,
@@ -2100,6 +2117,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
         inputs: usize,
     ) -> Result<(), DescribeError> {
         let database = self.database;
+        self.text(
+            format!("{subject} / comment"),
+            format!("{:?}", function.function_doc(database)?),
+        );
         self.text(
             format!("{subject} / estimated rows"),
             format!("{:?}", function.estimated_rows()),

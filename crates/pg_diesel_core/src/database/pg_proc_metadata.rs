@@ -112,6 +112,8 @@ pub struct PgProcMetadata {
     /// The name of the extension whose install script created the function,
     /// or `None` for a function no extension owns.
     extension: Option<String>,
+    /// The `COMMENT ON` text documenting the function.
+    description: Option<String>,
 }
 
 impl PgProcMetadata {
@@ -175,6 +177,7 @@ impl PgProcMetadata {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            description: None,
         }
     }
 
@@ -214,6 +217,20 @@ impl PgProcMetadata {
     #[must_use]
     pub fn extension(&self) -> Option<&str> {
         self.extension.as_deref()
+    }
+
+    /// Records the `COMMENT ON` text documenting the function.
+    #[must_use]
+    pub fn with_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
+    /// Returns the `COMMENT ON` text documenting the function, `None` when
+    /// none does.
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
     }
 
     /// Returns the OIDs of the functions a body bound at creation reached.
@@ -497,6 +514,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            description: None,
         };
 
         assert_eq!(metadata.return_type_name(), Some("int4"));
@@ -519,6 +537,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            description: None,
         };
 
         assert!(metadata.is_executable_by_public());
@@ -551,6 +570,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            description: None,
         };
 
         assert!(!metadata.is_executable_by_public());
@@ -584,6 +604,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            description: None,
         };
 
         assert!(metadata.is_executable_by_public());
@@ -608,6 +629,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            description: None,
         };
 
         assert!(metadata.can_execute(Some(3)));

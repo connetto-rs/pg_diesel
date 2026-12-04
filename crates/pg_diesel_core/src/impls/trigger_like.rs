@@ -1,7 +1,7 @@
 //! Implementation of [`TriggerLike`] for [`TriggerMetadata`].
 
 use sql_traits::{
-    errors::LookupError,
+    errors::{LookupError, ObjectKind},
     structs::{ConstraintDeferral, TargetName, TransitionTable, TriggerEnablement, TriggerRow},
     traits::{DatabaseLike, Metadata, Relation, TableLike, TriggerLike},
 };
@@ -12,8 +12,9 @@ use crate::{
     model_metadata::{TriggerMetadata, decode_deferral},
 };
 
+/// The `COMMENT ON TRIGGER` text is what the database keeps for a trigger.
 impl Metadata for TriggerMetadata {
-    type Meta = ();
+    type Meta = Option<String>;
 }
 
 impl TriggerLike for TriggerMetadata {
@@ -94,6 +95,13 @@ impl TriggerLike for TriggerMetadata {
 
     fn enablement(&self, _database: &Self::DB) -> Result<TriggerEnablement, LookupError> {
         Ok(self.enablement)
+    }
+
+    fn trigger_doc<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
+        database
+            .trigger_metadata(self)
+            .map(Option::as_deref)
+            .ok_or_else(|| ObjectKind::Trigger.not_in_database(self.name()))
     }
 
     /// A partition's copy of a constraint trigger carries the deferral flags
