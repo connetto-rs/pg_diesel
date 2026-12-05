@@ -490,8 +490,8 @@ async fn column_and_domain_expressions() {
             .map(ToString::to_string)
             .collect();
         // `pg_get_expr` parenthesizes an operator expression, and the checks
-        // come in name order.
-        assert_eq!(checks, ["app.ok(VALUE)", "(VALUE < 100)"]);
+        // come in declaration order.
+        assert_eq!(checks, ["(VALUE < 100)", "app.ok(VALUE)"]);
         let Some(Expr::Function(default_call)) = DomainLike::default_expression(checked) else {
             panic!("the domain default is the call itself")
         };
@@ -503,8 +503,8 @@ async fn column_and_domain_expressions() {
             )),
             ["app.twice"]
         );
-        let Some(Expr::Function(check_call)) = DomainLike::check_expressions(checked).next() else {
-            panic!("the first check is the call itself")
+        let Some(Expr::Function(check_call)) = DomainLike::check_expressions(checked).nth(1) else {
+            panic!("the second check is the call itself")
         };
         assert_eq!(
             reached(DomainLike::functions_reached_by(
@@ -1056,8 +1056,8 @@ async fn object_comments() {
             COMMENT ON TYPE public.mood IS 'how one feels';
             CREATE TYPE public.pair AS (a INTEGER, b INTEGER);
             CREATE DOMAIN public.positive AS INTEGER
-                CONSTRAINT positive_nonzero CHECK (VALUE <> 0)
-                CONSTRAINT positive_sign CHECK (VALUE > 0);
+                CONSTRAINT positive_sign CHECK (VALUE > 0)
+                CONSTRAINT positive_nonzero CHECK (VALUE <> 0);
             COMMENT ON DOMAIN public.positive IS 'a count';
             COMMENT ON CONSTRAINT positive_sign ON DOMAIN public.positive IS 'above zero';
             CREATE SEQUENCE public.tickets;
@@ -1127,14 +1127,23 @@ fn type_and_domain_comments(database: &PgDieselDatabase, major: u32) {
     assert_eq!(
         constraints,
         [
-            ("positive_nonzero".to_owned(), "VALUE <> 0".to_owned(), None),
             (
                 "positive_sign".to_owned(),
                 "VALUE > 0".to_owned(),
                 Some("above zero")
             ),
+            ("positive_nonzero".to_owned(), "VALUE <> 0".to_owned(), None),
         ],
-        "each check keeps its expression and its own comment apart from the domain's on PostgreSQL {major}"
+        "each check keeps its declaration position, its expression and its own comment apart from the domain's on PostgreSQL {major}"
+    );
+    let checks: Vec<String> = domain
+        .check_expressions()
+        .map(|check| check.to_string().trim_matches(['(', ')']).to_owned())
+        .collect();
+    assert_eq!(
+        checks,
+        ["VALUE > 0", "VALUE <> 0"],
+        "the check expressions follow declaration order on PostgreSQL {major}"
     );
     let detached = domain.clone();
     let absent = ObjectKind::Domain.not_in_database("positive");

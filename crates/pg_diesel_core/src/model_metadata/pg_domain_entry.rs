@@ -74,7 +74,7 @@ pub struct PgDomainEntry {
     data_type: PgDataType,
     /// The expression the domain defaults to, as `pg_get_expr` prints it.
     default_expression: Option<Expr>,
-    /// The `CHECK` constraints of the domain, in constraint name order.
+    /// The `CHECK` constraints of the domain, in creation order.
     checks: Vec<PgDomainCheck>,
 }
 
@@ -140,8 +140,8 @@ impl PgDomainEntry {
         self.default_expression.as_ref()
     }
 
-    /// Returns the `CHECK` constraints of the domain, in constraint name
-    /// order.
+    /// Returns the `CHECK` constraints of the domain, in the order they were
+    /// created.
     #[must_use]
     pub fn checks(&self) -> &[PgDomainCheck] {
         &self.checks
@@ -179,7 +179,7 @@ impl PgDomainEntry {
         for (domain, oid, name, printed) in pg_constraint::table
             .filter(pg_constraint::contypid.eq_any(rows.iter().map(|row| row.0)))
             .filter(pg_constraint::contype.eq("c"))
-            .order_by(pg_constraint::conname)
+            .order_by(pg_constraint::oid)
             .select((
                 pg_constraint::contypid,
                 pg_constraint::oid,

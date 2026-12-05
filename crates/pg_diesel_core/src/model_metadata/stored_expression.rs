@@ -38,7 +38,7 @@ pub(crate) struct StoredExpressions {
     checks: BTreeMap<u32, BTreeMap<String, String>>,
     /// Column defaults and generated expressions indexed by relation and name.
     columns: BTreeMap<u32, BTreeMap<String, String>>,
-    /// Domain checks in constraint-name order.
+    /// Domain checks in creation order.
     domains: BTreeMap<u32, Vec<String>>,
     /// Domain default expressions.
     defaults: BTreeMap<u32, String>,
@@ -105,7 +105,7 @@ impl StoredExpressions {
         }
         for (relation, domain, name, tree) in pg_constraint::table
             .filter(pg_constraint::contype.eq("c"))
-            .order(pg_constraint::conname)
+            .order(pg_constraint::oid)
             .select((
                 pg_constraint::conrelid,
                 pg_constraint::contypid,
