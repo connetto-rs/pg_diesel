@@ -32,10 +32,11 @@ use pg_diesel::{
         },
         traits::{
             BinarySend, CheckConstraintLike, ColumnGrantLike, ColumnLike, DataTypeLike,
-            DatabaseLike, DomainLike, ExtensionLike, ForeignKeyLike, FunctionLike, GrantLike,
-            IndexLike, PolicyLike, Relation, RoleLike, RolePrivilege, RuleLike, SchemaLike,
-            SequenceLike, SequenceOwner, TableGrantLike, TableIndexLike, TableLike, TriggerLike,
-            UniqueIndexLike, UserDefinedTypeLike, ViewLike, grant::GrantTarget,
+            DatabaseLike, DomainConstraintLike, DomainLike, ExtensionLike, ForeignKeyLike,
+            FunctionLike, GrantLike, IndexLike, PolicyLike, Relation, RoleLike, RolePrivilege,
+            RuleLike, SchemaLike, SequenceLike, SequenceOwner, TableGrantLike, TableIndexLike,
+            TableLike, TriggerLike, UniqueIndexLike, UserDefinedTypeLike, ViewLike,
+            grant::GrantTarget,
         },
         utils::{
             identifier_resolution::{normalize_identifier, stored_ident_name},
@@ -1018,8 +1019,8 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
         self.sequences()?;
         self.rules()?;
         self.extensions();
-        self.domains();
-        self.user_defined_types();
+        self.domains()?;
+        self.user_defined_types()?;
         Ok(())
     }
 
@@ -1606,6 +1607,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
         self.text(
             format!("{index_subject} / unique"),
             index.is_unique().to_string(),
+        );
+        self.text(
+            format!("{index_subject} / comment"),
+            format!("{:?}", index.index_doc(database)?),
         );
         self.text(
             format!("{index_subject} / constraint comment"),
@@ -2508,6 +2513,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                 format!("{subject} / parameters"),
                 format!("{:?}", sequence.parameters()),
             );
+            self.text(
+                format!("{subject} / comment"),
+                format!("{:?}", sequence.sequence_doc(database)?),
+            );
         }
         Ok(())
     }
@@ -2564,8 +2573,9 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
         }
     }
 
-    /// Records the domains in scope.
-    fn domains(&mut self) {
+    /// Records the domains in scope, each with its comment and the comment
+    /// of each of its checks.
+    fn domains(&mut self) -> Result<(), DescribeError> {
         let database = self.database;
         for domain in database.domains() {
             let schema = self.scope.schema(domain.stored_schema()).into_owned();
@@ -2574,12 +2584,23 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             }
             let subject = format!("domain {schema}.{}", domain.stored_name());
             self.data_type(&format!("{subject} / type"), domain.data_type(database));
+            self.text(
+                format!("{subject} / comment"),
+                format!("{:?}", domain.domain_doc(database)?),
+            );
+            for constraint in domain.constraints(database)? {
+                self.text(
+                    format!("{subject} / check {} / comment", constraint.name()),
+                    format!("{:?}", constraint.constraint_doc(database)?),
+                );
+            }
         }
+        Ok(())
     }
 
-    /// Records the user-defined types in scope, the form each takes and the
-    /// labels of an enum type in sort order.
-    fn user_defined_types(&mut self) {
+    /// Records the user-defined types in scope, the form each takes, the
+    /// labels of an enum type in sort order and the comment of each.
+    fn user_defined_types(&mut self) -> Result<(), DescribeError> {
         let database = self.database;
         for type_ in database.user_defined_types() {
             let schema = self.scope.schema(type_.stored_schema()).into_owned();
@@ -2605,7 +2626,12 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                 format!("user-defined type {schema}.{name} / enumeration"),
                 format!("{enumeration:?}"),
             );
+            self.text(
+                format!("user-defined type {schema}.{name} / comment"),
+                format!("{:?}", type_.type_doc(database)?),
+            );
         }
+        Ok(())
     }
 }
 

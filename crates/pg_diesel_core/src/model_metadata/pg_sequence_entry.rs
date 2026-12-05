@@ -139,6 +139,12 @@ impl PgSequenceEntry {
     /// server materializes for it.
     pub(crate) const ALL_PRIVILEGES: [&'static str; 3] = ["USAGE", "SELECT", "UPDATE"];
 
+    /// Returns the OID of the sequence.
+    #[must_use]
+    pub(crate) fn oid(&self) -> u32 {
+        self.oid
+    }
+
     /// Returns the name of the sequence.
     #[must_use]
     pub fn name(&self) -> &str {

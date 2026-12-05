@@ -21,17 +21,18 @@ use pg_diesel::{
     model_metadata::{PgDataType, PgFunction, PgTable, TriggerDefinitionError},
     models::PgRole,
     sql_traits::{
-        errors::LookupError,
+        errors::{LookupError, ObjectKind},
         structs::{
             AggregateKind, ConstraintDeferral, FunctionKind, PrivilegeHolder, SequenceType,
             TransitionTable, TriggerRow, WrittenCall,
         },
         traits::{
             CheckConstraintLike, ColumnCollation, ColumnGrantLike, ColumnLike, DataTypeLike,
-            DatabaseLike, DialectLike, DomainLike, ExtensionLike, ForeignKeyLike, FunctionLike,
-            GrantLike, IndexLike, PartitionStrategy, PolicyLike, Relation, RoleLike, SchemaLike,
-            SequenceLike, TableGrantLike, TableIndexLike, TableLike, TriggerLike, TypeMatch,
-            UserDefinedTypeKind, ViewLike, grant::GrantTarget,
+            DatabaseLike, DialectLike, DomainConstraintLike, DomainLike, ExtensionLike,
+            ForeignKeyLike, FunctionLike, GrantLike, IndexLike, PartitionStrategy, PolicyLike,
+            Relation, RoleLike, SchemaLike, SequenceLike, TableGrantLike, TableIndexLike,
+            TableLike, TriggerLike, TypeMatch, UserDefinedTypeKind, UserDefinedTypeLike, ViewLike,
+            grant::GrantTarget,
         },
     },
 };
@@ -1038,6 +1039,150 @@ async fn sequence_privileges() {
             "the owner holds what its own entry keeps on PostgreSQL {major}"
         );
     }
+}
+
+#[tokio::test]
+async fn object_comments() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "object_comments";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE TYPE public.mood AS ENUM ('happy');
+            COMMENT ON TYPE public.mood IS 'how one feels';
+            CREATE TYPE public.pair AS (a INTEGER, b INTEGER);
+            CREATE DOMAIN public.positive AS INTEGER
+                CONSTRAINT positive_nonzero CHECK (VALUE <> 0)
+                CONSTRAINT positive_sign CHECK (VALUE > 0);
+            COMMENT ON DOMAIN public.positive IS 'a count';
+            COMMENT ON CONSTRAINT positive_sign ON DOMAIN public.positive IS 'above zero';
+            CREATE SEQUENCE public.tickets;
+            COMMENT ON SEQUENCE public.tickets IS 'ticket numbers';
+            CREATE TABLE public.notes (id SERIAL CONSTRAINT notes_key PRIMARY KEY, body TEXT);
+            COMMENT ON CONSTRAINT notes_key ON public.notes IS 'one note per id';
+            COMMENT ON INDEX public.notes_key IS 'note lookup';
+            CREATE INDEX notes_by_body ON public.notes (body);
+            CREATE TABLE public.events (id INTEGER) PARTITION BY RANGE (id);
+            CREATE INDEX events_by_id ON public.events (id);
+            COMMENT ON INDEX public.events_by_id IS 'events in order';
+            CREATE TABLE public.events_low PARTITION OF public.events
+                FOR VALUES FROM (0) TO (10);
+            ",
+        )
+        .expect("the comment fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("public")
+            .try_into()
+            .expect("the public schema loads");
+        type_and_domain_comments(&database, major);
+        sequence_and_index_comments(&database, major);
+    }
+}
+
+/// Checks the comments of the types and the domain the `object_comments`
+/// fixture documents, read from a server of `major`.
+fn type_and_domain_comments(database: &PgDieselDatabase, major: u32) {
+    let user_defined_type = |name: &str| {
+        database
+            .user_defined_types()
+            .find(|user_defined_type| user_defined_type.name() == name)
+            .unwrap_or_else(|| panic!("the type {name} is recorded"))
+    };
+    let mood = user_defined_type("mood");
+    assert_eq!(mood.type_doc(database), Ok(Some("how one feels")));
+    assert_eq!(user_defined_type("pair").type_doc(database), Ok(None));
+    assert_eq!(
+        mood.clone().type_doc(database),
+        Err(ObjectKind::Type.not_in_database("mood")),
+        "a copy of a type is not the type the database holds on PostgreSQL {major}"
+    );
+
+    let domain = database
+        .domains()
+        .find(|domain| DomainLike::name(*domain) == "positive")
+        .expect("the domain is recorded");
+    assert_eq!(domain.domain_doc(database), Ok(Some("a count")));
+    let constraints: Vec<(String, Option<&str>)> = domain
+        .constraints(database)
+        .expect("in database")
+        .map(|constraint| {
+            (
+                constraint.name().to_owned(),
+                constraint.constraint_doc(database).expect("in database"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        constraints,
+        [
+            ("positive_nonzero".to_owned(), None),
+            ("positive_sign".to_owned(), Some("above zero")),
+        ],
+        "each check keeps its own comment apart from the domain's on PostgreSQL {major}"
+    );
+    let detached = domain.clone();
+    let absent = ObjectKind::Domain.not_in_database("positive");
+    assert_eq!(detached.domain_doc(database).err().as_ref(), Some(&absent));
+    assert_eq!(detached.constraints(database).err(), Some(absent));
+}
+
+/// Checks the comments of the sequences and the indexes the
+/// `object_comments` fixture documents, read from a server of `major`.
+fn sequence_and_index_comments(database: &PgDieselDatabase, major: u32) {
+    let sequence = |name: &str| {
+        database
+            .sequences()
+            .find(|sequence| sequence.sequence_name() == name)
+            .unwrap_or_else(|| panic!("the sequence {name} is recorded"))
+    };
+    assert_eq!(
+        sequence("tickets").sequence_doc(database),
+        Ok(Some("ticket numbers"))
+    );
+    assert_eq!(
+        sequence("notes_id_seq").sequence_doc(database),
+        Ok(None),
+        "a SERIAL sequence starts undocumented on PostgreSQL {major}"
+    );
+    assert_eq!(
+        sequence("tickets").clone().sequence_doc(database),
+        Err(ObjectKind::Sequence.not_in_database("public.tickets"))
+    );
+
+    let key = table(database, "notes")
+        .unique_indices(database)
+        .expect("in database")
+        .find(|index| IndexLike::name(*index) == Some("notes_key"))
+        .expect("the primary key index is recorded");
+    assert_eq!(key.index_doc(database), Ok(Some("note lookup")));
+    assert_eq!(
+        key.constraint_doc(database),
+        Ok(Some("one note per id")),
+        "the index behind a key keeps its comment apart from the constraint's on PostgreSQL {major}"
+    );
+    let index_doc = |relation: &str, name: &str| {
+        table(database, relation)
+            .indices(database)
+            .expect("in database")
+            .find(|index| IndexLike::name(*index) == Some(name))
+            .unwrap_or_else(|| panic!("the index {name} on {relation} is recorded"))
+            .index_doc(database)
+            .expect("in database")
+    };
+    assert_eq!(index_doc("notes", "notes_by_body"), None);
+    assert_eq!(index_doc("events", "events_by_id"), Some("events in order"));
+    assert_eq!(
+        index_doc("events_low", "events_low_id_idx"),
+        None,
+        "the index a partition gets from its parent's starts undocumented on PostgreSQL {major}"
+    );
 }
 
 #[tokio::test]

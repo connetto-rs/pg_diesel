@@ -11,8 +11,9 @@ use sqlparser::ast::Action;
 
 use crate::{PgDieselDatabase, model_metadata::PgSequenceEntry};
 
+/// The `COMMENT ON SEQUENCE` text is what the database keeps for a sequence.
 impl Metadata for PgSequenceEntry {
-    type Meta = ();
+    type Meta = Option<String>;
 }
 
 impl SequenceLike for PgSequenceEntry {
@@ -20,6 +21,15 @@ impl SequenceLike for PgSequenceEntry {
 
     fn sequence_name(&self) -> &str {
         PgSequenceEntry::name(self)
+    }
+
+    fn sequence_doc<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
+        database
+            .sequence_metadata(self)
+            .map(Option::as_deref)
+            .ok_or_else(|| {
+                ObjectKind::Sequence.not_in_database(&format!("{}.{}", self.schema(), self.name()))
+            })
     }
 
     fn sequence_name_is_quoted(&self) -> bool {

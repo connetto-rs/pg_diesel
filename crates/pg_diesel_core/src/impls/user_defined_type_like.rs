@@ -1,8 +1,11 @@
 //! Implementation of [`UserDefinedTypeLike`] for [`PgUserDefinedType`].
 
-use sql_traits::traits::{
-    DataTypeLike, Enumeration, EnumerationKind, EnumerationMember, Metadata, StructuredField,
-    UserDefinedTypeKind, UserDefinedTypeLike,
+use sql_traits::{
+    errors::{LookupError, ObjectKind},
+    traits::{
+        DataTypeLike, Enumeration, EnumerationKind, EnumerationMember, Metadata, StructuredField,
+        UserDefinedTypeKind, UserDefinedTypeLike,
+    },
 };
 
 use crate::{
@@ -10,12 +13,20 @@ use crate::{
     model_metadata::{PgDataType, PgUserDefinedType},
 };
 
+/// The `COMMENT ON TYPE` text is what the database keeps for a type.
 impl Metadata for PgUserDefinedType {
-    type Meta = ();
+    type Meta = Option<String>;
 }
 
 impl UserDefinedTypeLike for PgUserDefinedType {
     type DB = PgDieselDatabase;
+
+    fn type_doc<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
+        database
+            .user_defined_type_metadata(self)
+            .map(Option::as_deref)
+            .ok_or_else(|| ObjectKind::Type.not_in_database(PgUserDefinedType::name(self)))
+    }
 
     fn name(&self) -> &str {
         PgUserDefinedType::name(self)
