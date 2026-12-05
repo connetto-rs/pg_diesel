@@ -1109,12 +1109,17 @@ fn type_and_domain_comments(database: &PgDieselDatabase, major: u32) {
         .find(|domain| DomainLike::name(*domain) == "positive")
         .expect("the domain is recorded");
     assert_eq!(domain.domain_doc(database), Ok(Some("a count")));
-    let constraints: Vec<(String, Option<&str>)> = domain
+    let constraints: Vec<(String, String, Option<&str>)> = domain
         .constraints(database)
         .expect("in database")
         .map(|constraint| {
             (
                 constraint.name().to_owned(),
+                constraint
+                    .expression()
+                    .to_string()
+                    .trim_matches(['(', ')'])
+                    .to_owned(),
                 constraint.constraint_doc(database).expect("in database"),
             )
         })
@@ -1122,10 +1127,14 @@ fn type_and_domain_comments(database: &PgDieselDatabase, major: u32) {
     assert_eq!(
         constraints,
         [
-            ("positive_nonzero".to_owned(), None),
-            ("positive_sign".to_owned(), Some("above zero")),
+            ("positive_nonzero".to_owned(), "VALUE <> 0".to_owned(), None),
+            (
+                "positive_sign".to_owned(),
+                "VALUE > 0".to_owned(),
+                Some("above zero")
+            ),
         ],
-        "each check keeps its own comment apart from the domain's on PostgreSQL {major}"
+        "each check keeps its expression and its own comment apart from the domain's on PostgreSQL {major}"
     );
     let detached = domain.clone();
     let absent = ObjectKind::Domain.not_in_database("positive");
