@@ -68,9 +68,17 @@ pub struct PgUserDefinedType {
     /// The declared type of a composite type, whose fields are its
     /// attributes, and `None` for every other kind.
     composite: Option<PgDataType>,
+    /// The OID of the type's `pg_type` row.
+    oid: u32,
 }
 
 impl PgUserDefinedType {
+    /// Returns the OID of the type's `pg_type` row.
+    #[must_use]
+    pub(crate) fn oid(&self) -> u32 {
+        self.oid
+    }
+
     /// Returns the name of the type.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -195,6 +203,7 @@ impl PgUserDefinedType {
                     kind,
                     enum_labels,
                     composite,
+                    oid,
                 })
             })
             .collect()

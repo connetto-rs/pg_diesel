@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use diesel::{
     ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
     dsl::sql,
-    sql_types::{Array, Nullable, Text},
+    sql_types::{Array, Nullable, Oid, Text},
 };
 use sql_traits::{
     errors::LookupError,
@@ -99,17 +99,44 @@ fn expression_calls(
     })
 }
 
-/// Returns the metadata of `index`, defined on `relation`, with the calls of
-/// its key and predicate resolved against `functions` under `search_path`.
+/// Returns the metadata of `index`, defined on `relation` and documented by
+/// `description`, with the calls of its key and predicate resolved against
+/// `functions` under `search_path`.
 fn index_metadata<On: IndexedRelation>(
     index: &PgIndexEntry<On>,
     relation: &Arc<On::Relation>,
+    description: Option<String>,
     functions: &[Arc<PgFunction>],
     search_path: &[(&str, bool)],
 ) -> IndexMetadata<On> {
     let key_calls = expression_calls(Some(index.expression()), functions, search_path);
     let predicate_calls = expression_calls(index.predicate(), functions, search_path);
-    IndexMetadata::new(Arc::clone(relation)).with_calls(key_calls, predicate_calls)
+    IndexMetadata::new(Arc::clone(relation))
+        .with_calls(key_calls, predicate_calls)
+        .with_description(description)
+}
+
+/// Returns the `COMMENT ON` text `pg_description` holds for every object
+/// the system catalog `catalog` lists, keyed by the object's OID.
+///
+/// # Errors
+///
+/// Returns a `diesel::result::Error` if the query fails.
+fn catalog_descriptions(
+    connection: &mut PgConnection,
+    catalog: &'static str,
+) -> Result<HashMap<u32, String>, diesel::result::Error> {
+    use crate::schema::pg_catalog::pg_description::pg_description;
+
+    Ok(pg_description::table
+        .filter(
+            pg_description::classoid.eq(sql::<Oid>(&format!("'pg_catalog.{catalog}'::regclass"))),
+        )
+        .filter(pg_description::objsubid.eq(0))
+        .select((pg_description::objoid, pg_description::description))
+        .load::<(u32, String)>(connection)?
+        .into_iter()
+        .collect())
 }
 
 /// Returns the pinned functions the calls of the bound body `definition`
@@ -559,6 +586,9 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 .into_iter()
                 .map(Arc::new)
                 .collect();
+        let mut relation_descriptions = catalog_descriptions(connection, "pg_class")?;
+        let mut type_descriptions = catalog_descriptions(connection, "pg_type")?;
+        let mut constraint_descriptions = catalog_descriptions(connection, "pg_constraint")?;
 
         let mut tables = Vec::new();
         let mut table_oids = value.tables.as_ref().map(|_| Vec::new());
@@ -632,17 +662,20 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             }
 
             for index in table_metadata.unique_index_arcs() {
-                let metadata = index_metadata(index, &table, &functions, &search_path);
+                let description = relation_descriptions.remove(&index.oid());
+                let metadata = index_metadata(index, &table, description, &functions, &search_path);
                 generic_builder = generic_builder.add_unique_index(Arc::clone(index), metadata);
             }
 
             for index in table_metadata.exclusion_index_arcs() {
-                let metadata = index_metadata(index, &table, &functions, &search_path);
+                let description = relation_descriptions.remove(&index.oid());
+                let metadata = index_metadata(index, &table, description, &functions, &search_path);
                 generic_builder = generic_builder.add_exclusion_index(Arc::clone(index), metadata);
             }
 
             for index in table_metadata.index_arcs() {
-                let metadata = index_metadata(index, &table, &functions, &search_path);
+                let description = relation_descriptions.remove(&index.oid());
+                let metadata = index_metadata(index, &table, description, &functions, &search_path);
                 generic_builder = generic_builder.add_index(Arc::clone(index), metadata);
             }
 
@@ -708,7 +741,8 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             );
             let view = Arc::new(PgViewDefinition::materialized(view, facts)?);
             for index in materialized_view_indexes(&view, version, connection)? {
-                let metadata = index_metadata(&index, &view, &functions, &search_path);
+                let description = relation_descriptions.remove(&index.oid());
+                let metadata = index_metadata(&index, &view, description, &functions, &search_path);
                 generic_builder =
                     generic_builder.add_materialized_view_index(Arc::new(index), metadata);
             }
@@ -716,7 +750,8 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
         }
 
         for sequence in sequences {
-            generic_builder = generic_builder.add_sequence(sequence, ());
+            let description = relation_descriptions.remove(&sequence.oid());
+            generic_builder = generic_builder.add_sequence(sequence, description);
         }
 
         for row in PgRuleEntry::load_filtered(&table_schemas, table_oids.as_deref(), connection)? {
@@ -739,17 +774,28 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             let metadata = DomainMetadata::new(
                 expression_calls(domain.default_expression(), &functions, &search_path),
                 domain
-                    .check_expressions()
+                    .checks()
                     .iter()
-                    .map(|check| expression_calls(Some(check), &functions, &search_path))
+                    .map(|check| {
+                        expression_calls(Some(check.expression()), &functions, &search_path)
+                    })
+                    .collect(),
+            )
+            .with_descriptions(
+                type_descriptions.remove(&domain.oid()),
+                domain
+                    .checks()
+                    .iter()
+                    .map(|check| constraint_descriptions.remove(&check.oid()))
                     .collect(),
             );
             generic_builder = generic_builder.add_domain(Arc::new(domain), metadata);
         }
 
         for user_defined_type in PgUserDefinedType::load_all(&table_schemas, &cache, connection)? {
+            let description = type_descriptions.remove(&user_defined_type.oid());
             generic_builder =
-                generic_builder.add_user_defined_type(Arc::new(user_defined_type), ());
+                generic_builder.add_user_defined_type(Arc::new(user_defined_type), description);
         }
 
         let mut role_memberships: std::collections::HashMap<u32, Vec<u32>> =

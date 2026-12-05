@@ -334,6 +334,12 @@ impl<On> PgIndexEntry<On> {
         self.model.indisreplident
     }
 
+    /// Returns the OID of the index.
+    #[must_use]
+    pub(crate) fn oid(&self) -> u32 {
+        self.model.indexrelid
+    }
+
     /// Returns the schema the index lives in.
     #[must_use]
     pub fn schema(&self) -> &str {

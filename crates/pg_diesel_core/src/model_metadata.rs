@@ -59,7 +59,7 @@ pub use pg_rule_entry::{PgRuleEntry, RuleDefinitionError};
 mod pg_extension_entry;
 pub use pg_extension_entry::PgExtensionEntry;
 mod pg_domain_entry;
-pub use pg_domain_entry::{DomainDefinitionError, PgDomainEntry};
+pub use pg_domain_entry::{DomainDefinitionError, PgDomainCheck, PgDomainEntry};
 mod domain_metadata;
 pub use domain_metadata::DomainMetadata;
 mod pg_role_membership;

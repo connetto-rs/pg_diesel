@@ -23,6 +23,10 @@ impl<On: IndexedRelation> Metadata for PgIndexEntry<On> {
 impl<On: IndexedRelation> IndexLike for PgIndexEntry<On> {
     type DB = PgDieselDatabase;
 
+    fn index_doc<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
+        Ok(metadata(self, database)?.description())
+    }
+
     fn name(&self) -> Option<&str> {
         Some(PgIndexEntry::name(self))
     }

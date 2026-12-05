@@ -63,6 +63,8 @@ pub enum DomainDefinitionError {
 /// expressions it holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PgDomainEntry {
+    /// The OID of the domain's `pg_type` row.
+    oid: u32,
     /// The stored name of the domain, in exact case.
     name: String,
     /// The stored name of the schema the domain lives in, in exact case.
@@ -72,12 +74,48 @@ pub struct PgDomainEntry {
     data_type: PgDataType,
     /// The expression the domain defaults to, as `pg_get_expr` prints it.
     default_expression: Option<Expr>,
-    /// The expression of each `CHECK` constraint of the domain, as
-    /// `pg_get_expr` prints it, in constraint name order.
-    check_expressions: Vec<Expr>,
+    /// The `CHECK` constraints of the domain, in constraint name order.
+    checks: Vec<PgDomainCheck>,
+}
+
+/// A `CHECK` constraint of a domain, read from `pg_constraint`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgDomainCheck {
+    /// The OID of the constraint's `pg_constraint` row.
+    oid: u32,
+    /// The stored name of the constraint, in exact case.
+    name: String,
+    /// The checked expression, as `pg_get_expr` prints it.
+    expression: Expr,
+}
+
+impl PgDomainCheck {
+    /// Returns the OID of the constraint's `pg_constraint` row.
+    #[must_use]
+    pub(crate) fn oid(&self) -> u32 {
+        self.oid
+    }
+
+    /// Returns the name of the constraint.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the checked expression.
+    #[must_use]
+    pub fn expression(&self) -> &Expr {
+        &self.expression
+    }
 }
 
 impl PgDomainEntry {
+    /// Returns the OID of the domain's `pg_type` row.
+    #[must_use]
+    pub(crate) fn oid(&self) -> u32 {
+        self.oid
+    }
+
     /// Returns the name of the domain.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -102,11 +140,11 @@ impl PgDomainEntry {
         self.default_expression.as_ref()
     }
 
-    /// Returns the expression of each `CHECK` constraint of the domain, in
-    /// constraint name order.
+    /// Returns the `CHECK` constraints of the domain, in constraint name
+    /// order.
     #[must_use]
-    pub fn check_expressions(&self) -> &[Expr] {
-        &self.check_expressions
+    pub fn checks(&self) -> &[PgDomainCheck] {
+        &self.checks
     }
 
     /// Loads every domain of the schemas `schemas` names, with the default
@@ -137,18 +175,20 @@ impl PgDomainEntry {
                 sql::<Nullable<Text>>("pg_get_expr(typdefaultbin, 0)"),
             ))
             .load::<(u32, String, String, u32, i32, i32, Option<String>)>(conn)?;
-        let mut checks: HashMap<u32, Vec<String>> = HashMap::new();
-        for (domain, printed) in pg_constraint::table
+        let mut checks: HashMap<u32, Vec<(u32, String, String)>> = HashMap::new();
+        for (domain, oid, name, printed) in pg_constraint::table
             .filter(pg_constraint::contypid.eq_any(rows.iter().map(|row| row.0)))
             .filter(pg_constraint::contype.eq("c"))
             .order_by(pg_constraint::conname)
             .select((
                 pg_constraint::contypid,
+                pg_constraint::oid,
+                pg_constraint::conname,
                 sql::<Text>("pg_get_expr(conbin, 0)"),
             ))
-            .load::<(u32, String)>(conn)?
+            .load::<(u32, u32, String, String)>(conn)?
         {
-            checks.entry(domain).or_default().push(printed);
+            checks.entry(domain).or_default().push((oid, name, printed));
         }
         rows.into_iter()
             .map(|(oid, name, schema, base, typmod, ndims, default)| {
@@ -177,18 +217,25 @@ impl PgDomainEntry {
                     })
                 };
                 let default_expression = default.map(parse).transpose()?;
-                let check_expressions = checks
+                let checks = checks
                     .remove(&oid)
                     .unwrap_or_default()
                     .into_iter()
-                    .map(parse)
+                    .map(|(oid, name, printed)| {
+                        Ok::<_, DomainDefinitionError>(PgDomainCheck {
+                            oid,
+                            name,
+                            expression: parse(printed)?,
+                        })
+                    })
                     .collect::<Result<_, _>>()?;
                 Ok(Self {
+                    oid,
                     name,
                     schema,
                     data_type,
                     default_expression,
-                    check_expressions,
+                    checks,
                 })
             })
             .collect()
