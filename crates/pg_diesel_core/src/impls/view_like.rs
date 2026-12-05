@@ -53,6 +53,10 @@ impl ViewLike for PgViewDefinition {
         Ok(held(self, database)?.owner())
     }
 
+    fn view_doc<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
+        Ok(held(self, database)?.description())
+    }
+
     fn owner_privileges<'db>(
         &'db self,
         database: &'db Self::DB,
@@ -109,6 +113,7 @@ mod tests {
             object_kind: ObjectKind::View,
             object: "app.absent".to_owned(),
         };
+        assert_eq!(view.view_doc(&database).as_ref().err(), Some(&absent));
         assert_eq!(
             ViewLike::owner_privileges(&view, &database).err(),
             Some(absent)

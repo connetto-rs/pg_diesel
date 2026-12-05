@@ -1999,6 +1999,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
             format!("{subject} / owner"),
             format!("{:?}", view.owner(self.database)?),
         );
+        self.text(
+            format!("{subject} / comment"),
+            format!("{:?}", view.view_doc(self.database)?),
+        );
         self.triggers(&schema, &name, &subject, view.triggers(self.database))?;
         Ok(())
     }
