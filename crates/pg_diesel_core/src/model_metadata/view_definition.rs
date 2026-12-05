@@ -34,11 +34,14 @@ pub struct PgViewDefinition {
     /// The relation-level privileges the owner's own `pg_class.relacl`
     /// entry holds.
     owner_privileges: Vec<Action>,
+    /// The `COMMENT ON` text documenting the view.
+    description: Option<String>,
     /// The parsed defining query, boxed to keep the struct small.
     definition: Box<Query>,
 }
 
-/// What `pg_class` records about a view beyond its definition.
+/// What `pg_class` and `pg_description` record about a view beyond its
+/// definition.
 #[derive(Debug, Clone, Default)]
 pub struct ViewFacts {
     /// The relation options `pg_class.reloptions` records, each as
@@ -47,6 +50,8 @@ pub struct ViewFacts {
     /// The relation-level privileges the owner's own `pg_class.relacl`
     /// entry holds, every one of them while the ACL is left implicit.
     pub owner_privileges: Vec<Action>,
+    /// The `COMMENT ON` text documenting the view.
+    pub description: Option<String>,
 }
 
 /// What stopped a catalog row from becoming a [`PgViewDefinition`].
@@ -149,6 +154,7 @@ impl PgViewDefinition {
             security_invoker: relation_option_is_set(&facts.options, "security_invoker"),
             check_option: recorded_check_option(&facts.options),
             owner_privileges: facts.owner_privileges,
+            description: facts.description,
             definition,
         })
     }
@@ -176,6 +182,7 @@ impl PgViewDefinition {
             security_invoker: relation_option_is_set(&facts.options, "security_invoker"),
             check_option: None,
             owner_privileges: facts.owner_privileges,
+            description: facts.description,
             definition,
         })
     }
@@ -202,6 +209,13 @@ impl PgViewDefinition {
     #[must_use]
     pub fn owner_privileges(&self) -> &[Action] {
         &self.owner_privileges
+    }
+
+    /// Returns the `COMMENT ON` text documenting the view, `None` when none
+    /// does.
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
     }
 
     /// Returns whether the view holds a stored snapshot.

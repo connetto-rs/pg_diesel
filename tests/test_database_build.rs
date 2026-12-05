@@ -92,7 +92,9 @@ CREATE TABLE app.events (id INTEGER, region TEXT) PARTITION BY LIST (region);
 CREATE TABLE app.events_north PARTITION OF app.events FOR VALUES IN ('north');
 
 CREATE VIEW app.parent_names AS SELECT id, name FROM app.parents;
+COMMENT ON VIEW app.parent_names IS 'names of the parents';
 CREATE MATERIALIZED VIEW app.parent_ids AS SELECT id FROM app.parents;
+COMMENT ON MATERIALIZED VIEW app.parent_ids IS 'ids of the parents';
 
 CREATE ROLE app_worker;
 
@@ -1788,17 +1790,23 @@ async fn test_database_build() {
             "the definition names the relation it selects from: {}",
             view.definition()
         );
+        assert_eq!(
+            view.view_doc(&database).expect("in database"),
+            Some("names of the parents")
+        );
         let materialized: Vec<&str> = database
             .materialized_views()
             .map(ViewLike::view_name)
             .collect();
         assert_eq!(materialized, vec!["parent_ids"]);
-        assert!(
-            database
-                .materialized_views()
-                .next()
-                .expect("the snapshot is recorded")
-                .is_materialized()
+        let snapshot = database
+            .materialized_views()
+            .next()
+            .expect("the snapshot is recorded");
+        assert!(snapshot.is_materialized());
+        assert_eq!(
+            snapshot.view_doc(&database).expect("in database"),
+            Some("ids of the parents")
         );
 
         // The schema itself is recorded, so unqualified names resolve.

@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use diesel::{
     ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
     dsl::sql,
-    sql_types::{Array, Text},
+    sql_types::{Array, Nullable, Text},
 };
 use sql_traits::{
     errors::LookupError,
@@ -141,10 +141,10 @@ fn bound_calls(
     Ok(pinned)
 }
 
-/// Returns what `pg_class` records about every view and materialized view in
-/// the schemas, keyed by the schema and name `pg_class` records the relation
-/// under, with the owner's privileges in the order a server of `version`
-/// lists table privileges.
+/// Returns what `pg_class` and `pg_description` record about every view and
+/// materialized view in the schemas, keyed by the schema and name `pg_class`
+/// records the relation under, with the owner's privileges in the order a
+/// server of `version` lists table privileges.
 ///
 /// # Errors
 ///
@@ -175,11 +175,18 @@ fn view_facts(
             pg_class::relname,
             pg_class::reloptions,
             owner_entry,
+            sql::<Nullable<Text>>("obj_description(pg_class.oid, 'pg_class')"),
         ))
-        .load::<(String, String, Option<Vec<String>>, Vec<String>)>(connection)?;
+        .load::<(
+            String,
+            String,
+            Option<Vec<String>>,
+            Vec<String>,
+            Option<String>,
+        )>(connection)?;
     Ok(rows
         .into_iter()
-        .map(|(schema, name, options, held)| {
+        .map(|(schema, name, options, held, description)| {
             let owner_privileges = version
                 .table_privileges()
                 .iter()
@@ -189,6 +196,7 @@ fn view_facts(
             let facts = ViewFacts {
                 options: options.unwrap_or_default(),
                 owner_privileges,
+                description,
             };
             ((schema, name), facts)
         })
