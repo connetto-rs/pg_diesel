@@ -3274,7 +3274,6 @@ async fn keys_follow_the_reader_privileges() {
         GRANT SELECT ON app.children TO reader;
         GRANT REFERENCES (parent_id) ON app.children TO reader;
         GRANT SELECT (id) ON app.hidden TO reader;
-        GRANT SELECT ON pg_catalog.pg_authid TO reader;
         SET ROLE reader;
         ",
         )
@@ -3317,5 +3316,57 @@ async fn keys_follow_the_reader_privileges() {
             (vec!["id"], vec![vec!["parent_id"]]),
             "PostgreSQL {major}"
         );
+    }
+}
+
+/// A reader that is not a superuser loads a schema with the role
+/// memberships and the policy roles a superuser reads.
+#[tokio::test]
+async fn reader_without_superuser_loads_memberships_and_policy_roles() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "reader_without_superuser_loads";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+        CREATE ROLE plain_reader NOINHERIT;
+        CREATE ROLE plain_editors;
+        GRANT plain_editors TO plain_reader;
+        CREATE SCHEMA app;
+        GRANT USAGE ON SCHEMA app TO plain_reader;
+        CREATE TABLE app.notes (id INTEGER PRIMARY KEY);
+        ALTER TABLE app.notes ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY notes_for_editors ON app.notes TO plain_editors USING (true);
+        GRANT SELECT ON app.notes TO plain_reader;
+        SET ROLE plain_reader;
+        ",
+        )
+        .expect("the fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("app")
+            .try_into()
+            .expect("the schema loads");
+        let membership = database
+            .role_memberships()
+            .find(|membership| membership.member_name() == "plain_reader")
+            .expect("the membership is read");
+        assert_eq!(
+            (membership.role_name(), membership.inherit_option()),
+            ("plain_editors", false),
+            "PostgreSQL {major}"
+        );
+        let policy = table(&database, "notes")
+            .policies(&database)
+            .expect("in database")
+            .next()
+            .expect("the policy is read");
+        let roles: Vec<String> = policy.roles(&database).map(ToString::to_string).collect();
+        assert_eq!(roles, ["\"plain_editors\""], "PostgreSQL {major}");
     }
 }
