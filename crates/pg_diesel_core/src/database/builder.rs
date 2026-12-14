@@ -31,16 +31,15 @@ use crate::{
     impls::string_to_action,
     model_metadata::{
         DomainDefinitionError, DomainMetadata, IndexDefinitionError, IndexMetadata,
-        IndexedRelation, OnMaterializedView, PgCastEntry, PgColumnGrant, PgDomainEntry,
-        PgExtensionEntry, PgFunction, PgIndexEntry, PgOperatorEntry, PgPolicy, PgRoleMembership,
-        PgRuleEntry, PgSchema, PgSequenceEntry, PgTable, PgTableError, PgTableGrant,
-        PgUserDefinedType, PgViewDefinition, RuleDefinitionError, TriggerDefinitionError,
-        TriggerMetadata, UserDefinedTypeError, ViewDefinitionError, ViewFacts,
-        catalog_identity::CatalogObjects,
+        IndexedRelation, PgCastEntry, PgColumnGrant, PgDomainEntry, PgExtensionEntry, PgFunction,
+        PgIndexEntry, PgOperatorEntry, PgPolicy, PgRoleMembership, PgRuleEntry, PgSchema,
+        PgSequenceEntry, PgTable, PgTableError, PgTableGrant, PgUserDefinedType, PgViewDefinition,
+        RuleDefinitionError, TriggerDefinitionError, TriggerMetadata, UserDefinedTypeError,
+        ViewDefinitionError, ViewFacts, catalog_identity::CatalogObjects,
     },
     models::{
-        PgDbRoleSetting, PgMatview, PgProc, PgRole, PgView, RoleSettingError, Table,
-        TableMetadataError,
+        LoadedTable, PgDbRoleSetting, PgMatview, PgProc, PgRole, PgView, RoleSettingError, Table,
+        TableMetadataError, TableRows,
     },
 };
 
@@ -170,10 +169,14 @@ fn bound_calls(
     Ok(pinned)
 }
 
-/// Returns what `pg_class` and `pg_description` record about every view and
-/// materialized view in the schemas, keyed by the schema and name `pg_class`
-/// records the relation under, with the owner's privileges in the order a
-/// server of `version` lists table privileges.
+/// The OID and the facts of each view and materialized view, by the schema
+/// and name `pg_class` records the relation under.
+type ViewFactsByName = HashMap<(String, String), (u32, ViewFacts)>;
+
+/// Returns the OID and what `pg_class` and `pg_description` record about
+/// every view and materialized view in the schemas, keyed by the schema and
+/// name `pg_class` records the relation under, with the owner's privileges
+/// in the order a server of `version` lists table privileges.
 ///
 /// # Errors
 ///
@@ -182,7 +185,7 @@ fn view_facts(
     connection: &mut PgConnection,
     schemas: &[String],
     version: ServerVersion,
-) -> Result<HashMap<(String, String), ViewFacts>, diesel::result::Error> {
+) -> Result<ViewFactsByName, diesel::result::Error> {
     use crate::{
         schema::pg_catalog::pg_namespace::pg_namespace, shared::schema::pg_catalog::pg_class,
     };
@@ -200,6 +203,7 @@ fn view_facts(
         .filter(pg_namespace::nspname.eq_any(schemas))
         .filter(pg_class::relkind.eq_any(&["v", "m"]))
         .select((
+            pg_class::oid,
             pg_namespace::nspname,
             pg_class::relname,
             pg_class::reloptions,
@@ -207,6 +211,7 @@ fn view_facts(
             sql::<Nullable<Text>>("obj_description(pg_class.oid, 'pg_class')"),
         ))
         .load::<(
+            u32,
             String,
             String,
             Option<Vec<String>>,
@@ -215,7 +220,7 @@ fn view_facts(
         )>(connection)?;
     Ok(rows
         .into_iter()
-        .map(|(schema, name, options, held, description)| {
+        .map(|(oid, schema, name, options, held, description)| {
             let owner_privileges = version
                 .table_privileges()
                 .iter()
@@ -227,57 +232,23 @@ fn view_facts(
                 owner_privileges,
                 description,
             };
-            ((schema, name), facts)
+            ((schema, name), (oid, facts))
         })
         .collect())
 }
 
-/// Returns the indexes `pg_index` records on the materialized view `view`,
-/// read from a server of `version`.
-///
-/// # Errors
-///
-/// Returns [`PgDatabaseBuildError::Diesel`] when a catalog query fails, and
-/// [`PgDatabaseBuildError::IndexDefinition`] when an index's printed key or
-/// predicate does not parse.
-fn materialized_view_indexes(
-    view: &PgViewDefinition,
-    version: ServerVersion,
-    connection: &mut PgConnection,
-) -> Result<Vec<PgIndexEntry<OnMaterializedView>>, PgDatabaseBuildError> {
-    use crate::{
-        schema::pg_catalog::pg_namespace::pg_namespace, shared::schema::pg_catalog::pg_class,
-    };
-
-    let oid: u32 = pg_class::table
-        .inner_join(pg_namespace::table.on(pg_namespace::oid.eq(pg_class::relnamespace)))
-        .filter(pg_namespace::nspname.eq(view.schema()))
-        .filter(pg_class::relname.eq(view.name()))
-        .filter(pg_class::relkind.eq("m"))
-        .select(pg_class::oid)
-        .first(connection)?;
-    let attributes = crate::models::attributes(oid, connection)?;
-    crate::models::indices(oid, version, connection)?
-        .into_iter()
-        .map(|row| {
-            // A materialized view carries no constraint for an index to back.
-            PgIndexEntry::from_catalog(row, view.schema().to_owned(), &attributes, None)
-                .map_err(PgDatabaseBuildError::from)
-        })
-        .collect()
-}
-
-/// Takes what `pg_class` records about the relation of the given schema and
-/// name out of `facts`, nothing when it recorded no such relation.
+/// Takes the OID and what `pg_class` records about the relation of the
+/// given schema and name out of `facts`, no OID and no facts when it
+/// recorded no such relation.
 fn view_facts_for(
-    facts: &mut HashMap<(String, String), ViewFacts>,
+    facts: &mut ViewFactsByName,
     schema: Option<&str>,
     name: Option<&str>,
-) -> ViewFacts {
+) -> (Option<u32>, ViewFacts) {
     schema
         .zip(name)
         .and_then(|(schema, name)| facts.remove(&(schema.to_owned(), name.to_owned())))
-        .unwrap_or_default()
+        .map_or_else(Default::default, |(oid, facts)| (Some(oid), facts))
 }
 
 #[derive(Default)]
@@ -593,28 +564,51 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
         let mut type_descriptions = catalog_descriptions(connection, "pg_type")?;
         let mut constraint_descriptions = catalog_descriptions(connection, "pg_constraint")?;
 
-        let mut tables = Vec::new();
-        let mut table_oids = value.tables.as_ref().map(|_| Vec::new());
-        for table_schema in &table_schemas {
-            let names = value
-                .tables
-                .as_ref()
-                .map(|selected| selected.get(table_schema).map_or(&[][..], Vec::as_slice));
-            if names.is_some_and(<[String]>::is_empty) {
-                continue;
-            }
-            for row in Table::load_filtered(connection, &table_catalog, table_schema, names)? {
-                let facts = row.table_facts(connection)?;
-                if let Some(oids) = &mut table_oids {
-                    oids.push(facts.oid);
+        let schema_names: Vec<&str> = table_schemas.iter().map(String::as_str).collect();
+        let selected_tables = match &value.tables {
+            None => Table::load_filtered(connection, &table_catalog, &schema_names, None)?,
+            Some(selected) => {
+                let names: Vec<&str> = table_schemas
+                    .iter()
+                    .filter_map(|schema| selected.get(schema))
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                if names.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut rows = Table::load_filtered(
+                        connection,
+                        &table_catalog,
+                        &schema_names,
+                        Some(&names),
+                    )?;
+                    rows.retain(|row| {
+                        selected
+                            .get(&row.table_schema)
+                            .is_some_and(|names| names.contains(&row.table_name))
+                    });
+                    rows
                 }
-                let partition_strategy = row.partition_strategy(connection)?;
-                tables.push(Arc::new(PgTable::new(
-                    row,
-                    partition_strategy.as_deref(),
-                    &facts,
-                )?));
             }
+        };
+        let mut table_rows =
+            TableRows::load(&selected_tables, &table_catalog, version, connection)?;
+
+        let mut tables = Vec::with_capacity(selected_tables.len());
+        let mut table_oids = value.tables.as_ref().map(|_| Vec::new());
+        for row in selected_tables {
+            let oid = table_rows
+                .oid(&row)
+                .ok_or(diesel::result::Error::NotFound)?;
+            let facts = table_rows
+                .facts
+                .get(&oid)
+                .ok_or(diesel::result::Error::NotFound)?;
+            if let Some(oids) = &mut table_oids {
+                oids.push(oid);
+            }
+            tables.push(Arc::new(PgTable::new(row, facts)?));
         }
 
         tables.sort_by(|left, right| {
@@ -630,8 +624,11 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 Arc::clone(&table),
             );
 
-            let table_metadata =
-                table.metadata(connection, version, &value.denylist_types, &cache)?;
+            let LoadedTable {
+                metadata: table_metadata,
+                foreign_keys,
+                policies,
+            } = table.metadata(&mut table_rows, version, &value.denylist_types, &cache)?;
 
             for column in table_metadata.column_arcs() {
                 let metadata = table_metadata
@@ -664,9 +661,8 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                     generic_builder.add_check_constraint(Arc::clone(check_constraint), metadata);
             }
 
-            for fk in table_metadata.foreign_key_arcs() {
-                let metadata = fk.model().metadata(Arc::clone(&table), connection)?;
-                generic_builder = generic_builder.add_foreign_key(Arc::clone(fk), metadata);
+            for (foreign_key, metadata) in foreign_keys {
+                generic_builder = generic_builder.add_foreign_key(foreign_key, metadata);
             }
 
             for index in table_metadata.unique_index_arcs() {
@@ -690,7 +686,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 generic_builder = generic_builder.add_index(Arc::clone(index), metadata);
             }
 
-            for policy in table_metadata.policies() {
+            for (policy, definition) in policies {
                 let parse_expr = |sql: Option<String>| -> Option<Expr> {
                     Parser::new(&PostgreSqlDialect {})
                         .try_with_sql(&sql?)
@@ -699,24 +695,17 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                         .ok()
                 };
 
-                let (using, check) = crate::models::pg_policy_table::cached_queries::expressions(
-                    policy.model(),
-                    connection,
-                )?;
-                let using_expression = parse_expr(using);
-                let check_expression = parse_expr(check);
+                let using_expression = parse_expr(definition.using);
+                let check_expression = parse_expr(definition.check);
 
-                let mut roles = Vec::new();
-                for role in crate::models::pg_policy_table::cached_queries::roles(
-                    policy.model(),
-                    connection,
-                )? {
+                let mut roles = Vec::with_capacity(definition.roles.len());
+                for role in definition.roles {
                     policies_by_role
-                        .entry(role.rolname.clone())
+                        .entry(role.clone())
                         .or_default()
-                        .push(Arc::clone(policy));
+                        .push(Arc::clone(&policy));
                     // A stored name, quoted so that folding cannot rename it.
-                    roles.push(Owner::Ident(Ident::with_quote('"', role.rolname)));
+                    roles.push(Owner::Ident(Ident::with_quote('"', role)));
                 }
 
                 let metadata = crate::model_metadata::PolicyMetadata::new(
@@ -727,7 +716,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                     roles,
                 );
 
-                generic_builder = generic_builder.add_policy(Arc::clone(policy), metadata);
+                generic_builder = generic_builder.add_policy(policy, metadata);
             }
 
             generic_builder = generic_builder.add_table(table, table_metadata)?;
@@ -735,7 +724,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
 
         let mut view_facts = view_facts(connection, &table_schemas, version)?;
         for view in PgView::load_all(&table_schemas, connection)? {
-            let facts = view_facts_for(
+            let (_, facts) = view_facts_for(
                 &mut view_facts,
                 view.schemaname.as_deref(),
                 view.viewname.as_deref(),
@@ -743,14 +732,31 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             generic_builder =
                 generic_builder.add_view(Arc::new(PgViewDefinition::plain(view, facts)?), ());
         }
+        let mut materialized_views = Vec::new();
         for view in PgMatview::load_all(&table_schemas, connection)? {
-            let facts = view_facts_for(
+            let (oid, facts) = view_facts_for(
                 &mut view_facts,
                 view.schemaname.as_deref(),
                 view.matviewname.as_deref(),
             );
-            let view = Arc::new(PgViewDefinition::materialized(view, facts)?);
-            for index in materialized_view_indexes(&view, version, connection)? {
+            let oid = oid.ok_or(diesel::result::Error::NotFound)?;
+            materialized_views.push((oid, Arc::new(PgViewDefinition::materialized(view, facts)?)));
+        }
+        let (mut view_attributes, mut view_indices) = if materialized_views.is_empty() {
+            (HashMap::new(), HashMap::new())
+        } else {
+            let oids: Vec<u32> = materialized_views.iter().map(|(oid, _)| *oid).collect();
+            (
+                crate::models::attributes(&oids, connection)?,
+                crate::models::indices(&oids, version, connection)?,
+            )
+        };
+        for (oid, view) in materialized_views {
+            let attributes = view_attributes.remove(&oid).unwrap_or_default();
+            for row in view_indices.remove(&oid).unwrap_or_default() {
+                // A materialized view carries no constraint for an index to back.
+                let index =
+                    PgIndexEntry::from_catalog(row, view.schema().to_owned(), &attributes, None)?;
                 let description = relation_descriptions.remove(&index.oid());
                 let metadata =
                     index_metadata(&index, &view, description, &functions_by_name, &search_path);
@@ -813,28 +819,14 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 generic_builder.add_user_defined_type(Arc::new(user_defined_type), description);
         }
 
-        let mut role_memberships: std::collections::HashMap<u32, Vec<u32>> =
-            std::collections::HashMap::new();
-        let mut roles_map: std::collections::HashMap<u32, Arc<PgRole>> =
-            std::collections::HashMap::new();
-
-        for role in roles {
-            let role_rc = Arc::clone(&role);
-
-            if let Some(role_oid) = role.oid {
-                roles_map.insert(role_oid, Arc::clone(&role_rc));
-
-                let member_of_oids =
-                    crate::models::pg_role::cached_queries::member_of(&role, connection)?;
-
-                role_memberships.insert(role_oid, member_of_oids);
-            }
-        }
+        let mut role_memberships = crate::models::pg_role::cached_queries::memberships(connection)?;
+        let roles_map: HashMap<u32, Arc<PgRole>> = roles
+            .into_iter()
+            .filter_map(|role| Some((role.oid?, role)))
+            .collect();
 
         for (role_oid, role_rc) in &roles_map {
-            let Some(member_of_oids) = role_memberships.get(role_oid) else {
-                continue;
-            };
+            let member_of_oids = role_memberships.remove(role_oid).unwrap_or_default();
 
             let member_of: Vec<Arc<PgRole>> = member_of_oids
                 .iter()

@@ -2,9 +2,18 @@
 
 mod test_utils;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
-use diesel::{PgConnection, connection::SimpleConnection};
+use diesel::{
+    Connection, PgConnection,
+    connection::{InstrumentationEvent, SimpleConnection},
+};
 use pg_diesel::dialect::PostgresDialect;
 use pg_diesel::sqlparser::{
     ast::{
@@ -2760,5 +2769,59 @@ async fn test_database_build() {
             .find(|user_type| user_type.name() == "placeholder")
             .expect("the shell type is recorded");
         assert_eq!(placeholder.kind(), UserDefinedTypeKind::Shell);
+    }
+}
+
+/// Returns how many statements a load of the `app` tables `tables` runs.
+fn load_statements(conn: &mut PgConnection, database_name: &str, tables: &[&str]) -> usize {
+    let statements = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&statements);
+    conn.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+        if matches!(event, InstrumentationEvent::StartQuery { .. }) {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+        .connection(conn)
+        .catalog(database_name)
+        .schema("app")
+        .tables(tables.iter().map(|table| ("app", *table)))
+        .try_into()
+        .expect("the selected tables load");
+    assert_eq!(
+        database.tables().count() + database.foreign_tables().count(),
+        tables.len()
+    );
+    statements.load(Ordering::Relaxed)
+}
+
+/// A load runs as many statements for one table as for every table with
+/// their columns, keys, indexes and policies.
+#[tokio::test]
+async fn load_statements_do_not_grow_with_the_selection() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "load_statements";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(FIXTURE).expect("the fixture applies");
+
+        let every_table = [
+            "children",
+            "docs",
+            "events",
+            "events_north",
+            "notes",
+            "parents",
+            "remote_lines",
+            "secret_notes",
+        ];
+        assert_eq!(
+            load_statements(&mut conn, database_name, &["notes"]),
+            load_statements(&mut conn, database_name, &every_table),
+            "PostgreSQL {major} runs the same statements for one table and for all"
+        );
     }
 }

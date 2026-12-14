@@ -219,6 +219,7 @@ impl<On> PgIndexEntry<On> {
             nulls_not_distinct,
             definition,
             predicate,
+            constraint_backed: _,
         } = row;
         let key =
             printed_key(&definition).map_err(|source| IndexDefinitionError::UnparsableKey {
