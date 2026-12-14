@@ -385,10 +385,10 @@ pub(crate) mod pg_catalog {
     use crate::schema::{
         information_schema::columns::columns,
         pg_catalog::{
-            pg_am::pg_am, pg_attrdef::pg_attrdef, pg_authid::pg_authid, pg_depend::pg_depend,
+            pg_am::pg_am, pg_attrdef::pg_attrdef, pg_depend::pg_depend,
             pg_description::pg_description, pg_namespace::pg_namespace, pg_proc::pg_proc,
-            pg_rewrite::pg_rewrite, pg_sequence::pg_sequence, pg_trigger::pg_trigger,
-            pg_type::pg_type,
+            pg_rewrite::pg_rewrite, pg_roles::pg_roles, pg_sequence::pg_sequence,
+            pg_trigger::pg_trigger, pg_type::pg_type,
         },
     };
     diesel::allow_tables_to_appear_in_same_query!(
@@ -421,5 +421,5 @@ pub(crate) mod pg_catalog {
     diesel::allow_tables_to_appear_in_same_query!(pg_collation, pg_namespace);
     diesel::allow_tables_to_appear_in_same_query!(pg_class, pg_type);
     diesel::allow_tables_to_appear_in_same_query!(pg_collation, pg_type);
-    diesel::allow_tables_to_appear_in_same_query!(pg_auth_members, pg_authid);
+    diesel::allow_tables_to_appear_in_same_query!(pg_auth_members, pg_roles);
 }

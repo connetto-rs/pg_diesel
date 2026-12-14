@@ -595,7 +595,7 @@ pub(crate) struct PolicyRow {
     pub(crate) using: Option<String>,
     /// The `WITH CHECK` expression, as SQL.
     pub(crate) check: Option<String>,
-    /// The `pg_authid.rolname` of each role `polroles` lists.
+    /// The `pg_roles.rolname` of each role `polroles` lists.
     pub(crate) roles: Vec<String>,
 }
 
@@ -619,8 +619,8 @@ pub(crate) fn policies(
             sql::<Nullable<Text>>("pg_get_expr(polqual, polrelid)"),
             sql::<Nullable<Text>>("pg_get_expr(polwithcheck, polrelid)"),
             sql::<Array<Text>>(
-                "ARRAY(SELECT pg_authid.rolname::text FROM pg_catalog.pg_authid \
-                 WHERE pg_authid.oid = ANY(pg_policy.polroles))",
+                "ARRAY(SELECT pg_roles.rolname::text FROM pg_catalog.pg_roles \
+                 WHERE pg_roles.oid = ANY(pg_policy.polroles))",
             ),
         ))
         .load::<PolicyRow>(conn)?;

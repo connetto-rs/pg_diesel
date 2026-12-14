@@ -9,10 +9,12 @@
 
 use std::collections::BTreeMap;
 
-use diesel::{ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl};
+use diesel::{
+    ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection, QueryDsl, RunQueryDsl,
+};
 
 use crate::{
-    database::CatalogCache, schema::pg_catalog::pg_authid::pg_authid,
+    database::CatalogCache, schema::pg_catalog::pg_roles::pg_roles,
     shared::schema::pg_catalog::pg_auth_members,
 };
 
@@ -24,8 +26,6 @@ pub struct MembershipGrant {
     pub roleid: u32,
     /// The OID of the member.
     pub member: u32,
-    /// The stored name of the member.
-    pub member_name: String,
     /// Whether the grant carries `ADMIN`.
     pub admin_option: bool,
     /// Whether the grant carries `INHERIT`.
@@ -44,26 +44,24 @@ impl MembershipGrant {
     /// Returns a `diesel::result::Error` if the query fails.
     pub fn load_before_16(conn: &mut PgConnection) -> Result<Vec<Self>, diesel::result::Error> {
         Ok(pg_auth_members::table
-            .inner_join(pg_authid::table.on(pg_auth_members::member.eq(pg_authid::oid)))
+            .inner_join(
+                pg_roles::table.on(pg_roles::oid.assume_not_null().eq(pg_auth_members::member)),
+            )
             .select((
                 pg_auth_members::roleid,
                 pg_auth_members::member,
-                pg_authid::rolname,
                 pg_auth_members::admin_option,
-                pg_authid::rolinherit,
+                pg_roles::rolinherit.assume_not_null(),
             ))
-            .load::<(u32, u32, String, bool, bool)>(conn)?
+            .load::<(u32, u32, bool, bool)>(conn)?
             .into_iter()
-            .map(
-                |(roleid, member, member_name, admin_option, member_inherits)| Self {
-                    roleid,
-                    member,
-                    member_name,
-                    admin_option,
-                    inherit_option: member_inherits,
-                    set_option: true,
-                },
-            )
+            .map(|(roleid, member, admin_option, member_inherits)| Self {
+                roleid,
+                member,
+                admin_option,
+                inherit_option: member_inherits,
+                set_option: true,
+            })
             .collect())
     }
 }
@@ -119,21 +117,19 @@ impl PgRoleMembership {
     /// Folds the per-grantor `grants` to one membership per granted role
     /// and member, each option in effect when any grant carries it.
     pub(crate) fn fold(grants: Vec<MembershipGrant>, cache: &CatalogCache) -> Vec<Self> {
-        let mut folded: BTreeMap<(u32, u32), (String, bool, bool, bool)> = BTreeMap::new();
+        let mut folded: BTreeMap<(u32, u32), (bool, bool, bool)> = BTreeMap::new();
         for grant in grants {
-            let entry = folded
-                .entry((grant.roleid, grant.member))
-                .or_insert_with(|| (grant.member_name, false, false, false));
-            entry.1 |= grant.admin_option;
-            entry.2 |= grant.inherit_option;
-            entry.3 |= grant.set_option;
+            let entry = folded.entry((grant.roleid, grant.member)).or_default();
+            entry.0 |= grant.admin_option;
+            entry.1 |= grant.inherit_option;
+            entry.2 |= grant.set_option;
         }
         folded
             .into_iter()
-            .filter_map(|((roleid, _), (member_name, admin, inherit, set))| {
+            .filter_map(|((roleid, member), (admin, inherit, set))| {
                 Some(Self {
                     role_name: cache.role(roleid)?.to_string(),
-                    member_name,
+                    member_name: cache.role(member)?.to_string(),
                     admin_option: admin,
                     inherit_option: inherit,
                     set_option: set,

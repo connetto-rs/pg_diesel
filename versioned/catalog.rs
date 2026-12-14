@@ -36,15 +36,13 @@ impl VersionCatalog for Catalog {
         _version: ServerVersion,
         conn: &mut PgConnection,
     ) -> Result<Vec<MembershipGrant>, diesel::result::Error> {
-        use crate::schema::pg_catalog::{pg_auth_members::pg_auth_members, pg_authid::pg_authid};
-        use diesel::{ExpressionMethods, JoinOnDsl, QueryDsl, RunQueryDsl};
+        use crate::schema::pg_catalog::pg_auth_members::pg_auth_members;
+        use diesel::{QueryDsl, RunQueryDsl};
 
         pg_auth_members::table
-            .inner_join(pg_authid::table.on(pg_auth_members::member.eq(pg_authid::oid)))
             .select((
                 pg_auth_members::roleid,
                 pg_auth_members::member,
-                pg_authid::rolname,
                 pg_auth_members::admin_option,
                 pg_auth_members::inherit_option,
                 pg_auth_members::set_option,
