@@ -260,8 +260,9 @@ pub(crate) fn foreign_keys(
                     && key.usage.constraint_schema == usage.constraint_schema
                     && key.usage.constraint_catalog == usage.constraint_catalog =>
             {
+                let next_position = key.host_columns.len() + 1;
                 if usize::try_from(usage.ordinal_position)
-                    .is_ok_and(|position| position == key.host_columns.len() + 1)
+                    .is_ok_and(|position| position == next_position)
                 {
                     key.host_columns.push(usage.column_name);
                 }
