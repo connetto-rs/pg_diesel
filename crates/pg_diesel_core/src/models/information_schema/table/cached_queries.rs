@@ -7,8 +7,8 @@ use std::{
 };
 
 use diesel::{
-    BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection,
-    QueryDsl, Queryable, RunQueryDsl, SelectableHelper,
+    ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, Queryable, QueryableByName, RunQueryDsl,
+    SelectableHelper,
     dsl::sql,
     sql_types::{Array, Bool, Nullable, Oid, Text},
 };
@@ -102,93 +102,6 @@ pub(crate) fn columns(
     }))
 }
 
-/// Returns the names of the primary key columns of the tables named
-/// `table_names` in `table_schemas`, by the OID `oids` holds for their
-/// table, each in key order.
-pub(crate) fn primary_key_columns(
-    table_catalog: &str,
-    table_schemas: &[&str],
-    table_names: &[&str],
-    oids: &RelationOids,
-    conn: &mut PgConnection,
-) -> Result<HashMap<u32, Vec<String>>, diesel::result::Error> {
-    use crate::{
-        schema::information_schema::{columns::columns, key_column_usage::key_column_usage},
-        shared::schema::information_schema::table_constraints,
-    };
-    let rows = key_column_usage::table
-        .inner_join(
-            columns::table.on(key_column_usage::table_name
-                .nullable()
-                .eq(columns::table_name.nullable())
-                .and(
-                    key_column_usage::table_schema
-                        .nullable()
-                        .eq(columns::table_schema.nullable()),
-                )
-                .and(
-                    key_column_usage::table_catalog
-                        .nullable()
-                        .eq(columns::table_catalog.nullable()),
-                )
-                .and(
-                    key_column_usage::column_name
-                        .nullable()
-                        .eq(columns::column_name.nullable()),
-                )),
-        )
-        .inner_join(
-            table_constraints::table.on(key_column_usage::constraint_name
-                .nullable()
-                .eq(table_constraints::constraint_name.nullable())
-                .and(
-                    key_column_usage::constraint_schema
-                        .nullable()
-                        .eq(table_constraints::constraint_schema.nullable()),
-                )
-                .and(
-                    key_column_usage::constraint_catalog
-                        .nullable()
-                        .eq(table_constraints::constraint_catalog.nullable()),
-                )
-                .and(
-                    key_column_usage::table_name
-                        .nullable()
-                        .eq(table_constraints::table_name.nullable()),
-                )
-                .and(
-                    key_column_usage::table_schema
-                        .nullable()
-                        .eq(table_constraints::table_schema.nullable()),
-                )
-                .and(
-                    key_column_usage::table_catalog
-                        .nullable()
-                        .eq(table_constraints::table_catalog.nullable()),
-                )),
-        )
-        .filter(key_column_usage::table_name.eq_any(table_names))
-        .filter(key_column_usage::table_schema.eq_any(table_schemas))
-        .filter(key_column_usage::table_catalog.eq(table_catalog))
-        .filter(table_constraints::constraint_type.eq("PRIMARY KEY"))
-        .order_by((
-            key_column_usage::table_schema,
-            key_column_usage::table_name,
-            key_column_usage::ordinal_position,
-        ))
-        .select((
-            key_column_usage::table_schema,
-            key_column_usage::table_name,
-            columns::column_name,
-        ))
-        .load::<(String, String, String)>(conn)?;
-    Ok(oids
-        .grouped(rows, |(schema, name, _)| (schema.as_str(), name.as_str()))
-        .into_iter()
-        .map(|(oid, rows)| (oid, rows.into_iter().map(|(_, _, column)| column).collect()))
-        .collect())
-}
-
 /// A key as `key_column_usage` lists it, with the columns it holds.
 #[derive(Debug)]
 pub(crate) struct KeyUsage {
@@ -199,43 +112,90 @@ pub(crate) struct KeyUsage {
     pub(crate) host_columns: Vec<String>,
 }
 
-/// Returns the primary, unique and foreign keys of the tables named
-/// `table_names` in `table_schemas`, by the OID `oids` holds for their table,
-/// each table's ordered by constraint name.
-pub(crate) fn key_usages(
-    table_catalog: &str,
-    table_schemas: &[&str],
-    table_names: &[&str],
-    oids: &RelationOids,
+/// A `key_column_usage` row beside the OID of its table and whether
+/// `table_constraints` lists its key as the table's primary key.
+#[derive(QueryableByName)]
+struct KeyRow {
+    /// The OID of the table.
+    #[diesel(sql_type = Oid)]
+    table_oid: u32,
+    /// The row `key_column_usage` holds.
+    #[diesel(embed)]
+    usage: KeyColumnUsage,
+    /// Whether `table_constraints` lists the key as the primary key.
+    #[diesel(sql_type = Bool)]
+    listed_primary_key: bool,
+}
+
+/// The `key_column_usage` rows of the tables with the OIDs `$1`, computed
+/// as the view computes them on `PostgreSQL` 14 to 18, privilege filter
+/// included, with the `table_constraints` privilege filter of a primary key.
+const KEY_ROWS: &str = "SELECT ss.roid AS table_oid, \
+     current_database()::text AS constraint_catalog, \
+     ss.nc_nspname::text AS constraint_schema, \
+     ss.conname::text AS constraint_name, \
+     current_database()::text AS table_catalog, \
+     ss.nr_nspname::text AS table_schema, \
+     ss.relname::text AS table_name, \
+     a.attname::text AS column_name, \
+     (ss.x).n AS ordinal_position, \
+     CASE WHEN ss.contype = 'f' \
+         THEN information_schema._pg_index_position(ss.conindid, ss.confkey[(ss.x).n]) \
+     END AS position_in_unique_constraint, \
+     ss.contype = 'p' AND (pg_has_role(ss.relowner, 'USAGE') \
+         OR has_table_privilege(ss.roid, 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+         OR has_any_column_privilege(ss.roid, 'INSERT, UPDATE, REFERENCES')) AS listed_primary_key \
+     FROM pg_catalog.pg_attribute AS a, \
+     (SELECT r.oid AS roid, r.relname, r.relowner, nc.nspname AS nc_nspname, \
+         nr.nspname AS nr_nspname, c.conname, c.contype, c.conindid, c.confkey, \
+         information_schema._pg_expandarray(c.conkey) AS x \
+      FROM pg_catalog.pg_namespace AS nr, pg_catalog.pg_class AS r, \
+         pg_catalog.pg_namespace AS nc, pg_catalog.pg_constraint AS c \
+      WHERE nr.oid = r.relnamespace AND r.oid = c.conrelid AND nc.oid = c.connamespace \
+         AND c.contype IN ('p', 'u', 'f') AND r.relkind IN ('r', 'p') \
+         AND NOT pg_is_other_temp_schema(nr.oid) AND r.oid = ANY($1)) AS ss \
+     WHERE ss.roid = a.attrelid AND a.attnum = (ss.x).x AND NOT a.attisdropped \
+         AND (pg_has_role(ss.relowner, 'USAGE') \
+         OR has_column_privilege(ss.roid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES')) \
+     ORDER BY ss.nr_nspname, ss.relname, ss.nc_nspname, ss.conname, (ss.x).n";
+
+/// The primary, unique and foreign keys of each table, each table's ordered
+/// by constraint name, and the names of each table's primary key columns in
+/// key order, as the `information_schema` views show them to the reader.
+type Keys = (HashMap<u32, Vec<KeyUsage>>, HashMap<u32, Vec<String>>);
+
+/// Returns the keys of the tables with the OIDs `table_oids`, by the OID of
+/// the table.
+///
+/// The views would filter every key of the database by name, so the rows
+/// are read from `pg_catalog` with the same privilege filters.
+pub(crate) fn keys(
+    table_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<HashMap<u32, Vec<KeyUsage>>, diesel::result::Error> {
-    use crate::schema::information_schema::key_column_usage::key_column_usage;
-    let rows = key_column_usage::table
-        .filter(key_column_usage::table_name.eq_any(table_names))
-        .filter(key_column_usage::table_schema.eq_any(table_schemas))
-        .filter(key_column_usage::table_catalog.eq(table_catalog))
-        .order_by((
-            key_column_usage::table_schema,
-            key_column_usage::table_name,
-            key_column_usage::constraint_catalog,
-            key_column_usage::constraint_schema,
-            key_column_usage::constraint_name,
-            key_column_usage::ordinal_position,
-        ))
-        .select(KeyColumnUsage::as_select())
-        .load::<KeyColumnUsage>(conn)?;
+) -> Result<Keys, diesel::result::Error> {
+    let rows = diesel::sql_query(KEY_ROWS)
+        .bind::<Array<Oid>, _>(table_oids)
+        .load::<KeyRow>(conn)?;
 
     let mut keys: HashMap<u32, Vec<KeyUsage>> = HashMap::new();
-    for usage in rows {
-        let Some(oid) = oids.get(&usage.table_schema, &usage.table_name) else {
-            continue;
-        };
-        let table_keys = keys.entry(oid).or_default();
+    let mut primary_key_columns: HashMap<u32, Vec<String>> = HashMap::new();
+    for KeyRow {
+        table_oid,
+        usage,
+        listed_primary_key,
+    } in rows
+    {
+        if listed_primary_key {
+            primary_key_columns
+                .entry(table_oid)
+                .or_default()
+                .push(usage.column_name.clone());
+        }
+        let table_keys = keys.entry(table_oid).or_default();
         match table_keys.last_mut() {
             Some(key)
                 if key.usage.constraint_name == usage.constraint_name
-                    && key.usage.constraint_schema == usage.constraint_schema
-                    && key.usage.constraint_catalog == usage.constraint_catalog =>
+                    && key.usage.constraint_schema == usage.constraint_schema =>
             {
                 key.host_columns.push(usage.column_name);
             }
@@ -245,7 +205,7 @@ pub(crate) fn key_usages(
             }),
         }
     }
-    Ok(keys)
+    Ok((keys, primary_key_columns))
 }
 
 /// An index row with the name `pg_class` records the index relation under,
@@ -1168,6 +1128,7 @@ impl TableRows {
             .iter()
             .filter_map(|table| oids.get(&table.table_schema, &table.table_name))
             .collect();
+        let (key_usages, primary_key_columns) = keys(&table_oids, conn)?;
         Ok(Self {
             facts,
             attributes: attributes(&table_oids, conn)?,
@@ -1177,11 +1138,11 @@ impl TableRows {
             not_null_constraint_names: not_null_constraint_names(&table_oids, conn)?,
             columns: columns(table_catalog, &schemas, &names, &oids, conn)?,
             check_constraints: PgCheckConstraint::load_rows(&table_oids, version, conn)?,
-            key_usages: key_usages(table_catalog, &schemas, &names, &oids, conn)?,
+            key_usages,
             foreign_key_constraints: foreign_key_constraints(&table_oids, version, conn)?,
             index_constraints: index_constraints(&table_oids, conn)?,
             indices: indices(&table_oids, version, conn)?,
-            primary_key_columns: primary_key_columns(table_catalog, &schemas, &names, &oids, conn)?,
+            primary_key_columns,
             policies: policies(&table_oids, conn)?,
             parents: parents(&table_oids, conn)?,
             acl_entries: table_acl_entries(&table_oids, conn)?,

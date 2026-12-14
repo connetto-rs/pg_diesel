@@ -3241,3 +3241,81 @@ async fn selected_load_answers_as_the_full_load() {
         );
     }
 }
+
+/// A reader with partial privileges sees the primary and foreign keys the
+/// `information_schema` views show it. A key column it holds no privilege on
+/// hides its foreign key, and a primary key stays hidden unless it holds a
+/// privilege beyond `SELECT` on the table.
+#[tokio::test]
+async fn keys_follow_the_reader_privileges() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "keys_follow_the_reader_privileges";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+        CREATE ROLE reader;
+        CREATE SCHEMA app;
+        GRANT USAGE ON SCHEMA app TO reader;
+        CREATE TABLE app.parents (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+        CREATE TABLE app.children (
+            b INTEGER,
+            a INTEGER,
+            parent_id INTEGER REFERENCES app.parents (id),
+            PRIMARY KEY (a, b)
+        );
+        CREATE TABLE app.hidden (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES app.parents (id));
+        CREATE TABLE app.mine (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES app.parents (id));
+        ALTER TABLE app.mine OWNER TO reader;
+        GRANT SELECT (id) ON app.parents TO reader;
+        GRANT SELECT ON app.children TO reader;
+        GRANT REFERENCES (parent_id) ON app.children TO reader;
+        GRANT SELECT (id) ON app.hidden TO reader;
+        GRANT SELECT ON pg_catalog.pg_authid TO reader;
+        SET ROLE reader;
+        ",
+        )
+        .expect("the privilege fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("app")
+            .try_into()
+            .expect("the schema loads");
+        let keys = |name: &str| {
+            let loaded = table(&database, name);
+            let primary: Vec<&str> = loaded
+                .primary_key_columns(&database)
+                .expect("in database")
+                .map(ColumnLike::column_name)
+                .collect();
+            let foreign: Vec<Vec<&str>> = loaded
+                .foreign_keys(&database)
+                .expect("in database")
+                .map(|key| {
+                    key.host_columns(&database)
+                        .expect("in database")
+                        .map(ColumnLike::column_name)
+                        .collect()
+                })
+                .collect();
+            (primary, foreign)
+        };
+        assert_eq!(keys("parents"), (vec![], vec![]), "PostgreSQL {major}");
+        assert_eq!(
+            keys("children"),
+            (vec!["a", "b"], vec![vec!["parent_id"]]),
+            "PostgreSQL {major}"
+        );
+        assert_eq!(keys("hidden"), (vec![], vec![]), "PostgreSQL {major}");
+        assert_eq!(
+            keys("mine"),
+            (vec!["id"], vec![vec!["parent_id"]]),
+            "PostgreSQL {major}"
+        );
+    }
+}
