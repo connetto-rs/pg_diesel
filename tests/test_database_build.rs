@@ -17,9 +17,10 @@ use diesel::{
 use pg_diesel::dialect::PostgresDialect;
 use pg_diesel::sqlparser::{
     ast::{
-        ArgMode, ConstraintReferenceMatchKind, Expr, Function, FunctionCalledOnNull,
-        FunctionSecurity, GeneratedExpressionMode, InTarget, ReferentialAction, SelectItem,
-        SetExpr, Statement, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
+        ArgMode, ConstraintReferenceMatchKind, Expr, Function, FunctionArg, FunctionArgExpr,
+        FunctionArguments, FunctionCalledOnNull, FunctionSecurity, GeneratedExpressionMode,
+        InTarget, ReferentialAction, SelectItem, SetExpr, Statement, TriggerEvent, TriggerObject,
+        TriggerObjectKind, TriggerPeriod,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -2958,6 +2959,285 @@ async fn load_statements_do_not_grow_with_the_selection() {
             load_statements(&mut conn, database_name, &["notes"]),
             load_statements(&mut conn, database_name, &every_table),
             "PostgreSQL {major} runs the same statements for one table and for all"
+        );
+    }
+}
+
+/// The calls `expression` writes, outermost first, through the nodes the
+/// reach fixture spells.
+fn written_calls(expression: &Expr) -> Vec<&Function> {
+    let mut calls = Vec::new();
+    let mut pending = vec![expression];
+    while let Some(node) = pending.pop() {
+        match node {
+            Expr::Function(function) => {
+                calls.push(function);
+                if let FunctionArguments::List(list) = &function.args {
+                    pending.extend(list.args.iter().filter_map(|argument| match argument {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(inner),
+                            ..
+                        } => Some(inner),
+                        _ => None,
+                    }));
+                }
+            }
+            Expr::BinaryOp { left, right, .. } => pending.extend([&**left, &**right]),
+            Expr::Position { expr, r#in } => pending.extend([&**expr, &**r#in]),
+            Expr::Nested(inner)
+            | Expr::UnaryOp { expr: inner, .. }
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::IsNotNull { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. } => pending.push(inner),
+            _ => {}
+        }
+    }
+    calls
+}
+
+/// The schema, name and argument types of `function`.
+fn signature(function: &PgFunction, database: &PgDieselDatabase) -> String {
+    format!(
+        "{}.{}({})",
+        function.schema(),
+        FunctionLike::name(function),
+        function
+            .argument_type_names(database)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// What a consumer asks about the table `app.users` of the reach fixture,
+/// one answer per line, beside the functions those answers reach.
+#[allow(clippy::too_many_lines)]
+fn users_answers<'db>(database: &'db PgDieselDatabase) -> Vec<String> {
+    let mut answers = Vec::new();
+    let mut reached_functions: Vec<&'db PgFunction> = Vec::new();
+    let mut record_calls =
+        |answers: &mut Vec<String>,
+         owner: String,
+         expression: Option<&Expr>,
+         reach: &dyn Fn(&Function) -> Result<Vec<&'db PgFunction>, LookupError>| {
+            for call in expression.map(written_calls).unwrap_or_default() {
+                let reached = reach(call);
+                if let Ok(functions) = &reached {
+                    reached_functions.extend(functions.iter().copied());
+                }
+                let reached = reached.map(|functions| {
+                    functions
+                        .into_iter()
+                        .map(|function| signature(function, database))
+                        .collect::<Vec<_>>()
+                });
+                answers.push(format!("{owner} call {call} reaches {reached:?}"));
+            }
+        };
+
+    let users = table(database, "users");
+    for column in users.columns(database).expect("in database") {
+        let name = column.column_name().to_owned();
+        answers.push(format!(
+            "column {name} type {:?} default {:?} generated {:?}",
+            column.data_type(database),
+            column.default_expression().map(ToString::to_string),
+            column.generation_expression().map(ToString::to_string),
+        ));
+        for expression in [column.default_expression(), column.generation_expression()] {
+            record_calls(
+                &mut answers,
+                format!("column {name}"),
+                expression,
+                &|call| {
+                    ColumnLike::functions_reached_by(column, call, database).map(Iterator::collect)
+                },
+            );
+        }
+    }
+    for check in users.check_constraints(database).expect("in database") {
+        answers.push(format!("check {}", check.expression()));
+        record_calls(
+            &mut answers,
+            "check".to_owned(),
+            Some(check.expression()),
+            &|call| {
+                CheckConstraintLike::functions_reached_by(check, call, database)
+                    .map(Iterator::collect)
+            },
+        );
+    }
+    for index in users.indices(database).expect("in database") {
+        let expression = IndexLike::expression(index, database).expect("in database");
+        answers.push(format!(
+            "index {:?} {expression} where {:?}",
+            IndexLike::name(index),
+            IndexLike::predicate(index).map(ToString::to_string)
+        ));
+        for expression in [Some(expression), IndexLike::predicate(index)] {
+            record_calls(
+                &mut answers,
+                format!("index {:?}", IndexLike::name(index)),
+                expression,
+                &|call| {
+                    IndexLike::functions_reached_by(index, call, database).map(Iterator::collect)
+                },
+            );
+        }
+    }
+    for policy in database.policies() {
+        let using = policy.using_expression(database).expect("in database");
+        let check = policy.check_expression(database).expect("in database");
+        answers.push(format!(
+            "policy {} roles {:?} using {:?} check {:?}",
+            PolicyLike::name(policy),
+            policy.roles(database).collect::<Vec<_>>(),
+            using.map(ToString::to_string),
+            check.map(ToString::to_string),
+        ));
+        for expression in [using, check] {
+            record_calls(
+                &mut answers,
+                format!("policy {}", PolicyLike::name(policy)),
+                expression,
+                &|call| {
+                    policy
+                        .functions_reached_by(call, database)
+                        .map(Iterator::collect)
+                },
+            );
+        }
+    }
+    for trigger in database.triggers() {
+        let function = TriggerLike::function(trigger, database);
+        answers.push(format!(
+            "trigger {} runs {:?}",
+            TriggerLike::name(trigger),
+            function.map(|function| signature(function, database))
+        ));
+        reached_functions.extend(function);
+    }
+    for grant in users.grants(database).expect("in database") {
+        answers.push(format!("grant {grant:?}"));
+    }
+    reached_functions.push(function(database, "auth", "enroll", &["text"]));
+
+    let mut described = BTreeSet::new();
+    while let Some(function) = reached_functions.pop() {
+        if !described.insert(signature(function, database)) {
+            continue;
+        }
+        let references = function.referenced_functions(database);
+        if let Ok(references) = &references {
+            reached_functions.extend(references.iter().copied());
+        }
+        answers.push(format!(
+            "function {} security {:?} doc {:?} holders {:?} calls {:?} tables {:?}",
+            signature(function, database),
+            function.security_mode(),
+            function.function_doc(database),
+            function
+                .execute_holders(database)
+                .map(Iterator::collect::<Vec<_>>),
+            references.map(|references| {
+                references
+                    .into_iter()
+                    .map(|reference| signature(reference, database))
+                    .collect::<Vec<_>>()
+            }),
+            function.referenced_tables(database).map(|tables| {
+                tables
+                    .into_iter()
+                    .map(|table| format!("{}.{}", table.schema(), table.name()))
+                    .collect::<Vec<_>>()
+            }),
+        ));
+    }
+    answers
+}
+
+/// A load of one table answers what it is asked about that table as a load
+/// of the whole schema does, through a policy helper in another schema that
+/// calls a built-in and a `SECURITY DEFINER` function writing the table,
+/// while it reads only the functions those reach.
+#[tokio::test]
+async fn selected_load_answers_as_the_full_load() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "selected_load_answers";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+        CREATE ROLE app_reader;
+        CREATE SCHEMA app;
+        CREATE SCHEMA auth;
+        CREATE FUNCTION auth.setting_id() RETURNS integer LANGUAGE sql STABLE
+            AS $$ SELECT nullif(current_setting('app.user_id', true), '')::integer $$;
+        CREATE FUNCTION auth.current_user_id() RETURNS integer LANGUAGE sql STABLE
+            AS $$ SELECT auth.setting_id() $$;
+        COMMENT ON FUNCTION auth.current_user_id() IS 'the signed-in user';
+        REVOKE EXECUTE ON FUNCTION auth.current_user_id() FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION auth.current_user_id() TO app_reader;
+        CREATE TABLE app.users (
+            id integer PRIMARY KEY,
+            email text NOT NULL CHECK (position('@' in email) > 1),
+            handle text GENERATED ALWAYS AS (lower(email)) STORED,
+            created timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX users_email ON app.users (upper(email)) WHERE length(email) > 3;
+        ALTER TABLE app.users ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY users_own ON app.users TO app_reader
+            USING (id = auth.current_user_id())
+            WITH CHECK (auth.current_user_id() IS NOT NULL);
+        GRANT SELECT ON app.users TO app_reader;
+        CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql
+            AS $$ BEGIN NEW.created := clock_timestamp(); RETURN NEW; END $$;
+        CREATE TRIGGER users_touch BEFORE UPDATE ON app.users
+            FOR EACH ROW EXECUTE FUNCTION app.touch();
+        CREATE FUNCTION auth.enroll(address text) RETURNS void LANGUAGE sql SECURITY DEFINER
+            AS $$ INSERT INTO app.users (id, email) VALUES (1, address) $$;
+        CREATE TABLE app.unrelated (id integer PRIMARY KEY, word text DEFAULT md5('x'));
+        ",
+        )
+        .expect("the reach fixture applies");
+
+        let full: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("app")
+            .try_into()
+            .expect("the schema loads");
+        let selected: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("app")
+            .tables([("app", "users")])
+            .try_into()
+            .expect("the selected table loads");
+
+        let answers = users_answers(&selected);
+        assert_eq!(answers, users_answers(&full), "PostgreSQL {major}");
+        assert!(
+            answers
+                .iter()
+                .any(|answer| answer.contains("pg_catalog.current_setting(")),
+            "the policy helper's helper reaches the built-in: {answers:#?}"
+        );
+        assert!(
+            answers
+                .iter()
+                .any(|answer| answer.starts_with("function auth.enroll(")
+                    && answer.ends_with(r#"tables Ok(["app.users"])"#)),
+            "the definer function writing the table is loaded: {answers:#?}"
+        );
+        assert!(
+            selected.functions().count() * 4 < full.functions().count(),
+            "PostgreSQL {major} loads {} of {} functions",
+            selected.functions().count(),
+            full.functions().count()
         );
     }
 }

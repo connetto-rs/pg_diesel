@@ -3,7 +3,7 @@
 use diesel::{
     ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl, SelectableHelper,
     dsl::sql,
-    sql_types::{Oid, Text},
+    sql_types::{Array, Nullable, Oid, Text},
 };
 
 use sql_traits::structs::AggregateKind;
@@ -39,16 +39,18 @@ pub(super) fn load_all(conn: &mut PgConnection) -> Result<Vec<PgProc>, diesel::r
         .load::<PgProc>(conn)
 }
 
-/// Loads the `EXECUTE` grants of every function whose `pg_proc.proacl` is
-/// set, at least one row per such function.
+/// Loads the `EXECUTE` grants of every function among `functions`, or of
+/// every function when `None`, whose `pg_proc.proacl` is set, at least one
+/// row per such function.
 ///
 /// `proacl` is an `aclitem` array `diesel` cannot read, so each array goes
 /// through `aclexplode` in a raw query, since the DSL cannot place a set
 /// returning function in a `FROM`. A function whose `proacl` is `NULL` has
 /// no row and holds the default the server starts it with, while an ACL
 /// that grants nothing yields one row without grantee.
-pub(super) fn load_all_execute_grants(
+pub(super) fn load_execute_grants(
     conn: &mut PgConnection,
+    functions: Option<&[u32]>,
 ) -> Result<Vec<ProcAclEntry>, diesel::result::Error> {
     diesel::sql_query(
         r"
@@ -64,92 +66,122 @@ pub(super) fn load_all_execute_grants(
             is_grantable
         ) ON true
         WHERE pro.prokind <> 'p' AND pro.proacl IS NOT NULL
+            AND ($1 IS NULL OR pro.oid = ANY($1))
         ORDER BY pro.oid, acl.grantee
         ",
     )
+    .bind::<Nullable<Array<Oid>>, _>(functions)
     .load::<ProcAclEntry>(conn)
 }
 
-/// Loads the definition `pg_get_functiondef` prints for every function whose
-/// body `PostgreSQL` bound at creation, beside the function's OID.
+/// Loads the definition `pg_get_functiondef` prints for every function among
+/// `functions`, or every function when `None`, whose body `PostgreSQL` bound
+/// at creation, beside the function's OID.
 ///
 /// The bound body is stored as a node tree in `prosqlbody`, which only the
 /// server can print back as SQL.
 pub(super) fn load_bound_definitions(
     conn: &mut PgConnection,
+    functions: Option<&[u32]>,
 ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
     use crate::schema::pg_catalog::pg_proc::pg_proc;
-    pg_proc::table
+    let mut query = pg_proc::table
         .filter(pg_proc::prokind.ne("p"))
         .filter(pg_proc::prosqlbody.is_not_null())
         .select((pg_proc::oid, sql::<Text>("pg_get_functiondef(pg_proc.oid)")))
-        .load(conn)
+        .into_boxed();
+    if let Some(functions) = functions {
+        query = query.filter(pg_proc::oid.eq_any(functions));
+    }
+    query.load(conn)
 }
 
-/// Loads the function each bound body reached, as `(function, reached)` OID
-/// pairs in the order `pg_depend` lists them.
+/// Loads the function each bound body among `functions`, or every bound
+/// body when `None`, reached, as `(function, reached)` OID pairs in the
+/// order `pg_depend` lists them.
 ///
 /// Binding a body records a normal dependency from the function on every
 /// function its calls resolved to.
 pub(super) fn load_bound_dependencies(
     conn: &mut PgConnection,
+    functions: Option<&[u32]>,
 ) -> Result<Vec<(u32, u32)>, diesel::result::Error> {
     use crate::schema::pg_catalog::{pg_depend::pg_depend, pg_proc::pg_proc};
-    pg_depend::table
+    let mut query = pg_depend::table
         .inner_join(pg_proc::table.on(pg_proc::oid.eq(pg_depend::objid)))
         .filter(pg_proc::prosqlbody.is_not_null())
         .filter(pg_depend::classid.eq(sql::<Oid>("'pg_proc'::regclass")))
         .filter(pg_depend::refclassid.eq(sql::<Oid>("'pg_proc'::regclass")))
         .filter(pg_depend::deptype.eq("n"))
         .select((pg_depend::objid, pg_depend::refobjid))
-        .load(conn)
+        .into_boxed();
+    if let Some(functions) = functions {
+        query = query.filter(pg_depend::objid.eq_any(functions));
+    }
+    query.load(conn)
 }
 
-/// Loads the extension each extension member function belongs to, as
-/// `(function, extension name)` pairs.
+/// Loads the extension each extension member function among `functions`, or
+/// every one when `None`, belongs to, as `(function, extension name)` pairs.
 ///
 /// An install script records an `e` dependency from each function it creates
 /// on the extension, while `ALTER FUNCTION ... DEPENDS ON EXTENSION` records
 /// an `x` one, which leaves the function to the schema.
 pub(super) fn load_extension_memberships(
     conn: &mut PgConnection,
+    functions: Option<&[u32]>,
 ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
     use crate::schema::pg_catalog::{pg_depend::pg_depend, pg_extension::pg_extension};
-    pg_depend::table
+    let mut query = pg_depend::table
         .inner_join(pg_extension::table.on(pg_extension::oid.eq(pg_depend::refobjid)))
         .filter(pg_depend::classid.eq(sql::<Oid>("'pg_proc'::regclass")))
         .filter(pg_depend::refclassid.eq(sql::<Oid>("'pg_extension'::regclass")))
         .filter(pg_depend::deptype.eq("e"))
         .select((pg_depend::objid, pg_extension::extname))
-        .load(conn)
+        .into_boxed();
+    if let Some(functions) = functions {
+        query = query.filter(pg_depend::objid.eq_any(functions));
+    }
+    query.load(conn)
 }
 
-/// Loads the `COMMENT ON` text of every documented `pg_proc` row, as
-/// `(function, description)` pairs.
+/// Loads the `COMMENT ON` text of every documented `pg_proc` row among
+/// `functions`, or every one when `None`, as `(function, description)` pairs.
 pub(super) fn load_descriptions(
     conn: &mut PgConnection,
+    functions: Option<&[u32]>,
 ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
     use crate::schema::pg_catalog::pg_description::pg_description;
-    pg_description::table
+    let mut query = pg_description::table
         .filter(pg_description::classoid.eq(sql::<Oid>("'pg_catalog.pg_proc'::regclass")))
         .filter(pg_description::objsubid.eq(0))
         .select((pg_description::objoid, pg_description::description))
-        .load(conn)
+        .into_boxed();
+    if let Some(functions) = functions {
+        query = query.filter(pg_description::objoid.eq_any(functions));
+    }
+    query.load(conn)
 }
 
-/// Loads the kind of every aggregate `pg_aggregate` records, beside the OID
-/// of its `pg_proc` row.
+/// Loads the kind of every aggregate `pg_aggregate` records among
+/// `functions`, or every one when `None`, beside the OID of its `pg_proc`
+/// row.
 pub(super) fn load_aggregate_kinds(
     conn: &mut PgConnection,
+    functions: Option<&[u32]>,
 ) -> Result<Vec<(u32, AggregateKind)>, diesel::result::Error> {
     use crate::schema::pg_catalog::pg_aggregate::pg_aggregate;
-    let rows: Vec<(u32, String, i16)> = pg_aggregate::table
+    let mut query = pg_aggregate::table
         .select((
             pg_aggregate::aggfnoid,
             pg_aggregate::aggkind,
             pg_aggregate::aggnumdirectargs,
         ))
-        .load(conn)?;
+        .into_boxed();
+    if let Some(functions) = functions {
+        query = query.filter(pg_aggregate::aggfnoid.eq_any(functions));
+    }
+    let rows: Vec<(u32, String, i16)> = query.load(conn)?;
     Ok(rows
         .into_iter()
         .map(|(function, kind, direct_arguments)| {

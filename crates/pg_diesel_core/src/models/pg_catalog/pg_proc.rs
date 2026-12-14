@@ -86,75 +86,83 @@ impl PgProc {
     }
 
     /// Loads one entry per `EXECUTE` grant `pg_proc.proacl` records, for
-    /// every function [`load_all`](Self::load_all) holds.
+    /// every function among `functions`, every function when `None`.
     ///
     /// # Errors
     ///
     /// * If the database query fails.
-    pub fn load_all_execute_grants(
+    pub fn load_execute_grants(
         conn: &mut PgConnection,
+        functions: Option<&[u32]>,
     ) -> Result<Vec<ProcAclEntry>, diesel::result::Error> {
-        cached_queries::load_all_execute_grants(conn)
+        cached_queries::load_execute_grants(conn, functions)
     }
 
     /// Loads the definition `pg_get_functiondef` prints for every function
-    /// whose body `PostgreSQL` bound at creation, beside its OID.
+    /// among `functions`, every function when `None`, whose body
+    /// `PostgreSQL` bound at creation, beside its OID.
     ///
     /// # Errors
     ///
     /// Returns a `diesel::result::Error` if the query fails.
     pub fn load_bound_definitions(
         conn: &mut PgConnection,
+        functions: Option<&[u32]>,
     ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
-        cached_queries::load_bound_definitions(conn)
+        cached_queries::load_bound_definitions(conn, functions)
     }
 
     /// Loads `(function, reached)` OID pairs, one per function a bound body
-    /// reached.
+    /// among `functions`, every one when `None`, reached.
     ///
     /// # Errors
     ///
     /// Returns a `diesel::result::Error` if the query fails.
     pub fn load_bound_dependencies(
         conn: &mut PgConnection,
+        functions: Option<&[u32]>,
     ) -> Result<Vec<(u32, u32)>, diesel::result::Error> {
-        cached_queries::load_bound_dependencies(conn)
+        cached_queries::load_bound_dependencies(conn, functions)
     }
 
-    /// Loads `(function, extension name)` pairs, one per function an
-    /// extension's install script created.
+    /// Loads `(function, extension name)` pairs, one per function among
+    /// `functions`, every one when `None`, an extension's install script
+    /// created.
     ///
     /// # Errors
     ///
     /// Returns a `diesel::result::Error` if the query fails.
     pub fn load_extension_memberships(
         conn: &mut PgConnection,
+        functions: Option<&[u32]>,
     ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
-        cached_queries::load_extension_memberships(conn)
+        cached_queries::load_extension_memberships(conn, functions)
     }
 
-    /// Loads `(function, description)` pairs, one per function a
-    /// `COMMENT ON` documents.
+    /// Loads `(function, description)` pairs, one per function among
+    /// `functions`, every one when `None`, a `COMMENT ON` documents.
     ///
     /// # Errors
     ///
     /// Returns a `diesel::result::Error` if the query fails.
     pub fn load_descriptions(
         conn: &mut PgConnection,
+        functions: Option<&[u32]>,
     ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
-        cached_queries::load_descriptions(conn)
+        cached_queries::load_descriptions(conn, functions)
     }
 
-    /// Loads `(function, kind)` pairs, one per aggregate `pg_aggregate`
-    /// records.
+    /// Loads `(function, kind)` pairs, one per aggregate among `functions`,
+    /// every one when `None`, `pg_aggregate` records.
     ///
     /// # Errors
     ///
     /// Returns a `diesel::result::Error` if the query fails.
     pub fn load_aggregate_kinds(
         conn: &mut PgConnection,
+        functions: Option<&[u32]>,
     ) -> Result<Vec<(u32, sql_traits::structs::AggregateKind)>, diesel::result::Error> {
-        cached_queries::load_aggregate_kinds(conn)
+        cached_queries::load_aggregate_kinds(conn, functions)
     }
 }
 
