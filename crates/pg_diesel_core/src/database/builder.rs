@@ -10,7 +10,9 @@ use diesel::{
 use sql_traits::{
     errors::LookupError,
     structs::{
-        AggregateKind, IdentifierCase, generic_db::GenericDBBuilder, metadata::ExpressionCalls,
+        AggregateKind, IdentifierCase,
+        generic_db::GenericDBBuilder,
+        metadata::{ExpressionCalls, FunctionsByName},
     },
 };
 use sqlparser::{
@@ -86,7 +88,7 @@ fn schema_action(privilege: &str) -> Option<Action> {
 /// `search_path`, or no calls for an absent expression.
 fn expression_calls(
     expression: Option<&Expr>,
-    functions: &[Arc<PgFunction>],
+    functions: &FunctionsByName<PgFunction>,
     search_path: &[(&str, bool)],
 ) -> ExpressionCalls<PgFunction> {
     expression.map_or_else(ExpressionCalls::default, |expression| {
@@ -106,7 +108,7 @@ fn index_metadata<On: IndexedRelation>(
     index: &PgIndexEntry<On>,
     relation: &Arc<On::Relation>,
     description: Option<String>,
-    functions: &[Arc<PgFunction>],
+    functions: &FunctionsByName<PgFunction>,
     search_path: &[(&str, bool)],
 ) -> IndexMetadata<On> {
     let key_calls = expression_calls(Some(index.expression()), functions, search_path);
@@ -148,7 +150,7 @@ fn catalog_descriptions(
 /// Returns the parser's complaint when `definition` does not parse.
 fn bound_calls(
     definition: &str,
-    functions: &[Arc<PgFunction>],
+    functions: &FunctionsByName<PgFunction>,
     search_path: &[(&str, bool)],
 ) -> Result<Vec<u32>, String> {
     let statements =
@@ -553,13 +555,14 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             .iter()
             .map(|(function, _)| Arc::clone(function))
             .collect();
+        let functions_by_name: FunctionsByName<PgFunction> = functions.iter().cloned().collect();
         for (function, metadata) in loaded {
             let recorded = bound_dependencies
                 .remove(&function.oid())
                 .unwrap_or_default();
             let metadata = match function.bound_definition() {
                 Some(definition) => metadata.with_bound_functions(
-                    bound_calls(definition, &functions, &search_path).map(|pinned| {
+                    bound_calls(definition, &functions_by_name, &search_path).map(|pinned| {
                         let mut reached = recorded;
                         for oid in pinned {
                             if !reached.contains(&oid) {
@@ -636,8 +639,16 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                     .expect("a column of the table carries the metadata read with it")
                     .clone()
                     .with_calls(
-                        expression_calls(column.default_expression(), &functions, &search_path),
-                        expression_calls(column.generation_expression(), &functions, &search_path),
+                        expression_calls(
+                            column.default_expression(),
+                            &functions_by_name,
+                            &search_path,
+                        ),
+                        expression_calls(
+                            column.generation_expression(),
+                            &functions_by_name,
+                            &search_path,
+                        ),
                     )
                     .with_drawn_sequences(PgSequenceEntry::drawn_by(
                         column.default_expression(),
@@ -647,11 +658,8 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             }
 
             for check_constraint in table_metadata.check_constraint_arcs() {
-                let metadata = check_constraint.metadata(
-                    &table_metadata,
-                    generic_builder.function_arc_vec().as_slice(),
-                    &search_path,
-                );
+                let metadata =
+                    check_constraint.metadata(&table_metadata, &functions_by_name, &search_path);
                 generic_builder =
                     generic_builder.add_check_constraint(Arc::clone(check_constraint), metadata);
             }
@@ -663,19 +671,22 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
 
             for index in table_metadata.unique_index_arcs() {
                 let description = relation_descriptions.remove(&index.oid());
-                let metadata = index_metadata(index, &table, description, &functions, &search_path);
+                let metadata =
+                    index_metadata(index, &table, description, &functions_by_name, &search_path);
                 generic_builder = generic_builder.add_unique_index(Arc::clone(index), metadata);
             }
 
             for index in table_metadata.exclusion_index_arcs() {
                 let description = relation_descriptions.remove(&index.oid());
-                let metadata = index_metadata(index, &table, description, &functions, &search_path);
+                let metadata =
+                    index_metadata(index, &table, description, &functions_by_name, &search_path);
                 generic_builder = generic_builder.add_exclusion_index(Arc::clone(index), metadata);
             }
 
             for index in table_metadata.index_arcs() {
                 let description = relation_descriptions.remove(&index.oid());
-                let metadata = index_metadata(index, &table, description, &functions, &search_path);
+                let metadata =
+                    index_metadata(index, &table, description, &functions_by_name, &search_path);
                 generic_builder = generic_builder.add_index(Arc::clone(index), metadata);
             }
 
@@ -708,10 +719,9 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                     roles.push(Owner::Ident(Ident::with_quote('"', role.rolname)));
                 }
 
-                let functions = generic_builder.function_arc_vec();
                 let metadata = crate::model_metadata::PolicyMetadata::new(
-                    expression_calls(using_expression.as_ref(), &functions, &search_path),
-                    expression_calls(check_expression.as_ref(), &functions, &search_path),
+                    expression_calls(using_expression.as_ref(), &functions_by_name, &search_path),
+                    expression_calls(check_expression.as_ref(), &functions_by_name, &search_path),
                     using_expression,
                     check_expression,
                     roles,
@@ -742,7 +752,8 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             let view = Arc::new(PgViewDefinition::materialized(view, facts)?);
             for index in materialized_view_indexes(&view, version, connection)? {
                 let description = relation_descriptions.remove(&index.oid());
-                let metadata = index_metadata(&index, &view, description, &functions, &search_path);
+                let metadata =
+                    index_metadata(&index, &view, description, &functions_by_name, &search_path);
                 generic_builder =
                     generic_builder.add_materialized_view_index(Arc::new(index), metadata);
             }
@@ -772,12 +783,16 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
 
         for domain in PgDomainEntry::load_all(&table_schemas, &cache, connection)? {
             let metadata = DomainMetadata::new(
-                expression_calls(domain.default_expression(), &functions, &search_path),
+                expression_calls(
+                    domain.default_expression(),
+                    &functions_by_name,
+                    &search_path,
+                ),
                 domain
                     .checks()
                     .iter()
                     .map(|check| {
-                        expression_calls(Some(check.expression()), &functions, &search_path)
+                        expression_calls(Some(check.expression()), &functions_by_name, &search_path)
                     })
                     .collect(),
             )
