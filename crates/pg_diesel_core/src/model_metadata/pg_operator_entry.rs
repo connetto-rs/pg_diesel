@@ -61,10 +61,24 @@ impl PgOperatorEntry {
     ) -> Result<Vec<Self>, diesel::result::Error> {
         use crate::schema::pg_catalog::pg_operator::pg_operator;
 
-        let mut models = pg_operator::table
+        let models = pg_operator::table
             .order(pg_operator::oid)
             .select(PgOperator::as_select())
             .load::<PgOperator>(connection)?;
+        Self::from_models(models, objects)
+    }
+
+    /// Builds operator signatures and relations from `models`, ordered by
+    /// OID, in that order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a namespace is missing or an operator kind is
+    /// unsupported.
+    pub(crate) fn from_models(
+        mut models: Vec<PgOperator>,
+        objects: &mut CatalogObjects<'_>,
+    ) -> Result<Vec<Self>, diesel::result::Error> {
         // The catalog operator slice retains this OID order for positional links.
         (0..models.len())
             .map(|index| {

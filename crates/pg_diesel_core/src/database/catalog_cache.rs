@@ -1,6 +1,9 @@
 //! The catalog lookups a build resolves in one query instead of many.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use diesel::dsl::sql;
 use diesel::sql_types::{Integer, Text};
@@ -34,6 +37,16 @@ pub struct CompositeAttribute {
     pub collation_oid: u32,
     /// The nondefault collation's schema, name and determinism.
     pub collation: Option<(String, String, bool)>,
+}
+
+/// The types a load builds data types from, so the composites whose
+/// attributes it reads are those these reach.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TypeReach<'a> {
+    /// The types the loaded columns and functions declare.
+    pub(crate) types: &'a [u32],
+    /// The schemas whose every type the load reads.
+    pub(crate) schemas: &'a [String],
 }
 
 /// The catalog rows a build resolves by OID, loaded once.
@@ -72,6 +85,19 @@ impl CatalogCache {
     ///
     /// * If one of the catalogs cannot be read.
     pub fn load(conn: &mut PgConnection) -> Result<Self, diesel::result::Error> {
+        Self::load_reaching(conn, None)
+    }
+
+    /// Reads every lookup table this cache answers from, the attributes of
+    /// only the composites `reach` reaches when given.
+    ///
+    /// # Errors
+    ///
+    /// * If one of the catalogs cannot be read.
+    pub(crate) fn load_reaching(
+        conn: &mut PgConnection,
+        reach: Option<TypeReach<'_>>,
+    ) -> Result<Self, diesel::result::Error> {
         use crate::{
             schema::pg_catalog::{
                 pg_language::pg_language, pg_namespace::pg_namespace, pg_range::pg_range,
@@ -139,7 +165,19 @@ impl CatalogCache {
             .flat_map(|(range, subtype, multirange)| [(range, subtype), (multirange, subtype)])
             .collect();
 
-        let composite_attributes = Self::load_composite_attributes(conn, &types)?;
+        let composite_attributes = match reach {
+            None => {
+                let relations: Vec<u32> = types
+                    .values()
+                    .filter(|data_type| data_type.typtype == "c" && data_type.typrelid != 0)
+                    .map(|data_type| data_type.typrelid)
+                    .collect();
+                Self::load_composite_attributes(conn, &relations)?
+            }
+            Some(reach) => {
+                Self::load_reached_composites(conn, &types, &namespaces, &range_subtypes, reach)?
+            }
+        };
         let enum_labels = Self::load_enum_labels(conn, &types)?;
 
         Ok(Self {
@@ -182,20 +220,70 @@ impl CatalogCache {
         Ok(enums)
     }
 
-    /// Loads live composite declarations, retaining empty relations.
-    fn load_composite_attributes(
+    /// Loads the attributes of the composites the types of `reach` reach
+    /// through array elements, domain bases, range subtypes and attributes.
+    fn load_reached_composites(
         conn: &mut PgConnection,
         types: &HashMap<u32, PgType>,
+        namespaces: &HashMap<u32, String>,
+        range_subtypes: &HashMap<u32, u32>,
+        reach: TypeReach<'_>,
+    ) -> Result<HashMap<u32, Vec<Arc<CompositeAttribute>>>, diesel::result::Error> {
+        let mut pending: Vec<u32> = reach.types.to_vec();
+        pending.extend(
+            types
+                .values()
+                .filter(|data_type| {
+                    namespaces
+                        .get(&data_type.typnamespace)
+                        .is_some_and(|schema| reach.schemas.contains(schema))
+                })
+                .map(|data_type| data_type.oid),
+        );
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut composite_attributes = HashMap::new();
+        loop {
+            let mut relations = Vec::new();
+            while let Some(oid) = pending.pop() {
+                if !seen.insert(oid) {
+                    continue;
+                }
+                let Some(data_type) = types.get(&oid) else {
+                    continue;
+                };
+                pending.extend(
+                    [data_type.typelem, data_type.typbasetype]
+                        .into_iter()
+                        .chain(range_subtypes.get(&oid).copied())
+                        .filter(|linked| *linked != 0),
+                );
+                if data_type.typtype == "c" && data_type.typrelid != 0 {
+                    relations.push(data_type.typrelid);
+                }
+            }
+            if relations.is_empty() {
+                return Ok(composite_attributes);
+            }
+            let read = Self::load_composite_attributes(conn, &relations)?;
+            pending.extend(read.values().flatten().map(|attribute| attribute.type_oid));
+            composite_attributes.extend(read);
+        }
+    }
+
+    /// Loads the live attributes of the composite `relations`, retaining
+    /// empty relations.
+    fn load_composite_attributes(
+        conn: &mut PgConnection,
+        relations: &[u32],
     ) -> Result<HashMap<u32, Vec<Arc<CompositeAttribute>>>, diesel::result::Error> {
         use crate::{
             schema::pg_catalog::{pg_namespace::pg_namespace, pg_type::pg_type},
             shared::schema::pg_catalog::{pg_attribute, pg_collation},
         };
 
-        let mut composite_attributes: HashMap<u32, Vec<Arc<CompositeAttribute>>> = types
-            .values()
-            .filter(|data_type| data_type.typtype == "c" && data_type.typrelid != 0)
-            .map(|data_type| (data_type.typrelid, Vec::new()))
+        let mut composite_attributes: HashMap<u32, Vec<Arc<CompositeAttribute>>> = relations
+            .iter()
+            .map(|relation| (*relation, Vec::new()))
             .collect();
         let attributes = pg_attribute::table
             .left_join(pg_type::table.on(pg_type::oid.eq(pg_attribute::atttypid)))
@@ -207,7 +295,7 @@ impl CatalogCache {
             .left_join(pg_namespace::table.on(pg_namespace::oid.eq(pg_collation::collnamespace)))
             .filter(pg_attribute::attisdropped.eq(false))
             .filter(pg_attribute::attnum.gt(0))
-            .filter(pg_attribute::attrelid.eq_any(composite_attributes.keys().copied()))
+            .filter(pg_attribute::attrelid.eq_any(relations))
             .order(pg_attribute::attnum.asc())
             .select((
                 pg_attribute::attrelid,

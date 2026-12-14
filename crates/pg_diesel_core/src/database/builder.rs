@@ -25,7 +25,8 @@ use crate::{
     PgDieselDatabase,
     database::{
         AclColumnGrant, AclSchemaGrant, AclTableGrant, CatalogCache, FIRST_NORMAL_OBJECT_ID,
-        PgCatalogMetadata, ServerVersion, VersionCatalog,
+        PgCatalogMetadata, ServerVersion, VersionCatalog, catalog_cache::TypeReach,
+        catalog_reach::CatalogReach,
     },
     dialect::PostgresDialect,
     impls::string_to_action,
@@ -371,7 +372,11 @@ impl<'conn, C> PgDieselDatabaseBuilder<'conn, C> {
     ///
     /// An empty selection loads no tables, and missing names are ignored.
     /// Each call replaces the selection, while omitting this method loads all tables.
-    /// Non-table objects retain their existing loading scope.
+    /// Non-table objects retain their existing loading scope, except functions and operators.
+    /// A selection loads the functions and operators that the selected tables, the views and
+    /// the domains of the selected schemas reach, every `SECURITY DEFINER` and cast function,
+    /// what those reach, and every overload of a function or operator they call.
+    /// Listings of every function or operator therefore cover those alone.
     /// Navigation to excluded relations behaves as it does for an unloaded schema.
     #[must_use]
     pub fn tables<I, S, T>(mut self, tables: I) -> Self
@@ -457,7 +462,84 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             generic_builder = generic_builder.add_schema(Arc::new(schema), ());
         }
 
-        let cache = CatalogCache::load(connection)?;
+        let schema_names: Vec<&str> = table_schemas.iter().map(String::as_str).collect();
+        let selected_tables = match &value.tables {
+            None => Table::load_filtered(connection, &table_catalog, &schema_names, None)?,
+            Some(selected) => {
+                let names: Vec<&str> = table_schemas
+                    .iter()
+                    .filter_map(|schema| selected.get(schema))
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                if names.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut rows = Table::load_filtered(
+                        connection,
+                        &table_catalog,
+                        &schema_names,
+                        Some(&names),
+                    )?;
+                    rows.retain(|row| {
+                        selected
+                            .get(&row.table_schema)
+                            .is_some_and(|names| names.contains(&row.table_name))
+                    });
+                    rows
+                }
+            }
+        };
+        let mut table_rows =
+            TableRows::load(&selected_tables, &table_catalog, version, connection)?;
+        let mut view_facts = view_facts(connection, &table_schemas, version)?;
+
+        // A selection reads the functions and operators its relations reach
+        // instead of the whole catalog.
+        let reach = if value.tables.is_some() {
+            let relations: Vec<u32> = table_rows
+                .facts
+                .keys()
+                .copied()
+                .chain(view_facts.values().map(|(oid, _)| *oid))
+                .collect();
+            Some(CatalogReach::load(connection, &relations, &table_schemas)?)
+        } else {
+            None
+        };
+        let reached_types: Vec<u32> = reach.as_ref().map_or_else(Vec::new, |reach| {
+            table_rows
+                .attributes
+                .values()
+                .flatten()
+                .map(|attribute| attribute.type_oid)
+                .chain(reach.functions.iter().flat_map(|function| {
+                    function
+                        .proallargtypes
+                        .as_deref()
+                        .unwrap_or(function.proargtypes.as_slice())
+                        .iter()
+                        .copied()
+                        .chain([function.prorettype])
+                }))
+                .collect()
+        });
+        let cache = CatalogCache::load_reaching(
+            connection,
+            reach.as_ref().map(|_| TypeReach {
+                types: &reached_types,
+                schemas: &table_schemas,
+            }),
+        )?;
+        let (reached_functions, reached_operators) = match reach {
+            Some(reach) => (Some(reach.functions), Some(reach.operators)),
+            None => (None, None),
+        };
+        let function_filter: Option<Vec<u32>> = reached_functions
+            .as_ref()
+            .map(|functions| functions.iter().map(|function| function.oid).collect());
+        let function_filter = function_filter.as_deref();
+
         let owned_search_path = session_search_path(connection)?;
         let search_path: Vec<(&str, bool)> = owned_search_path
             .iter()
@@ -470,7 +552,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             .collect();
 
         // Functions come first: other objects reference them.
-        let mut function_acls = PgProc::load_all_execute_grants(connection)?
+        let mut function_acls = PgProc::load_execute_grants(connection, function_filter)?
             .into_iter()
             .fold(
                 HashMap::<u32, Vec<crate::models::ProcAclEntry>>::new(),
@@ -480,10 +562,10 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 },
             );
         let mut bound_definitions: HashMap<u32, String> =
-            PgProc::load_bound_definitions(connection)?
+            PgProc::load_bound_definitions(connection, function_filter)?
                 .into_iter()
                 .collect();
-        let mut bound_dependencies = PgProc::load_bound_dependencies(connection)?
+        let mut bound_dependencies = PgProc::load_bound_dependencies(connection, function_filter)?
             .into_iter()
             .fold(
                 HashMap::<u32, Vec<u32>>::new(),
@@ -493,18 +575,24 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 },
             );
         let mut aggregate_kinds: HashMap<u32, AggregateKind> =
-            PgProc::load_aggregate_kinds(connection)?
+            PgProc::load_aggregate_kinds(connection, function_filter)?
                 .into_iter()
                 .collect();
         // PostgreSQL lets a function belong to one extension at most.
         let mut extension_memberships: HashMap<u32, String> =
-            PgProc::load_extension_memberships(connection)?
+            PgProc::load_extension_memberships(connection, function_filter)?
                 .into_iter()
                 .collect();
         let mut descriptions: HashMap<u32, String> =
-            PgProc::load_descriptions(connection)?.into_iter().collect();
-        let mut loaded = Vec::new();
-        for function in PgProc::load_all(connection)? {
+            PgProc::load_descriptions(connection, function_filter)?
+                .into_iter()
+                .collect();
+        let function_rows = match reached_functions {
+            Some(functions) => functions,
+            None => PgProc::load_all(connection)?,
+        };
+        let mut loaded = Vec::with_capacity(function_rows.len());
+        for function in function_rows {
             let acls = function_acls.remove(&function.oid);
             let metadata = crate::database::PgProcMetadata::new(&function, &cache, acls.as_deref())
                 .with_aggregate_kind(aggregate_kinds.remove(&function.oid))
@@ -550,7 +638,10 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
         let (operators, casts, types) = {
             let mut objects = CatalogObjects::new(&cache, &functions);
             (
-                PgOperatorEntry::load(connection, &mut objects)?,
+                match reached_operators {
+                    Some(models) => PgOperatorEntry::from_models(models, &mut objects)?,
+                    None => PgOperatorEntry::load(connection, &mut objects)?,
+                },
                 PgCastEntry::load(connection, &mut objects)?,
                 super::type_facts::PgTypeCatalog::load(connection, &cache, &mut objects)?,
             )
@@ -563,37 +654,6 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
         let mut relation_descriptions = catalog_descriptions(connection, "pg_class")?;
         let mut type_descriptions = catalog_descriptions(connection, "pg_type")?;
         let mut constraint_descriptions = catalog_descriptions(connection, "pg_constraint")?;
-
-        let schema_names: Vec<&str> = table_schemas.iter().map(String::as_str).collect();
-        let selected_tables = match &value.tables {
-            None => Table::load_filtered(connection, &table_catalog, &schema_names, None)?,
-            Some(selected) => {
-                let names: Vec<&str> = table_schemas
-                    .iter()
-                    .filter_map(|schema| selected.get(schema))
-                    .flatten()
-                    .map(String::as_str)
-                    .collect();
-                if names.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut rows = Table::load_filtered(
-                        connection,
-                        &table_catalog,
-                        &schema_names,
-                        Some(&names),
-                    )?;
-                    rows.retain(|row| {
-                        selected
-                            .get(&row.table_schema)
-                            .is_some_and(|names| names.contains(&row.table_name))
-                    });
-                    rows
-                }
-            }
-        };
-        let mut table_rows =
-            TableRows::load(&selected_tables, &table_catalog, version, connection)?;
 
         let mut tables = Vec::with_capacity(selected_tables.len());
         let mut table_oids = value.tables.as_ref().map(|_| Vec::new());
@@ -722,7 +782,6 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             generic_builder = generic_builder.add_table(table, table_metadata)?;
         }
 
-        let mut view_facts = view_facts(connection, &table_schemas, version)?;
         for view in PgView::load_all(&table_schemas, connection)? {
             let (_, facts) = view_facts_for(
                 &mut view_facts,
