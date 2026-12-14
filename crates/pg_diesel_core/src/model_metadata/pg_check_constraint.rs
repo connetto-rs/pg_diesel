@@ -1,6 +1,6 @@
 //! Submodule providing [`PgCheckConstraint`], the check constraint a table holds.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use diesel::{ExpressionMethods, PgConnection, QueryDsl, RunQueryDsl, dsl::sql, sql_types::Text};
 use sql_traits::{
@@ -20,9 +20,6 @@ use crate::{
 /// What stopped a `pg_constraint` row from becoming a [`PgCheckConstraint`].
 #[derive(Debug, thiserror::Error)]
 pub enum CheckDefinitionError {
-    /// A query failed.
-    #[error(transparent)]
-    Query(#[from] diesel::result::Error),
     /// The expression `pg_get_expr` prints for a check constraint does not
     /// parse.
     #[error(
@@ -40,6 +37,23 @@ pub enum CheckDefinitionError {
         /// Why the parser rejected it, boxed to keep the error small.
         source: Box<ParserError>,
     },
+}
+
+/// A `pg_constraint` row of a check constraint, with the expression
+/// `pg_get_expr` prints for its `conbin`.
+#[derive(Debug)]
+pub(crate) struct CheckRow {
+    /// The name the constraint is recorded under.
+    name: String,
+    /// The expression as `PostgreSQL` prints it.
+    printed: String,
+    /// Whether the rows the table held when the check arrived have been
+    /// checked against it.
+    validated: bool,
+    /// Whether rows are checked against the constraint at all.
+    enforced: bool,
+    /// Whether the constraint stops where the table's inheritance ends.
+    no_inherit: bool,
 }
 
 /// A check constraint as `pg_constraint` records it for its table, with the
@@ -62,37 +76,66 @@ pub struct PgCheckConstraint {
 }
 
 impl PgCheckConstraint {
-    /// Loads the check constraints `pg_constraint` records for the table
-    /// `oid` on a server of `version`, each holding the expression
-    /// `pg_get_expr` prints for it.
+    /// Loads the check constraints `pg_constraint` records for the tables
+    /// with the OIDs `table_oids` on a server of `version`, each with the
+    /// expression `pg_get_expr` prints for it, by the OID of the table, each
+    /// table's ordered by name.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckDefinitionError::Query`] if the database query fails,
-    /// and [`CheckDefinitionError::UnparsableExpression`] if the expression
-    /// of a constraint does not parse.
-    pub fn load(
-        table: &Arc<PgTable>,
-        oid: u32,
+    /// Returns a `diesel::result::Error` if the query fails.
+    pub(crate) fn load_rows(
+        table_oids: &[u32],
         version: ServerVersion,
         conn: &mut PgConnection,
-    ) -> Result<Vec<Self>, CheckDefinitionError> {
+    ) -> Result<HashMap<u32, Vec<CheckRow>>, diesel::result::Error> {
         use crate::shared::schema::pg_catalog::pg_constraint;
 
-        let rows = pg_constraint::table
-            .filter(pg_constraint::conrelid.eq(oid))
+        let mut checks: HashMap<u32, Vec<CheckRow>> = HashMap::new();
+        for (table, name, printed, validated, enforced, no_inherit) in pg_constraint::table
+            .filter(pg_constraint::conrelid.eq_any(table_oids))
             .filter(pg_constraint::contype.eq("c"))
+            .order_by((pg_constraint::conrelid, pg_constraint::conname))
             .select((
+                pg_constraint::conrelid,
                 pg_constraint::conname,
                 sql::<Text>("pg_get_expr(conbin, conrelid)"),
                 pg_constraint::convalidated,
                 version.constraint_enforced(),
                 pg_constraint::connoinherit,
             ))
-            .load::<(String, String, bool, bool, bool)>(conn)?;
+            .load::<(u32, String, String, bool, bool, bool)>(conn)?
+        {
+            checks.entry(table).or_default().push(CheckRow {
+                name,
+                printed,
+                validated,
+                enforced,
+                no_inherit,
+            });
+        }
+        Ok(checks)
+    }
 
+    /// Reads the check constraints `rows` of `table`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckDefinitionError::UnparsableExpression`] if the
+    /// expression of a constraint does not parse.
+    pub(crate) fn from_rows(
+        table: &Arc<PgTable>,
+        rows: Vec<CheckRow>,
+    ) -> Result<Vec<Self>, CheckDefinitionError> {
         let mut checks = Vec::with_capacity(rows.len());
-        for (name, printed, validated, enforced, no_inherit) in rows {
+        for CheckRow {
+            name,
+            printed,
+            validated,
+            enforced,
+            no_inherit,
+        } in rows
+        {
             let expression = parse_printed_expression(&printed).map_err(|source| {
                 CheckDefinitionError::UnparsableExpression {
                     schema: table.schema().to_owned(),

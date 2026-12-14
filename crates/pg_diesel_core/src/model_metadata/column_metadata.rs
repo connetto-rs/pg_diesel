@@ -127,9 +127,7 @@ mod tests {
                 is_typed: "NO".to_string(),
                 commit_action: None,
             },
-            None,
             &crate::models::TableFacts {
-                oid: 1,
                 row_security: false,
                 forced_row_security: false,
                 replica_identity: "d".to_owned(),
@@ -142,6 +140,7 @@ mod tests {
                 server_name: None,
                 server_options: Vec::new(),
                 acl_is_null: true,
+                partition_strategy: None,
             },
         )
         .expect("a table with no partitioning strategy is accepted")

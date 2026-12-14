@@ -191,22 +191,15 @@ impl PgTable {
     /// Pairs an `information_schema.tables` row with the facts
     /// `pg_catalog` records for it.
     ///
-    /// `partstrat` is the `pg_catalog.pg_partitioned_table.partstrat` value
-    /// recorded for the table, or [`None`] when the table is not partitioned.
-    ///
     /// # Errors
     ///
-    /// Returns [`PgTableError::UnknownPartitionStrategy`] when `partstrat`
-    /// is neither `l`, `r` nor `h`, rather than reading an unrecognised
-    /// strategy as no partitioning at all, and
-    /// [`PgTableError::UnparsablePartitionBound`] when the bound the catalog
-    /// recorded does not read back.
-    pub fn new(
-        model: Table,
-        partstrat: Option<&str>,
-        facts: &TableFacts,
-    ) -> Result<Self, PgTableError> {
-        let partition_strategy = match partstrat {
+    /// Returns [`PgTableError::UnknownPartitionStrategy`] when the
+    /// `pg_partitioned_table.partstrat` of the facts is neither `l`, `r` nor
+    /// `h`, rather than reading an unrecognised strategy as no partitioning
+    /// at all, and [`PgTableError::UnparsablePartitionBound`] when the bound
+    /// the catalog recorded does not read back.
+    pub(crate) fn new(model: Table, facts: &TableFacts) -> Result<Self, PgTableError> {
+        let partition_strategy = match facts.partition_strategy.as_deref() {
             None => None,
             Some("l") => Some(PartitionStrategy::List),
             Some("r") => Some(PartitionStrategy::Range),
@@ -296,22 +289,23 @@ impl PgTable {
         self.partition_strategy
     }
 
-    /// Initializes and returns the metadata for the table, read from a server
-    /// of `version`.
+    /// Returns the metadata of the table, taking its rows out of `rows`
+    /// loaded from a server of `version`.
     ///
     /// # Errors
     ///
     /// Returns a [`TableMetadataError`](crate::models::TableMetadataError)
-    /// when a catalog query fails or a column's type cannot be resolved.
-    pub fn metadata(
+    /// when `rows` holds no facts for the table or a column's type cannot be
+    /// resolved.
+    pub(crate) fn metadata(
         self: &std::sync::Arc<Self>,
-        conn: &mut diesel::PgConnection,
+        rows: &mut crate::models::TableRows,
         version: crate::database::ServerVersion,
         denylist_types: &[String],
         cache: &crate::database::CatalogCache,
-    ) -> Result<crate::model_metadata::TableMetadata, crate::models::TableMetadataError> {
+    ) -> Result<crate::models::LoadedTable, crate::models::TableMetadataError> {
         self.model
-            .metadata(self, conn, version, denylist_types, cache)
+            .metadata(self, rows, version, denylist_types, cache)
     }
 }
 
@@ -436,7 +430,6 @@ mod tests {
             commit_action: None,
         };
         let facts = TableFacts {
-            oid: 1,
             row_security: false,
             forced_row_security: false,
             replica_identity: "d".to_owned(),
@@ -449,9 +442,10 @@ mod tests {
             server_name: None,
             server_options: Vec::new(),
             acl_is_null: true,
+            partition_strategy: Some("x".to_owned()),
         };
-        let error = PgTable::new(table, Some("x"), &facts)
-            .expect_err("the strategy is no one the catalog records");
+        let error =
+            PgTable::new(table, &facts).expect_err("the strategy is no one the catalog records");
         assert!(
             matches!(error, PgTableError::UnknownPartitionStrategy(_)),
             "the strategy the catalog records is named"

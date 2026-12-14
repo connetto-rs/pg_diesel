@@ -2,15 +2,24 @@
 
 mod test_utils;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
-use diesel::{PgConnection, connection::SimpleConnection};
+use diesel::{
+    Connection, PgConnection,
+    connection::{InstrumentationEvent, SimpleConnection},
+};
 use pg_diesel::dialect::PostgresDialect;
 use pg_diesel::sqlparser::{
     ast::{
-        ArgMode, Expr, Function, FunctionCalledOnNull, FunctionSecurity, GeneratedExpressionMode,
-        InTarget, ReferentialAction, SelectItem, SetExpr, Statement, TriggerEvent, TriggerObject,
-        TriggerObjectKind, TriggerPeriod,
+        ArgMode, ConstraintReferenceMatchKind, Expr, Function, FunctionCalledOnNull,
+        FunctionSecurity, GeneratedExpressionMode, InTarget, ReferentialAction, SelectItem,
+        SetExpr, Statement, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -1858,6 +1867,142 @@ async fn foreign_key_referenced_column_names() {
 }
 
 #[tokio::test]
+async fn foreign_keys_sharing_a_name_keep_their_own_rules() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "foreign_keys_sharing_a_name";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE TABLE public.owners (id INTEGER, code INTEGER, UNIQUE (id, code));
+            CREATE TABLE public.cats (
+                owner INTEGER,
+                code INTEGER,
+                CONSTRAINT owner_fk FOREIGN KEY (owner, code) REFERENCES public.owners (id, code)
+                    MATCH FULL ON DELETE CASCADE ON UPDATE RESTRICT
+            );
+            CREATE TABLE public.dogs (
+                owner INTEGER,
+                code INTEGER,
+                CONSTRAINT owner_fk FOREIGN KEY (owner, code) REFERENCES public.owners (id, code)
+                    ON DELETE SET NULL ON UPDATE CASCADE
+            );
+            ",
+        )
+        .expect("the foreign key fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("public")
+            .try_into()
+            .expect("the public schema loads");
+        let rules = |name: &str| {
+            table(&database, name)
+                .foreign_keys(&database)
+                .expect("in database")
+                .map(|key| {
+                    (
+                        key.host_columns(&database)
+                            .expect("in database")
+                            .map(ColumnLike::column_name)
+                            .collect::<Vec<_>>(),
+                        key.on_delete(&database),
+                        key.on_update(&database),
+                        key.match_kind(&database),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rules("cats"),
+            [(
+                vec!["owner", "code"],
+                ReferentialAction::Cascade,
+                ReferentialAction::Restrict,
+                ConstraintReferenceMatchKind::Full,
+            )],
+            "PostgreSQL {major}"
+        );
+        assert_eq!(
+            rules("dogs"),
+            [(
+                vec!["owner", "code"],
+                ReferentialAction::SetNull,
+                ReferentialAction::Cascade,
+                ConstraintReferenceMatchKind::Simple,
+            )],
+            "PostgreSQL {major}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn foreign_keys_of_unselected_namesakes_stay_out() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "foreign_keys_of_unselected_namesakes";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE SCHEMA left_side;
+            CREATE SCHEMA right_side;
+            CREATE TABLE left_side.targets (id INTEGER PRIMARY KEY);
+            CREATE TABLE left_side.kept (id INTEGER PRIMARY KEY);
+            CREATE TABLE left_side.skipped (target INTEGER REFERENCES left_side.targets (id));
+            CREATE TABLE right_side.skipped (
+                target INTEGER CONSTRAINT right_fk REFERENCES left_side.kept (id)
+            );
+            ",
+        )
+        .expect("the selection fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schemas(["left_side", "right_side"])
+            .tables([("left_side", "kept"), ("right_side", "skipped")])
+            .try_into()
+            .expect("the selected tables load");
+        let loaded: BTreeSet<(Option<&str>, &str)> = database
+            .tables()
+            .map(|table| (table.table_schema(), table.table_name()))
+            .collect();
+        assert_eq!(
+            loaded,
+            BTreeSet::from([(Some("left_side"), "kept"), (Some("right_side"), "skipped")]),
+            "PostgreSQL {major}"
+        );
+        let keys: Vec<(Option<&str>, &str, &str)> = database
+            .tables()
+            .flat_map(|table| {
+                table
+                    .foreign_keys(&database)
+                    .expect("in database")
+                    .map(move |key| {
+                        (
+                            table.table_schema(),
+                            table.table_name(),
+                            key.foreign_key_name().expect("the key is named"),
+                        )
+                    })
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [(Some("right_side"), "skipped", "right_fk")],
+            "PostgreSQL {major}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn undocumented_trigger_enablement_is_refused() {
     for &major in COMPILED_MAJORS {
         let database_name = "undocumented_trigger_enablement";
@@ -2760,5 +2905,59 @@ async fn test_database_build() {
             .find(|user_type| user_type.name() == "placeholder")
             .expect("the shell type is recorded");
         assert_eq!(placeholder.kind(), UserDefinedTypeKind::Shell);
+    }
+}
+
+/// Returns how many statements a load of the `app` tables `tables` runs.
+fn load_statements(conn: &mut PgConnection, database_name: &str, tables: &[&str]) -> usize {
+    let statements = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&statements);
+    conn.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+        if matches!(event, InstrumentationEvent::StartQuery { .. }) {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+        .connection(conn)
+        .catalog(database_name)
+        .schema("app")
+        .tables(tables.iter().map(|table| ("app", *table)))
+        .try_into()
+        .expect("the selected tables load");
+    assert_eq!(
+        database.tables().count() + database.foreign_tables().count(),
+        tables.len()
+    );
+    statements.load(Ordering::Relaxed)
+}
+
+/// A load runs as many statements for one table as for every table with
+/// their columns, keys, indexes and policies.
+#[tokio::test]
+async fn load_statements_do_not_grow_with_the_selection() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "load_statements";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(FIXTURE).expect("the fixture applies");
+
+        let every_table = [
+            "children",
+            "docs",
+            "events",
+            "events_north",
+            "notes",
+            "parents",
+            "remote_lines",
+            "secret_notes",
+        ];
+        assert_eq!(
+            load_statements(&mut conn, database_name, &["notes"]),
+            load_statements(&mut conn, database_name, &every_table),
+            "PostgreSQL {major} runs the same statements for one table and for all"
+        );
     }
 }

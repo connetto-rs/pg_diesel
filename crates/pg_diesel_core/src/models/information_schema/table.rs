@@ -10,7 +10,7 @@ use sqlparser::{
 };
 
 use crate::{
-    database::{CatalogCache, ServerVersion},
+    database::{CatalogCache, KeyColumnUsageMetadata, ServerVersion},
     impls::string_to_action,
     model_metadata::{
         CheckDefinitionError, ColumnMetadata, IndexDefinitionError, PgCheckConstraint, PgColumn,
@@ -21,7 +21,6 @@ use crate::{
 };
 
 mod cached_queries;
-pub use cached_queries::TableFacts;
 pub(crate) use cached_queries::*;
 
 /// The table-level privileges the owner's own `pg_class.relacl` entry holds
@@ -105,7 +104,7 @@ impl Display for Table {
 /// Why the metadata of a table could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum TableMetadataError {
-    /// A catalog query failed.
+    /// The catalog rows loaded for the table hold no `pg_class` row for it.
     #[error(transparent)]
     Query(#[from] diesel::result::Error),
     /// The type of a column reaches an array element or a domain base the
@@ -246,35 +245,46 @@ impl Table {
         }
     }
 
-    /// Initializes and returns the metadata for the table, read from a server
-    /// of `version`.
+    /// Returns the metadata of the table `table` wraps, read from `rows`
+    /// loaded from a server of `version`, taking the table's rows out of
+    /// them.
     ///
     /// # Errors
     ///
-    /// Returns a [`TableMetadataError`] when a catalog query fails, a
-    /// column's type reaches a type the catalog cache does not hold, a
+    /// Returns a [`TableMetadataError`] when `rows` holds no facts for the
+    /// table, a column's type reaches a type the catalog cache does not hold, a
     /// column's default or generation expression or an index's predicate
     /// does not parse, or the table records an undocumented replica
     /// identity or a column an undocumented generated column storage.
     #[allow(clippy::too_many_lines)]
-    pub fn metadata(
+    pub(crate) fn metadata(
         &self,
         table: &Arc<PgTable>,
-        conn: &mut PgConnection,
+        rows: &mut TableRows,
         version: ServerVersion,
         denylist_types: &[String],
         cache: &CatalogCache,
-    ) -> Result<TableMetadata, TableMetadataError> {
-        let facts = cached_queries::table_facts(self, conn)?;
-        let attributes = cached_queries::attributes(facts.oid, conn)?;
-        let descriptions = cached_queries::descriptions(facts.oid, conn)?;
-        let constraint_descriptions = cached_queries::constraint_descriptions(facts.oid, conn)?;
-        let serial_numbers = cached_queries::serial_attributes(facts.oid, conn)?;
-        let not_null_names = cached_queries::not_null_constraint_names(facts.oid, conn)?;
+    ) -> Result<LoadedTable, TableMetadataError> {
+        let oid = rows.oid(self).ok_or(diesel::result::Error::NotFound)?;
+        let facts = rows
+            .facts
+            .remove(&oid)
+            .ok_or(diesel::result::Error::NotFound)?;
+        let attributes = rows.attributes.remove(&oid).unwrap_or_default();
+        let descriptions = rows.descriptions.remove(&oid).unwrap_or_default();
+        let constraint_descriptions = rows
+            .constraint_descriptions
+            .remove(&oid)
+            .unwrap_or_default();
+        let serial_numbers = rows.serial_attributes.remove(&oid).unwrap_or_default();
+        let not_null_names = rows
+            .not_null_constraint_names
+            .remove(&oid)
+            .unwrap_or_default();
 
         let mut sql_metadata = sql_traits::structs::TableMetadata::default();
         let mut column_metadata = HashMap::new();
-        for column in cached_queries::columns(self, conn)? {
+        for column in rows.columns.remove(&oid).unwrap_or_default() {
             let Some(attribute) = attributes
                 .iter()
                 .find(|attribute| attribute.name == column.column_name)
@@ -335,69 +345,101 @@ impl Table {
                 generation_expression.zip(generation_storage),
             )));
         }
-        for check_constraint in PgCheckConstraint::load(table, facts.oid, version, conn)? {
+        for check_constraint in PgCheckConstraint::from_rows(
+            table,
+            rows.check_constraints.remove(&oid).unwrap_or_default(),
+        )? {
             sql_metadata.add_check_constraint(Arc::new(check_constraint));
         }
-        for foreign_key in cached_queries::foreign_keys(self, conn)? {
-            let (schema, name) = foreign_key.referenced_relation(conn)?;
-            let constraint = cached_queries::foreign_key_constraint(
-                facts.oid,
-                &foreign_key.constraint_name,
-                version,
-                conn,
-            )?;
-            sql_metadata.add_foreign_key(Arc::new(PgForeignKey::new(
-                foreign_key,
-                schema,
-                name,
+        let mut foreign_key_constraints = rows
+            .foreign_key_constraints
+            .remove(&oid)
+            .unwrap_or_default();
+        let mut foreign_keys = Vec::new();
+        for KeyUsage {
+            usage,
+            host_columns,
+        } in rows.key_usages.remove(&oid).unwrap_or_default()
+        {
+            // A key with no foreign key row is the table's primary or a
+            // unique key.
+            let Some(constraint) = foreign_key_constraints.remove(&usage.constraint_name) else {
+                continue;
+            };
+            let foreign_key = Arc::new(PgForeignKey::new(
+                usage,
+                constraint.referenced_schema,
+                constraint.referenced_name,
                 constraint.referenced_attnames,
                 constraint.validated,
                 constraint.enforced,
-            )));
+            ));
+            sql_metadata.add_foreign_key(Arc::clone(&foreign_key));
+            foreign_keys.push((
+                foreign_key,
+                KeyColumnUsageMetadata::new(
+                    Arc::clone(table),
+                    host_columns,
+                    constraint.referential_constraint,
+                    constraint.deferral,
+                ),
+            ));
         }
-        let mut constraints = index_constraints(facts.oid, conn)?
-            .into_iter()
-            .collect::<HashMap<_, _>>();
-        for row in cached_queries::constraint_indices(facts.oid, version, conn)? {
-            let constraint = constraints.remove(&row.index.indexrelid);
-            let exclusion = row.index.indisexclusion;
-            let index = Arc::new(PgIndexEntry::from_catalog(
-                row,
-                self.table_schema.clone(),
-                &attributes,
-                constraint,
-            )?);
-            if exclusion {
-                sql_metadata.add_exclusion_index(index);
+        for row in rows.indices.remove(&oid).unwrap_or_default() {
+            if row.constraint_backed {
+                let constraint = rows.index_constraints.remove(&row.index.indexrelid);
+                let exclusion = row.index.indisexclusion;
+                let index = Arc::new(PgIndexEntry::from_catalog(
+                    row,
+                    self.table_schema.clone(),
+                    &attributes,
+                    constraint,
+                )?);
+                if exclusion {
+                    sql_metadata.add_exclusion_index(index);
+                } else {
+                    sql_metadata.add_unique_index(index);
+                }
             } else {
-                sql_metadata.add_unique_index(index);
+                sql_metadata.add_index(Arc::new(PgIndexEntry::from_catalog(
+                    row,
+                    self.table_schema.clone(),
+                    &attributes,
+                    None,
+                )?));
             }
         }
-        for row in cached_queries::standalone_indices(facts.oid, version, conn)? {
-            sql_metadata.add_index(Arc::new(PgIndexEntry::from_catalog(
-                row,
-                self.table_schema.clone(),
-                &attributes,
-                None,
-            )?));
-        }
         let mut primary_key_columns = Vec::new();
-        for pk_column in cached_queries::primary_key_columns(self, conn)? {
+        for pk_column in rows.primary_key_columns.remove(&oid).unwrap_or_default() {
             primary_key_columns.extend(
                 sql_metadata
                     .column_arcs()
-                    .filter(|col: &&Arc<PgColumn>| {
-                        col.as_ref().column_name() == pk_column.column_name
-                    })
+                    .filter(|col: &&Arc<PgColumn>| col.as_ref().column_name() == pk_column)
                     .cloned(),
             );
         }
         sql_metadata.set_primary_key(primary_key_columns);
 
-        let policies = cached_queries::policies(facts.oid, conn)?
-            .into_iter()
-            .map(|policy| Arc::new(PgPolicy::new(policy, Arc::clone(table))))
-            .collect();
+        let mut policies = Vec::new();
+        let mut policy_definitions = Vec::new();
+        for PolicyRow {
+            policy,
+            using,
+            check,
+            roles,
+        } in rows.policies.remove(&oid).unwrap_or_default()
+        {
+            let policy = Arc::new(PgPolicy::new(policy, Arc::clone(table)));
+            policies.push(Arc::clone(&policy));
+            policy_definitions.push((
+                policy,
+                PolicyDefinition {
+                    using,
+                    check,
+                    roles,
+                },
+            ));
+        }
 
         sql_metadata.set_rls_enabled(facts.row_security);
         sql_metadata.set_rls_forced(facts.forced_row_security);
@@ -421,68 +463,41 @@ impl Table {
                 .collect(),
         );
 
-        let ancestors = cached_queries::parents(facts.oid, conn)?;
+        let ancestors = rows.parents.remove(&oid).unwrap_or_default();
         let (parents, partition_root) = if facts.is_partition {
             (Vec::new(), ancestors.into_iter().next())
         } else {
             (ancestors, None)
         };
 
-        // An implicit ACL holds no entry to read, so the rows are fetched
-        // only when the server wrote one.
-        let acl_entries = if facts.acl_is_null {
-            Vec::new()
-        } else {
-            cached_queries::table_acl_entries(facts.oid, conn)?
-        };
+        let acl_entries = rows.acl_entries.remove(&oid).unwrap_or_default();
 
         let replica_identity = self.replica_identity(facts.replica_identity)?;
 
-        Ok(TableMetadata::new(
-            sql_metadata,
-            TableMetadataDetails {
-                description: descriptions
-                    .into_iter()
-                    .find(|description| description.objsubid == 0),
-                constraint_descriptions,
-                policies,
-                parents,
-                partition_root,
-                column_metadata,
-                owner_privileges: owner_privileges(
-                    version,
-                    facts.acl_is_null,
-                    facts.owner,
-                    &acl_entries,
-                ),
-                replica_identity,
-            },
-        ))
-    }
-
-    /// Returns the partitioning strategy `pg_partitioned_table` records for
-    /// the table, or [`None`] when the table is not partitioned.
-    ///
-    /// # Errors
-    ///
-    /// * If the strategy cannot be loaded from the database.
-    pub fn partition_strategy(
-        &self,
-        conn: &mut PgConnection,
-    ) -> Result<Option<String>, diesel::result::Error> {
-        cached_queries::partition_strategy(cached_queries::table_facts(self, conn)?.oid, conn)
-    }
-
-    /// Returns what `pg_catalog` records about the table beyond its columns.
-    ///
-    /// # Errors
-    ///
-    /// * If the facts cannot be loaded from the database.
-    pub fn table_facts(
-        &self,
-        conn: &mut PgConnection,
-    ) -> Result<TableFacts, diesel::result::Error> {
-        cached_queries::table_facts(self, conn)
+        Ok(LoadedTable {
+            metadata: TableMetadata::new(
+                sql_metadata,
+                TableMetadataDetails {
+                    description: descriptions
+                        .into_iter()
+                        .find(|description| description.objsubid == 0),
+                    constraint_descriptions,
+                    policies,
+                    parents,
+                    partition_root,
+                    column_metadata,
+                    owner_privileges: owner_privileges(
+                        version,
+                        facts.acl_is_null,
+                        facts.owner,
+                        &acl_entries,
+                    ),
+                    replica_identity,
+                },
+            ),
+            foreign_keys,
+            policies: policy_definitions,
+        })
     }
 
     /// Returns all tables in the database.
@@ -495,18 +510,40 @@ impl Table {
         table_catalog: &str,
         table_schema: &str,
     ) -> Result<Vec<Self>, diesel::result::Error> {
-        Self::load_filtered(conn, table_catalog, table_schema, None)
+        Self::load_filtered(conn, table_catalog, &[table_schema], None)
     }
 
-    /// Loads tables within a schema, optionally restricted to exact names.
+    /// Loads the tables of `table_schemas`, ordered by schema and name,
+    /// optionally restricted to the names `table_names`.
     pub(crate) fn load_filtered(
         conn: &mut PgConnection,
         table_catalog: &str,
-        table_schema: &str,
-        table_names: Option<&[String]>,
+        table_schemas: &[&str],
+        table_names: Option<&[&str]>,
     ) -> Result<Vec<Self>, diesel::result::Error> {
-        load_all_tables(table_catalog, table_schema, table_names, conn)
+        load_all_tables(table_catalog, table_schemas, table_names, conn)
     }
+}
+
+/// A table's metadata, with the metadata of each of its foreign keys and the
+/// definition of each of its policies.
+pub(crate) struct LoadedTable {
+    /// The table's metadata.
+    pub(crate) metadata: TableMetadata,
+    /// Each foreign key of the table with its metadata.
+    pub(crate) foreign_keys: Vec<(Arc<PgForeignKey>, KeyColumnUsageMetadata)>,
+    /// Each policy of the table with its definition.
+    pub(crate) policies: Vec<(Arc<PgPolicy>, PolicyDefinition)>,
+}
+
+/// The expressions and roles of a policy, as the catalogs print them.
+pub(crate) struct PolicyDefinition {
+    /// The `USING` expression, as SQL.
+    pub(crate) using: Option<String>,
+    /// The `WITH CHECK` expression, as SQL.
+    pub(crate) check: Option<String>,
+    /// The name of each role the policy applies to.
+    pub(crate) roles: Vec<String>,
 }
 
 #[cfg(test)]

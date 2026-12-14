@@ -1,35 +1,75 @@
-//! Submodule defining the cached queries methods used in the [`Table`] struct.
+//! Submodule defining the queries that read the catalog rows of the selected
+//! tables, each kind of row with one statement over every table.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
 
 use diesel::{
-    BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods,
-    OptionalExtension, PgConnection, QueryDsl, Queryable, RunQueryDsl, SelectableHelper,
+    BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection,
+    QueryDsl, Queryable, RunQueryDsl, SelectableHelper,
     dsl::sql,
-    sql_types::{Bool, Nullable, Oid, Text},
+    sql_types::{Array, Bool, Nullable, Oid, Text},
 };
+use sql_traits::structs::ConstraintDeferral;
 
 use crate::{
     database::ServerVersion,
-    model_metadata::{IndexConstraint, decode_deferral},
-    models::{Column, KeyColumnUsage, PgDescription, Table},
+    model_metadata::{CheckRow, IndexConstraint, PgCheckConstraint, decode_deferral},
+    models::{Column, KeyColumnUsage, PgDescription, PgPolicyTable, ReferentialConstraint, Table},
     shared::models::PgIndex,
 };
 
-/// Loads base and foreign tables, optionally restricted to exact table names.
+/// Collects `rows` into the values of each key, in the order `rows` holds them.
+fn grouped<K: Eq + Hash, V>(rows: impl IntoIterator<Item = (K, V)>) -> HashMap<K, Vec<V>> {
+    let mut groups: HashMap<K, Vec<V>> = HashMap::new();
+    for (key, value) in rows {
+        groups.entry(key).or_default().push(value);
+    }
+    groups
+}
+
+/// The OID `pg_class` records each relation under, by schema and name.
+#[derive(Debug, Default)]
+pub(crate) struct RelationOids(HashMap<String, HashMap<String, u32>>);
+
+impl RelationOids {
+    /// Returns the OID of the relation `name` in `schema`.
+    pub(crate) fn get(&self, schema: &str, name: &str) -> Option<u32> {
+        self.0.get(schema)?.get(name).copied()
+    }
+
+    /// Collects `rows` into the values of each relation an
+    /// `information_schema` row names by `schema_and_name`, dropping the
+    /// rows of relations this map does not hold.
+    fn grouped<V>(
+        &self,
+        rows: impl IntoIterator<Item = V>,
+        schema_and_name: impl Fn(&V) -> (&str, &str),
+    ) -> HashMap<u32, Vec<V>> {
+        grouped(rows.into_iter().filter_map(|row| {
+            let (schema, name) = schema_and_name(&row);
+            Some((self.get(schema, name)?, row))
+        }))
+    }
+}
+
+/// Loads the base and foreign tables of `table_schemas`, ordered by schema
+/// and name, optionally restricted to the names `table_names`.
 pub(crate) fn load_all_tables(
     table_catalog: &str,
-    table_schema: &str,
-    table_names: Option<&[String]>,
+    table_schemas: &[&str],
+    table_names: Option<&[&str]>,
     conn: &mut PgConnection,
 ) -> Result<Vec<Table>, diesel::result::Error> {
     use crate::schema::information_schema::tables::tables;
     let query = tables::table
         .filter(tables::table_catalog.eq(table_catalog))
-        .filter(tables::table_schema.eq(table_schema))
+        .filter(tables::table_schema.eq_any(table_schemas))
         .filter(tables::table_type.eq_any(["BASE TABLE", "FOREIGN"]))
         .filter(tables::table_name.ne("__diesel_schema_migrations"))
-        .order_by(tables::table_name)
+        .order_by((tables::table_schema, tables::table_name))
         .select(Table::as_select());
     match table_names {
         Some(names) => query.filter(tables::table_name.eq_any(names)).load(conn),
@@ -37,34 +77,46 @@ pub(crate) fn load_all_tables(
     }
 }
 
-/// Returns the columns of the table.
+/// Returns the columns of the tables named `table_names` in `table_schemas`,
+/// by the OID `oids` holds for their table, each in declaration order.
 pub(crate) fn columns(
-    table: &Table,
+    table_catalog: &str,
+    table_schemas: &[&str],
+    table_names: &[&str],
+    oids: &RelationOids,
     conn: &mut PgConnection,
-) -> Result<Vec<Column>, diesel::result::Error> {
+) -> Result<HashMap<u32, Vec<Column>>, diesel::result::Error> {
     use crate::schema::information_schema::columns::columns;
-    columns::table
-        .filter(columns::table_name.eq(&table.table_name))
-        .filter(columns::table_schema.eq(&table.table_schema))
-        .filter(columns::table_catalog.eq(&table.table_catalog))
-        .order_by(columns::ordinal_position)
-        .load::<Column>(conn)
+    let rows = columns::table
+        .filter(columns::table_catalog.eq(table_catalog))
+        .filter(columns::table_schema.eq_any(table_schemas))
+        .filter(columns::table_name.eq_any(table_names))
+        .order_by((
+            columns::table_schema,
+            columns::table_name,
+            columns::ordinal_position,
+        ))
+        .load::<Column>(conn)?;
+    Ok(oids.grouped(rows, |column| {
+        (column.table_schema.as_str(), column.table_name.as_str())
+    }))
 }
 
-/// Returns the columns that are part of the primary key for the given table.
-///
-/// # Errors
-///
-/// * If the columns cannot be loaded from the database.
-pub fn primary_key_columns(
-    table: &Table,
+/// Returns the names of the primary key columns of the tables named
+/// `table_names` in `table_schemas`, by the OID `oids` holds for their
+/// table, each in key order.
+pub(crate) fn primary_key_columns(
+    table_catalog: &str,
+    table_schemas: &[&str],
+    table_names: &[&str],
+    oids: &RelationOids,
     conn: &mut PgConnection,
-) -> Result<Vec<Column>, diesel::result::Error> {
+) -> Result<HashMap<u32, Vec<String>>, diesel::result::Error> {
     use crate::{
         schema::information_schema::{columns::columns, key_column_usage::key_column_usage},
         shared::schema::information_schema::table_constraints,
     };
-    key_column_usage::table
+    let rows = key_column_usage::table
         .inner_join(
             columns::table.on(key_column_usage::table_name
                 .nullable()
@@ -115,54 +167,92 @@ pub fn primary_key_columns(
                         .eq(table_constraints::table_catalog.nullable()),
                 )),
         )
-        .filter(key_column_usage::table_name.eq(&table.table_name))
-        .filter(key_column_usage::table_schema.eq(&table.table_schema))
-        .filter(key_column_usage::table_catalog.eq(&table.table_catalog))
+        .filter(key_column_usage::table_name.eq_any(table_names))
+        .filter(key_column_usage::table_schema.eq_any(table_schemas))
+        .filter(key_column_usage::table_catalog.eq(table_catalog))
         .filter(table_constraints::constraint_type.eq("PRIMARY KEY"))
-        .order_by(key_column_usage::ordinal_position)
-        .select(Column::as_select())
-        .load::<Column>(conn)
+        .order_by((
+            key_column_usage::table_schema,
+            key_column_usage::table_name,
+            key_column_usage::ordinal_position,
+        ))
+        .select((
+            key_column_usage::table_schema,
+            key_column_usage::table_name,
+            columns::column_name,
+        ))
+        .load::<(String, String, String)>(conn)?;
+    Ok(oids
+        .grouped(rows, |(schema, name, _)| (schema.as_str(), name.as_str()))
+        .into_iter()
+        .map(|(oid, rows)| (oid, rows.into_iter().map(|(_, _, column)| column).collect()))
+        .collect())
 }
 
-/// Returns the foreign keys of the table.
-pub(crate) fn foreign_keys(
-    table: &Table,
+/// A key as `key_column_usage` lists it, with the columns it holds.
+#[derive(Debug)]
+pub(crate) struct KeyUsage {
+    /// The first `key_column_usage` row of the key.
+    pub(crate) usage: KeyColumnUsage,
+    /// The names of the key's columns, in the order the constraint declares
+    /// them.
+    pub(crate) host_columns: Vec<String>,
+}
+
+/// Returns the primary, unique and foreign keys of the tables named
+/// `table_names` in `table_schemas`, by the OID `oids` holds for their table,
+/// each table's ordered by constraint name.
+pub(crate) fn key_usages(
+    table_catalog: &str,
+    table_schemas: &[&str],
+    table_names: &[&str],
+    oids: &RelationOids,
     conn: &mut PgConnection,
-) -> Result<Vec<KeyColumnUsage>, diesel::result::Error> {
-    use crate::schema::information_schema::{
-        key_column_usage::key_column_usage, referential_constraints::referential_constraints,
-    };
-    key_column_usage::table
-        .inner_join(
-            referential_constraints::table.on(key_column_usage::constraint_name
-                .eq(referential_constraints::constraint_name)
-                .and(
-                    key_column_usage::constraint_schema
-                        .eq(referential_constraints::constraint_schema),
-                )
-                .and(
-                    key_column_usage::constraint_catalog
-                        .eq(referential_constraints::constraint_catalog),
-                )),
-        )
-        .filter(key_column_usage::table_name.eq(&table.table_name))
-        .filter(key_column_usage::table_schema.eq(&table.table_schema))
-        .filter(key_column_usage::table_catalog.eq(&table.table_catalog))
-        .filter(key_column_usage::ordinal_position.eq(1))
+) -> Result<HashMap<u32, Vec<KeyUsage>>, diesel::result::Error> {
+    use crate::schema::information_schema::key_column_usage::key_column_usage;
+    let rows = key_column_usage::table
+        .filter(key_column_usage::table_name.eq_any(table_names))
+        .filter(key_column_usage::table_schema.eq_any(table_schemas))
+        .filter(key_column_usage::table_catalog.eq(table_catalog))
         .order_by((
+            key_column_usage::table_schema,
+            key_column_usage::table_name,
             key_column_usage::constraint_catalog,
             key_column_usage::constraint_schema,
             key_column_usage::constraint_name,
             key_column_usage::ordinal_position,
         ))
         .select(KeyColumnUsage::as_select())
-        .load::<KeyColumnUsage>(conn)
+        .load::<KeyColumnUsage>(conn)?;
+
+    let mut keys: HashMap<u32, Vec<KeyUsage>> = HashMap::new();
+    for usage in rows {
+        let Some(oid) = oids.get(&usage.table_schema, &usage.table_name) else {
+            continue;
+        };
+        let table_keys = keys.entry(oid).or_default();
+        match table_keys.last_mut() {
+            Some(key)
+                if key.usage.constraint_name == usage.constraint_name
+                    && key.usage.constraint_schema == usage.constraint_schema
+                    && key.usage.constraint_catalog == usage.constraint_catalog =>
+            {
+                key.host_columns.push(usage.column_name);
+            }
+            _ => table_keys.push(KeyUsage {
+                host_columns: vec![usage.column_name.clone()],
+                usage,
+            }),
+        }
+    }
+    Ok(keys)
 }
 
 /// An index row with the name `pg_class` records the index relation under,
 /// the name of its access method, whether it treats nulls as equal to one
-/// another, the statement `pg_get_indexdef` prints for it, and the predicate
-/// `pg_get_expr` prints for a partial index.
+/// another, the statement `pg_get_indexdef` prints for it, the predicate
+/// `pg_get_expr` prints for a partial index, and whether a constraint created
+/// it.
 #[derive(Queryable)]
 pub(crate) struct IndexRow {
     /// The `pg_index` row.
@@ -177,6 +267,9 @@ pub(crate) struct IndexRow {
     pub(crate) definition: String,
     /// The predicate of a partial index as `pg_get_expr` prints it.
     pub(crate) predicate: Option<String>,
+    /// Whether a primary key, unique or exclusion constraint of the
+    /// relation created the index.
+    pub(crate) constraint_backed: bool,
 }
 
 /// The `CREATE INDEX` statement of the selected `pg_index` row as
@@ -214,28 +307,24 @@ fn nulls_not_distinct(version: ServerVersion) -> diesel::expression::SqlLiteral<
 /// enforces.
 const INDEX_BACKED_CONSTRAINT_TYPES: [&str; 3] = ["p", "u", "x"];
 
-/// Returns the indices of the table with OID `table_oid` a `PRIMARY KEY`,
-/// `UNIQUE` or `EXCLUDE` constraint created, read from a server of `version`.
-pub(crate) fn constraint_indices(
-    table_oid: u32,
+/// Returns the indices of the tables or materialized views with the OIDs
+/// `relation_oids`, read from a server of `version`, by the OID of their
+/// relation, each relation's in the order the engine created them.
+pub(crate) fn indices(
+    relation_oids: &[u32],
     version: ServerVersion,
     conn: &mut PgConnection,
-) -> Result<Vec<IndexRow>, diesel::result::Error> {
+) -> Result<HashMap<u32, Vec<IndexRow>>, diesel::result::Error> {
     use crate::{
         schema::pg_catalog::pg_am::pg_am,
         shared::schema::pg_catalog::{pg_class, pg_constraint, pg_index},
     };
 
-    pg_index::table
+    let rows = pg_index::table
         .inner_join(pg_class::table.on(pg_class::oid.eq(pg_index::indexrelid)))
         .inner_join(pg_am::table.on(pg_am::oid.eq(pg_class::relam)))
-        .filter(pg_index::indrelid.eq(table_oid))
-        .filter(diesel::dsl::exists(
-            pg_constraint::table
-                .select(pg_constraint::oid)
-                .filter(pg_constraint::conindid.eq(pg_index::indexrelid))
-                .filter(pg_constraint::contype.eq_any(INDEX_BACKED_CONSTRAINT_TYPES)),
-        ))
+        .filter(pg_index::indrelid.eq_any(relation_oids))
+        .order_by((pg_index::indrelid, pg_index::indexrelid))
         .select((
             PgIndex::as_select(),
             pg_class::relname,
@@ -243,22 +332,31 @@ pub(crate) fn constraint_indices(
             nulls_not_distinct(version),
             printed_definition(),
             printed_predicate(),
+            diesel::dsl::exists(
+                pg_constraint::table
+                    .select(pg_constraint::oid)
+                    .filter(pg_constraint::conindid.eq(pg_index::indexrelid))
+                    .filter(pg_constraint::contype.eq_any(INDEX_BACKED_CONSTRAINT_TYPES)),
+            ),
         ))
-        .load::<IndexRow>(conn)
+        .load::<IndexRow>(conn)?;
+    Ok(grouped(
+        rows.into_iter().map(|row| (row.index.indrelid, row)),
+    ))
 }
 
-/// Returns, for each index of the table, the primary key, unique or
-/// exclusion constraint the index enforces, by the OID the engine gives the
-/// index.
+/// Returns the primary key, unique or exclusion constraint each index of
+/// the tables with the OIDs `table_oids` enforces, by the OID the engine
+/// gives the index.
 pub(crate) fn index_constraints(
-    table_oid: u32,
+    table_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<Vec<(u32, IndexConstraint)>, diesel::result::Error> {
+) -> Result<HashMap<u32, IndexConstraint>, diesel::result::Error> {
     use crate::shared::schema::pg_catalog::{pg_constraint, pg_index};
 
     Ok(pg_constraint::table
         .inner_join(pg_index::table.on(pg_constraint::conindid.eq(pg_index::indexrelid)))
-        .filter(pg_index::indrelid.eq(table_oid))
+        .filter(pg_index::indrelid.eq_any(table_oids))
         .filter(pg_constraint::contype.eq_any(INDEX_BACKED_CONSTRAINT_TYPES))
         .select((
             pg_constraint::conindid,
@@ -277,104 +375,80 @@ pub(crate) fn index_constraints(
         .collect())
 }
 
-/// Returns all indices of the table or materialized view with OID
-/// `relation_oid`, read from a server of `version`.
-pub(crate) fn indices(
-    relation_oid: u32,
-    version: ServerVersion,
-    conn: &mut PgConnection,
-) -> Result<Vec<IndexRow>, diesel::result::Error> {
-    use crate::{
-        schema::pg_catalog::pg_am::pg_am,
-        shared::schema::pg_catalog::{pg_class, pg_index},
-    };
-
-    pg_index::table
-        .inner_join(pg_class::table.on(pg_class::oid.eq(pg_index::indexrelid)))
-        .inner_join(pg_am::table.on(pg_am::oid.eq(pg_class::relam)))
-        .filter(pg_index::indrelid.eq(relation_oid))
-        .select((
-            PgIndex::as_select(),
-            pg_class::relname,
-            pg_am::amname,
-            nulls_not_distinct(version),
-            printed_definition(),
-            printed_predicate(),
-        ))
-        .load::<IndexRow>(conn)
-}
-
-/// Returns the indices of the table with OID `table_oid` no constraint
-/// created, unique or not, read from a server of `version`.
-pub(crate) fn standalone_indices(
-    table_oid: u32,
-    version: ServerVersion,
-    conn: &mut PgConnection,
-) -> Result<Vec<IndexRow>, diesel::result::Error> {
-    let all = indices(table_oid, version, conn)?;
-    let backed: Vec<u32> = constraint_indices(table_oid, version, conn)?
-        .into_iter()
-        .map(|row| row.index.indexrelid)
-        .collect();
-
-    Ok(all
-        .into_iter()
-        .filter(|row| !backed.contains(&row.index.indexrelid))
-        .collect())
-}
-
-/// Returns the name each not-null constraint of the table holds, by the
-/// number the engine gives the column it applies to.
+/// Returns the name each not-null constraint of the tables with the OIDs
+/// `table_oids` holds, by the number the engine gives the column it applies
+/// to, by the OID of the table.
 ///
 /// The engine records such constraints as `pg_constraint` rows only from
 /// `PostgreSQL` 18 on, so an older server returns none.
 pub(crate) fn not_null_constraint_names(
-    table_oid: u32,
+    table_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<Vec<(i32, String)>, diesel::result::Error> {
+) -> Result<HashMap<u32, Vec<(i32, String)>>, diesel::result::Error> {
     use crate::shared::schema::pg_catalog::pg_constraint;
 
     let rows = pg_constraint::table
-        .filter(pg_constraint::conrelid.eq(table_oid))
+        .filter(pg_constraint::conrelid.eq_any(table_oids))
         .filter(pg_constraint::contype.eq("n"))
-        .select((pg_constraint::conkey, pg_constraint::conname))
-        .load::<(Option<Vec<i16>>, String)>(conn)?;
+        .select((
+            pg_constraint::conrelid,
+            pg_constraint::conkey,
+            pg_constraint::conname,
+        ))
+        .load::<(u32, Option<Vec<i16>>, String)>(conn)?;
 
-    Ok(rows
-        .into_iter()
-        .filter_map(|(key, name)| {
+    Ok(grouped(rows.into_iter().filter_map(
+        |(table, key, name)| {
             key.as_deref()?
                 .first()
-                .map(|attnum| (i32::from(*attnum), name))
-        })
-        .collect())
+                .map(|attnum| (table, (i32::from(*attnum), name)))
+        },
+    )))
 }
 
 /// Returns the comment `COMMENT ON CONSTRAINT` gave each constraint of the
-/// table with OID `table_oid`, by the name the constraint is recorded under,
-/// which `PostgreSQL` keeps unique within the table.
+/// tables with the OIDs `table_oids`, by the name the constraint is recorded
+/// under, which `PostgreSQL` keeps unique within the table, by the OID of
+/// the table.
 pub(crate) fn constraint_descriptions(
-    table_oid: u32,
+    table_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<HashMap<String, String>, diesel::result::Error> {
+) -> Result<HashMap<u32, HashMap<String, String>>, diesel::result::Error> {
     use crate::{
         schema::pg_catalog::pg_description::pg_description,
         shared::schema::pg_catalog::pg_constraint,
     };
 
-    Ok(pg_description::table
+    let mut descriptions: HashMap<u32, HashMap<String, String>> = HashMap::new();
+    for (table, name, description) in pg_description::table
         .inner_join(pg_constraint::table.on(pg_description::objoid.eq(pg_constraint::oid)))
         .filter(pg_description::classoid.eq(sql::<Oid>("'pg_catalog.pg_constraint'::regclass")))
-        .filter(pg_constraint::conrelid.eq(table_oid))
-        .select((pg_constraint::conname, pg_description::description))
-        .load::<(String, String)>(conn)?
-        .into_iter()
-        .collect())
+        .filter(pg_constraint::conrelid.eq_any(table_oids))
+        .select((
+            pg_constraint::conrelid,
+            pg_constraint::conname,
+            pg_description::description,
+        ))
+        .load::<(u32, String, String)>(conn)?
+    {
+        descriptions
+            .entry(table)
+            .or_default()
+            .insert(name, description);
+    }
+    Ok(descriptions)
 }
 
-/// What `pg_constraint` records for a foreign key beyond the referencing
-/// columns `key_column_usage` lists.
+/// What `pg_constraint` records for a foreign key beyond the first
+/// `key_column_usage` row.
 pub(crate) struct ForeignKeyConstraint {
+    /// The row `information_schema.referential_constraints` holds for the
+    /// key.
+    pub(crate) referential_constraint: ReferentialConstraint,
+    /// The schema of the referenced relation.
+    pub(crate) referenced_schema: String,
+    /// The name of the referenced relation.
+    pub(crate) referenced_name: String,
     /// The `attname` of each referenced column, in the order of `confkey`.
     pub(crate) referenced_attnames: Vec<String>,
     /// Whether the rows the table held when the key arrived have been
@@ -382,64 +456,217 @@ pub(crate) struct ForeignKeyConstraint {
     pub(crate) validated: bool,
     /// Whether rows are checked against the key at all.
     pub(crate) enforced: bool,
+    /// When the key is checked within a transaction.
+    pub(crate) deferral: ConstraintDeferral,
 }
 
-/// Returns what `pg_constraint` records for the foreign key
-/// `constraint_name` of the table, read from a server of `version`.
-pub(crate) fn foreign_key_constraint(
-    table_oid: u32,
-    constraint_name: &str,
+/// A foreign key row of `pg_constraint` with what
+/// `information_schema.referential_constraints` derives from it.
+#[derive(Queryable)]
+struct ForeignKeyRow {
+    /// The OID of the referencing table.
+    table: u32,
+    /// The name of the constraint.
+    name: String,
+    /// The schema of the referenced relation.
+    referenced_schema: String,
+    /// The name of the referenced relation.
+    referenced_name: String,
+    /// The `attname` of each referenced column, in the order of `confkey`.
+    referenced_attnames: Vec<String>,
+    /// Whether the key has been validated.
+    validated: bool,
+    /// Whether the key is enforced.
+    enforced: bool,
+    /// Whether the key is deferrable.
+    deferrable: bool,
+    /// Whether the key is initially deferred.
+    initially_deferred: bool,
+    /// The current database.
+    constraint_catalog: String,
+    /// The schema of the constraint.
+    constraint_schema: String,
+    /// The schema of the unique constraint the key references.
+    unique_constraint_schema: Option<String>,
+    /// The name of the unique constraint the key references.
+    unique_constraint_name: Option<String>,
+    /// The match option, as `referential_constraints` spells it.
+    match_option: String,
+    /// The update rule, as `referential_constraints` spells it.
+    update_rule: String,
+    /// The delete rule, as `referential_constraints` spells it.
+    delete_rule: String,
+}
+
+/// The OID of the unique constraint `information_schema.referential_constraints`
+/// pairs with the foreign key `pg_constraint` stands for, through the index the
+/// key depends on.
+const UNIQUE_CONSTRAINT: &str = "(SELECT min(unique_constraint.oid) \
+     FROM pg_catalog.pg_depend AS key_dependency \
+     INNER JOIN pg_catalog.pg_depend AS index_dependency \
+     ON index_dependency.refclassid = 'pg_catalog.pg_constraint'::regclass \
+     AND index_dependency.classid = 'pg_catalog.pg_class'::regclass \
+     AND index_dependency.objid = key_dependency.refobjid \
+     AND index_dependency.objsubid = 0 \
+     AND index_dependency.deptype = 'i' \
+     INNER JOIN pg_catalog.pg_constraint AS unique_constraint \
+     ON unique_constraint.oid = index_dependency.refobjid \
+     AND unique_constraint.contype IN ('p', 'u') \
+     AND unique_constraint.conrelid = pg_constraint.confrelid \
+     WHERE key_dependency.objid = pg_constraint.oid \
+     AND key_dependency.classid = 'pg_catalog.pg_constraint'::regclass \
+     AND key_dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+     AND key_dependency.refobjsubid = 0)";
+
+/// The words `information_schema.referential_constraints` spells the
+/// referential action `action` with.
+fn referential_rule(action: &str) -> String {
+    format!(
+        "CASE pg_constraint.{action} \
+         WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
+         WHEN 'r' THEN 'RESTRICT' WHEN 'a' THEN 'NO ACTION' END"
+    )
+}
+
+/// Returns what `pg_constraint` records for each foreign key of the tables
+/// with the OIDs `table_oids`, read from a server of `version`, by the
+/// constraint's name, by the OID of the table.
+pub(crate) fn foreign_key_constraints(
+    table_oids: &[u32],
     version: ServerVersion,
     conn: &mut PgConnection,
-) -> Result<ForeignKeyConstraint, diesel::result::Error> {
-    use crate::shared::schema::pg_catalog::{pg_attribute, pg_constraint};
+) -> Result<HashMap<u32, HashMap<String, ForeignKeyConstraint>>, diesel::result::Error> {
+    use crate::shared::schema::pg_catalog::pg_constraint;
 
-    let (referenced_oid, key, validated, enforced) = pg_constraint::table
-        .filter(pg_constraint::conrelid.eq(table_oid))
-        .filter(pg_constraint::conname.eq(constraint_name))
+    let rows = pg_constraint::table
+        .filter(pg_constraint::conrelid.eq_any(table_oids))
         .filter(pg_constraint::contype.eq("f"))
         .select((
-            pg_constraint::confrelid,
-            pg_constraint::confkey,
+            pg_constraint::conrelid,
+            pg_constraint::conname,
+            sql::<Text>(
+                "(SELECT referenced_namespace.nspname \
+                 FROM pg_catalog.pg_class AS referenced \
+                 INNER JOIN pg_catalog.pg_namespace AS referenced_namespace \
+                 ON referenced_namespace.oid = referenced.relnamespace \
+                 WHERE referenced.oid = pg_constraint.confrelid)",
+            ),
+            sql::<Text>(
+                "(SELECT referenced.relname FROM pg_catalog.pg_class AS referenced \
+                 WHERE referenced.oid = pg_constraint.confrelid)",
+            ),
+            sql::<Array<Text>>(
+                "ARRAY(SELECT referenced_column.attname::text \
+                 FROM unnest(pg_constraint.confkey) WITH ORDINALITY AS key (attnum, position) \
+                 INNER JOIN pg_catalog.pg_attribute AS referenced_column \
+                 ON referenced_column.attrelid = pg_constraint.confrelid \
+                 AND referenced_column.attnum = key.attnum \
+                 ORDER BY key.position)",
+            ),
             pg_constraint::convalidated,
             version.constraint_enforced(),
+            pg_constraint::condeferrable,
+            pg_constraint::condeferred,
+            sql::<Text>("current_database()::text"),
+            sql::<Text>(
+                "(SELECT constraint_namespace.nspname::text \
+                 FROM pg_catalog.pg_namespace AS constraint_namespace \
+                 WHERE constraint_namespace.oid = pg_constraint.connamespace)",
+            ),
+            sql::<Nullable<Text>>(&format!(
+                "(SELECT unique_namespace.nspname::text \
+                 FROM pg_catalog.pg_constraint AS paired \
+                 INNER JOIN pg_catalog.pg_namespace AS unique_namespace \
+                 ON unique_namespace.oid = paired.connamespace \
+                 WHERE paired.oid = {UNIQUE_CONSTRAINT})"
+            )),
+            sql::<Nullable<Text>>(&format!(
+                "(SELECT paired.conname::text FROM pg_catalog.pg_constraint AS paired \
+                 WHERE paired.oid = {UNIQUE_CONSTRAINT})"
+            )),
+            sql::<Text>(
+                "CASE pg_constraint.confmatchtype \
+                 WHEN 'f' THEN 'FULL' WHEN 'p' THEN 'PARTIAL' WHEN 's' THEN 'NONE' END",
+            ),
+            sql::<Text>(&referential_rule("confupdtype")),
+            sql::<Text>(&referential_rule("confdeltype")),
         ))
-        .first::<(u32, Option<Vec<i16>>, bool, bool)>(conn)?;
-    let key = key.ok_or(diesel::result::Error::NotFound)?;
-    let mut names = pg_attribute::table
-        .filter(pg_attribute::attrelid.eq(referenced_oid))
-        .filter(pg_attribute::attnum.eq_any(&key))
-        .select((pg_attribute::attnum, pg_attribute::attname))
-        .load::<(i16, String)>(conn)?;
-    key.iter()
-        .map(|number| {
-            names
-                .iter_mut()
-                .find(|(attnum, _)| attnum == number)
-                .map(|(_, name)| std::mem::take(name))
-                .ok_or(diesel::result::Error::NotFound)
-        })
-        .collect::<Result<_, _>>()
-        .map(|referenced_attnames| ForeignKeyConstraint {
-            referenced_attnames,
-            validated,
-            enforced,
-        })
+        .load::<ForeignKeyRow>(conn)?;
+
+    let mut constraints: HashMap<u32, HashMap<String, ForeignKeyConstraint>> = HashMap::new();
+    for row in rows {
+        let referential_constraint = ReferentialConstraint {
+            unique_constraint_catalog: row
+                .unique_constraint_schema
+                .as_ref()
+                .map(|_| row.constraint_catalog.clone()),
+            constraint_catalog: row.constraint_catalog,
+            constraint_schema: row.constraint_schema,
+            constraint_name: row.name.clone(),
+            unique_constraint_schema: row.unique_constraint_schema,
+            unique_constraint_name: row.unique_constraint_name,
+            match_option: row.match_option,
+            update_rule: row.update_rule,
+            delete_rule: row.delete_rule,
+        };
+        constraints.entry(row.table).or_default().insert(
+            row.name,
+            ForeignKeyConstraint {
+                referential_constraint,
+                referenced_schema: row.referenced_schema,
+                referenced_name: row.referenced_name,
+                referenced_attnames: row.referenced_attnames,
+                validated: row.validated,
+                enforced: row.enforced,
+                deferral: decode_deferral(row.deferrable, row.initially_deferred),
+            },
+        );
+    }
+    Ok(constraints)
 }
 
-/// Returns the policies associated with the table, ordered by name, the
-/// order `PostgreSQL` applies them in.
+/// A `pg_policy` row with the `USING` and `WITH CHECK` expressions
+/// `pg_get_expr` prints for it and the names of the roles it applies to.
+#[derive(Queryable)]
+pub(crate) struct PolicyRow {
+    /// The `pg_policy` row.
+    pub(crate) policy: PgPolicyTable,
+    /// The `USING` expression, as SQL.
+    pub(crate) using: Option<String>,
+    /// The `WITH CHECK` expression, as SQL.
+    pub(crate) check: Option<String>,
+    /// The `pg_authid.rolname` of each role `polroles` lists.
+    pub(crate) roles: Vec<String>,
+}
+
+/// Returns the policies of the tables with the OIDs `table_oids`, by the
+/// OID of the table, each table's ordered by name, the order `PostgreSQL`
+/// applies them in.
+///
+/// `polqual` and `polwithcheck` hold the node tree `nodeToString` writes,
+/// which is not SQL, and `pg_get_expr` is the only way back to the text.
 pub(crate) fn policies(
-    table_oid: u32,
+    table_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<Vec<crate::models::PgPolicyTable>, diesel::result::Error> {
+) -> Result<HashMap<u32, Vec<PolicyRow>>, diesel::result::Error> {
     use crate::schema::pg_catalog::pg_policy::pg_policy;
 
-    pg_policy::table
-        .filter(pg_policy::polrelid.eq(table_oid))
-        .order(pg_policy::polname)
-        .select(crate::models::PgPolicyTable::as_select())
-        .load(conn)
+    let rows = pg_policy::table
+        .filter(pg_policy::polrelid.eq_any(table_oids))
+        .order((pg_policy::polrelid, pg_policy::polname))
+        .select((
+            PgPolicyTable::as_select(),
+            sql::<Nullable<Text>>("pg_get_expr(polqual, polrelid)"),
+            sql::<Nullable<Text>>("pg_get_expr(polwithcheck, polrelid)"),
+            sql::<Array<Text>>(
+                "ARRAY(SELECT pg_authid.rolname::text FROM pg_catalog.pg_authid \
+                 WHERE pg_authid.oid = ANY(pg_policy.polroles))",
+            ),
+        ))
+        .load::<PolicyRow>(conn)?;
+    Ok(grouped(
+        rows.into_iter().map(|row| (row.policy.polrelid, row)),
+    ))
 }
 
 /// What a table's `pg_attribute` row says about one of its columns.
@@ -467,6 +694,12 @@ pub(crate) struct AttributeFacts {
 /// The raw row `table_facts` reads, named like its `SELECT` aliases.
 #[derive(diesel::QueryableByName, Debug)]
 struct TableFactsRow {
+    /// The schema of the table.
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    schema: String,
+    /// The name of the table.
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    name: String,
     /// The OID of the table.
     #[diesel(sql_type = diesel::sql_types::Oid)]
     oid: u32,
@@ -509,13 +742,14 @@ struct TableFactsRow {
     /// Whether `pg_class.relacl` holds no ACL at all.
     #[diesel(sql_type = diesel::sql_types::Bool)]
     acl_is_null: bool,
+    /// The `pg_partitioned_table.partstrat` of a partitioned table.
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    partition_strategy: Option<String>,
 }
 
 /// What `pg_catalog.pg_class` records about a table beyond its columns.
 #[derive(Debug, Clone)]
-pub struct TableFacts {
-    /// The OID `pg_class` records the table under.
-    pub(crate) oid: u32,
+pub(crate) struct TableFacts {
     /// Whether Row Level Security is enabled on the table.
     pub(crate) row_security: bool,
     /// Whether Row Level Security applies to the table's owner too.
@@ -545,109 +779,99 @@ pub struct TableFacts {
     /// Whether `pg_class.relacl` holds no ACL at all, so the owner's entry
     /// stands implicit rather than recorded.
     pub(crate) acl_is_null: bool,
+    /// The `pg_partitioned_table.partstrat` of a partitioned table, `None`
+    /// for a table that is not partitioned.
+    pub(crate) partition_strategy: Option<String>,
 }
 
-/// Returns what `pg_catalog` records about the table beyond its columns:
-/// its identity, row security settings, replica identity, owner, partition
-/// status and bound, its storage parameters, the server a foreign table
-/// reads through, and whether an explicit ACL was written.
+/// Returns what `pg_catalog` records about the relations named `table_names`
+/// in `table_schemas` beyond their columns, by their OID, with the OID of
+/// each by schema and name: their identity, row security settings, replica
+/// identity, owner, partition status, strategy and bound, their storage
+/// parameters, the server a foreign table reads through, and whether an
+/// explicit ACL was written.
 pub(crate) fn table_facts(
-    table: &Table,
+    table_schemas: &[&str],
+    table_names: &[&str],
     conn: &mut PgConnection,
-) -> Result<TableFacts, diesel::result::Error> {
+) -> Result<(RelationOids, HashMap<u32, TableFacts>), diesel::result::Error> {
     // Raw query: `diesel` refuses to join plain tables once an `Alias` of
     // `pg_class` is in the from clause, and the TOAST row needs exactly that
     // self-join next to `pg_get_expr` on the node-tree bound.
-    let name = table.table_name.replace('\'', "''");
-    let schema = table.table_schema.replace('\'', "''");
-    let row = diesel::sql_query(
-        format!(
-            r"
-            SELECT
-                cls.oid AS oid,
-                cls.relrowsecurity AS row_security,
-                cls.relforcerowsecurity AS forced_row_security,
-                cls.relreplident::text AS replica_identity,
-                cls.relowner AS owner,
-                cls.relispartition AS is_partition,
-                cls.relpersistence = 'u' AS unlogged,
-                cls.reloptions AS reloptions,
-                toast.reloptions AS toast_reloptions,
-                pg_get_expr(cls.relpartbound, cls.oid) AS partition_bound,
-                srv.srvname AS server_name,
-                ft.ftoptions AS server_options,
-                cls.relacl IS NULL AS acl_is_null
-            FROM pg_catalog.pg_class AS cls
-            INNER JOIN pg_catalog.pg_namespace AS nsp
-                ON nsp.oid = cls.relnamespace
-            LEFT JOIN pg_catalog.pg_foreign_table AS ft
-                ON ft.ftrelid = cls.oid
-            LEFT JOIN pg_catalog.pg_foreign_server AS srv
-                ON srv.oid = ft.ftserver
-            LEFT JOIN pg_catalog.pg_class AS toast
-                ON toast.oid = cls.reltoastrelid
-            WHERE cls.relname = '{name}'
-              AND nsp.nspname = '{schema}'
-            "
-        )
-        .as_str(),
+    let rows = diesel::sql_query(
+        r"
+        SELECT
+            nsp.nspname AS schema,
+            cls.relname AS name,
+            cls.oid AS oid,
+            cls.relrowsecurity AS row_security,
+            cls.relforcerowsecurity AS forced_row_security,
+            cls.relreplident::text AS replica_identity,
+            cls.relowner AS owner,
+            cls.relispartition AS is_partition,
+            cls.relpersistence = 'u' AS unlogged,
+            cls.reloptions AS reloptions,
+            toast.reloptions AS toast_reloptions,
+            pg_get_expr(cls.relpartbound, cls.oid) AS partition_bound,
+            srv.srvname AS server_name,
+            ft.ftoptions AS server_options,
+            cls.relacl IS NULL AS acl_is_null,
+            part.partstrat::text AS partition_strategy
+        FROM pg_catalog.pg_class AS cls
+        INNER JOIN pg_catalog.pg_namespace AS nsp
+            ON nsp.oid = cls.relnamespace
+        LEFT JOIN pg_catalog.pg_foreign_table AS ft
+            ON ft.ftrelid = cls.oid
+        LEFT JOIN pg_catalog.pg_foreign_server AS srv
+            ON srv.oid = ft.ftserver
+        LEFT JOIN pg_catalog.pg_class AS toast
+            ON toast.oid = cls.reltoastrelid
+        LEFT JOIN pg_catalog.pg_partitioned_table AS part
+            ON part.partrelid = cls.oid
+        WHERE nsp.nspname = ANY($1)
+          AND cls.relname = ANY($2)
+        ",
     )
-    .load::<TableFactsRow>(conn)?
-    .into_iter()
-    .next()
-    .ok_or(diesel::result::Error::NotFound)?;
+    .bind::<Array<Text>, _>(table_schemas)
+    .bind::<Array<Text>, _>(table_names)
+    .load::<TableFactsRow>(conn)?;
 
-    let (
-        oid,
-        row_security,
-        forced_row_security,
-        replica_identity,
-        owner,
-        is_partition,
-        unlogged,
-        reloptions,
-        toast_reloptions,
-        partition_bound,
-        server_name,
-        server_options,
-        acl_is_null,
-    ) = (
-        row.oid,
-        row.row_security,
-        row.forced_row_security,
-        row.replica_identity,
-        row.owner,
-        row.is_partition,
-        row.unlogged,
-        row.reloptions,
-        row.toast_reloptions,
-        row.partition_bound,
-        row.server_name,
-        row.server_options,
-        row.acl_is_null,
-    );
-
-    Ok(TableFacts {
-        oid,
-        row_security,
-        forced_row_security,
-        replica_identity,
-        owner,
-        is_partition,
-        unlogged,
-        reloptions: reloptions.unwrap_or_default(),
-        toast_reloptions: toast_reloptions.unwrap_or_default(),
-        partition_bound,
-        server_name,
-        server_options: server_options.unwrap_or_default(),
-        acl_is_null,
-    })
+    let mut oids = RelationOids::default();
+    let mut facts = HashMap::with_capacity(rows.len());
+    for row in rows {
+        oids.0
+            .entry(row.schema)
+            .or_default()
+            .insert(row.name, row.oid);
+        facts.insert(
+            row.oid,
+            TableFacts {
+                row_security: row.row_security,
+                forced_row_security: row.forced_row_security,
+                replica_identity: row.replica_identity,
+                owner: row.owner,
+                is_partition: row.is_partition,
+                unlogged: row.unlogged,
+                reloptions: row.reloptions.unwrap_or_default(),
+                toast_reloptions: row.toast_reloptions.unwrap_or_default(),
+                partition_bound: row.partition_bound,
+                server_name: row.server_name,
+                server_options: row.server_options.unwrap_or_default(),
+                acl_is_null: row.acl_is_null,
+                partition_strategy: row.partition_strategy,
+            },
+        );
+    }
+    Ok((oids, facts))
 }
 
 /// One entry of a table's access privileges, as `aclexplode` reads
 /// `pg_class.relacl`.
 #[derive(diesel::QueryableByName, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TableAclEntry {
+    /// The OID of the relation whose ACL holds the entry.
+    #[diesel(sql_type = diesel::sql_types::Oid)]
+    pub(crate) relation: u32,
     /// The OID of the role holding the privilege.
     #[diesel(sql_type = diesel::sql_types::Oid)]
     pub(crate) grantee: u32,
@@ -656,51 +880,59 @@ pub(crate) struct TableAclEntry {
     pub(crate) privilege_type: String,
 }
 
-/// One row per privilege `pg_class.relacl` records, read raw because
+/// One row per privilege the `pg_class.relacl` of the tables with the OIDs
+/// `table_oids` records, by the OID of the table, read raw because
 /// `aclexplode` is a table function the typed DSL cannot put in a `FROM`
 /// clause, the way `pg_proc`'s `proacl` grants are read.
+///
+/// An implicit ACL holds no entry, so a table whose `relacl` is `NULL` has
+/// none.
 pub(crate) fn table_acl_entries(
-    table_oid: u32,
+    table_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<Vec<TableAclEntry>, diesel::result::Error> {
-    diesel::sql_query(
-        format!(
-            r"
-            SELECT
-                acl.grantee AS grantee,
-                acl.privilege_type AS privilege_type
-            FROM pg_catalog.pg_class AS cls
-            CROSS JOIN LATERAL aclexplode(cls.relacl) AS acl (
-                grantor,
-                grantee,
-                privilege_type,
-                is_grantable
-            )
-            WHERE cls.oid = {table_oid}
-            "
+) -> Result<HashMap<u32, Vec<TableAclEntry>>, diesel::result::Error> {
+    let rows = diesel::sql_query(
+        r"
+        SELECT
+            cls.oid AS relation,
+            acl.grantee AS grantee,
+            acl.privilege_type AS privilege_type
+        FROM pg_catalog.pg_class AS cls
+        CROSS JOIN LATERAL aclexplode(cls.relacl) AS acl (
+            grantor,
+            grantee,
+            privilege_type,
+            is_grantable
         )
-        .as_str(),
+        WHERE cls.oid = ANY($1)
+        ",
     )
-    .load::<TableAclEntry>(conn)
+    .bind::<Array<Oid>, _>(table_oids)
+    .load::<TableAclEntry>(conn)?;
+    Ok(grouped(
+        rows.into_iter().map(|entry| (entry.relation, entry)),
+    ))
 }
 
-/// Returns what `pg_attribute` records for every live column of the table or
-/// materialized view with OID `relation_oid`.
+/// Returns what `pg_attribute` records for every live column of the tables
+/// or materialized views with the OIDs `relation_oids`, by the OID of the
+/// relation, each relation's in column order.
 pub(crate) fn attributes(
-    relation_oid: u32,
+    relation_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<Vec<AttributeFacts>, diesel::result::Error> {
+) -> Result<HashMap<u32, Vec<AttributeFacts>>, diesel::result::Error> {
     use crate::shared::schema::pg_catalog::pg_attribute;
 
     // `attndims` is an `integer` before `PostgreSQL` 16 and a `smallint`
     // from it on, so the cast reads both widths alike. `attgenerated` is a
     // `"char"`, whose empty value reads as an empty `text`.
-    Ok(pg_attribute::table
-        .filter(pg_attribute::attrelid.eq(relation_oid))
+    let rows = pg_attribute::table
+        .filter(pg_attribute::attrelid.eq_any(relation_oids))
         .filter(pg_attribute::attnum.gt(0))
         .filter(pg_attribute::attisdropped.eq(false))
-        .order_by(pg_attribute::attnum)
+        .order_by((pg_attribute::attrelid, pg_attribute::attnum))
         .select((
+            pg_attribute::attrelid,
             pg_attribute::attname,
             pg_attribute::attnum,
             pg_attribute::atttypid,
@@ -711,6 +943,7 @@ pub(crate) fn attributes(
             diesel::dsl::sql::<diesel::sql_types::Text>("attgenerated::text"),
         ))
         .load::<(
+            u32,
             String,
             i16,
             u32,
@@ -719,10 +952,11 @@ pub(crate) fn attributes(
             Option<Vec<String>>,
             bool,
             String,
-        )>(conn)?
-        .into_iter()
-        .map(
-            |(name, number, type_oid, typmod, ndims, fdw_options, local, generation)| {
+        )>(conn)?;
+    Ok(grouped(rows.into_iter().map(
+        |(relation, name, number, type_oid, typmod, ndims, fdw_options, local, generation)| {
+            (
+                relation,
                 AttributeFacts {
                     name,
                     number,
@@ -732,29 +966,30 @@ pub(crate) fn attributes(
                     fdw_options,
                     inherited: !local,
                     generation,
-                }
-            },
-        )
-        .collect())
+                },
+            )
+        },
+    )))
 }
 
-/// Returns the position of every column whose default draws from a sequence
-/// the column owns, the columns declared with a serial pseudo-type.
+/// Returns the position of every column of the tables with the OIDs
+/// `table_oids` whose default draws from a sequence the column owns, the
+/// columns declared with a serial pseudo-type, by the OID of the table.
 ///
 /// `PostgreSQL` records the ownership as an automatic dependency from the
 /// sequence on the column, and the default as a normal dependency from the
 /// column's `pg_attrdef` row on the same sequence. A column is serial when
 /// both rows name one sequence.
 pub(crate) fn serial_attributes(
-    table_oid: u32,
+    table_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<Vec<i32>, diesel::result::Error> {
+) -> Result<HashMap<u32, Vec<i32>>, diesel::result::Error> {
     use crate::{
         schema::pg_catalog::{pg_attrdef::pg_attrdef, pg_depend::pg_depend},
         shared::schema::pg_catalog::pg_class,
     };
 
-    let owned = pg_depend::table
+    let owned: HashSet<(u32, u32, i32)> = pg_depend::table
         .inner_join(pg_class::table.on(pg_depend::objid.eq(pg_class::oid)))
         .filter(
             pg_depend::classid.eq(diesel::dsl::sql::<diesel::sql_types::Oid>(
@@ -767,14 +1002,20 @@ pub(crate) fn serial_attributes(
                 "'pg_class'::regclass",
             )),
         )
-        .filter(pg_depend::refobjid.eq(table_oid))
+        .filter(pg_depend::refobjid.eq_any(table_oids))
         .filter(pg_depend::deptype.eq("a"))
         .filter(pg_class::relkind.eq("S"))
-        .select((pg_depend::objid, pg_depend::refobjsubid))
-        .load::<(u32, i32)>(conn)?;
+        .select((
+            pg_depend::refobjid,
+            pg_depend::objid,
+            pg_depend::refobjsubid,
+        ))
+        .load::<(u32, u32, i32)>(conn)?
+        .into_iter()
+        .collect();
     let defaulted = pg_attrdef::table
         .inner_join(pg_depend::table.on(pg_attrdef::oid.eq(pg_depend::objid)))
-        .filter(pg_attrdef::adrelid.eq(table_oid))
+        .filter(pg_attrdef::adrelid.eq_any(table_oids))
         .filter(
             pg_depend::classid.eq(diesel::dsl::sql::<diesel::sql_types::Oid>(
                 "'pg_attrdef'::regclass",
@@ -786,85 +1027,171 @@ pub(crate) fn serial_attributes(
                 "'pg_class'::regclass",
             )),
         )
-        .select((pg_attrdef::adnum, pg_depend::refobjid))
-        .load::<(i16, u32)>(conn)?;
-    Ok(defaulted
-        .into_iter()
-        .map(|(adnum, sequence)| (i32::from(adnum), sequence))
-        .filter(|(attnum, sequence)| {
+        .select((pg_attrdef::adrelid, pg_attrdef::adnum, pg_depend::refobjid))
+        .load::<(u32, i16, u32)>(conn)?;
+    Ok(grouped(defaulted.into_iter().filter_map(
+        |(table, adnum, sequence)| {
+            let attnum = i32::from(adnum);
             owned
-                .iter()
-                .any(|(owned_sequence, attn)| *owned_sequence == *sequence && *attn == *attnum)
-        })
-        .map(|(attnum, _)| attnum)
-        .collect())
+                .contains(&(table, sequence, attnum))
+                .then_some((table, attnum))
+        },
+    )))
 }
 
-/// Returns every comment recorded against the table, its own and its columns'.
+/// Returns every comment recorded against the tables with the OIDs
+/// `table_oids`, their own and their columns', by the OID of the table.
 ///
 /// A comment on the table itself carries `objsubid` zero, and a comment on a
 /// column carries that column's `attnum`.
 pub(crate) fn descriptions(
-    table_oid: u32,
+    table_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<Vec<PgDescription>, diesel::result::Error> {
+) -> Result<HashMap<u32, Vec<PgDescription>>, diesel::result::Error> {
     use crate::{
         schema::pg_catalog::pg_description::pg_description, shared::schema::pg_catalog::pg_class,
     };
 
-    pg_description::table
+    let rows = pg_description::table
         .inner_join(pg_class::table.on(pg_description::classoid.eq(pg_class::oid)))
-        .filter(pg_description::objoid.eq(table_oid))
+        .filter(pg_description::objoid.eq_any(table_oids))
         .filter(pg_class::relname.eq("pg_class"))
         .select(PgDescription::as_select())
-        .load::<PgDescription>(conn)
+        .load::<PgDescription>(conn)?;
+    Ok(grouped(
+        rows.into_iter()
+            .map(|description| (description.objoid, description)),
+    ))
 }
 
-/// Returns the partitioning strategy of the table, when it is partitioned.
-pub(crate) fn partition_strategy(
-    table_oid: u32,
-    conn: &mut PgConnection,
-) -> Result<Option<String>, diesel::result::Error> {
-    use crate::schema::pg_catalog::pg_partitioned_table::pg_partitioned_table;
-
-    pg_partitioned_table::table
-        .filter(pg_partitioned_table::partrelid.eq(table_oid))
-        .select(pg_partitioned_table::partstrat)
-        .first::<String>(conn)
-        .optional()
-}
-
-/// Returns the schema and name of every relation the table descends from.
+/// Returns the schema and name of every relation each of the tables with
+/// the OIDs `table_oids` descends from, by the OID of the table, each in
+/// `inhseqno` order.
 pub(crate) fn parents(
-    table_oid: u32,
+    table_oids: &[u32],
     conn: &mut PgConnection,
-) -> Result<Vec<(String, String)>, diesel::result::Error> {
-    use crate::{
-        schema::pg_catalog::{pg_inherits::pg_inherits, pg_namespace::pg_namespace},
-        shared::schema::pg_catalog::pg_class,
-    };
+) -> Result<HashMap<u32, Vec<(String, String)>>, diesel::result::Error> {
+    use crate::schema::pg_catalog::pg_inherits::pg_inherits;
 
-    let parent_oids = pg_inherits::table
-        .filter(pg_inherits::inhrelid.eq(table_oid))
-        .order_by(pg_inherits::inhseqno)
-        .select(pg_inherits::inhparent)
-        .load::<u32>(conn)?;
+    let rows = pg_inherits::table
+        .filter(pg_inherits::inhrelid.eq_any(table_oids))
+        .order_by((pg_inherits::inhrelid, pg_inherits::inhseqno))
+        .select((
+            pg_inherits::inhrelid,
+            sql::<Text>(
+                "(SELECT parent_namespace.nspname \
+                 FROM pg_catalog.pg_class AS parent \
+                 INNER JOIN pg_catalog.pg_namespace AS parent_namespace \
+                 ON parent_namespace.oid = parent.relnamespace \
+                 WHERE parent.oid = pg_inherits.inhparent)",
+            ),
+            sql::<Text>(
+                "(SELECT parent.relname FROM pg_catalog.pg_class AS parent \
+                 WHERE parent.oid = pg_inherits.inhparent)",
+            ),
+        ))
+        .load::<(u32, String, String)>(conn)?;
+    Ok(grouped(
+        rows.into_iter()
+            .map(|(table, schema, name)| (table, (schema, name))),
+    ))
+}
 
-    if parent_oids.is_empty() {
-        return Ok(Vec::new());
+/// The catalog rows of a set of tables, each kind read with one statement
+/// over every table, by the OID of the table each row belongs to.
+#[derive(Default)]
+pub(crate) struct TableRows {
+    /// The OID of each table by schema and name.
+    oids: RelationOids,
+    /// What `pg_class` records about each table.
+    pub(crate) facts: HashMap<u32, TableFacts>,
+    /// The `pg_attribute` rows of each table.
+    pub(crate) attributes: HashMap<u32, Vec<AttributeFacts>>,
+    /// The comments on each table and its columns.
+    pub(crate) descriptions: HashMap<u32, Vec<PgDescription>>,
+    /// The comments on each table's constraints, by constraint name.
+    pub(crate) constraint_descriptions: HashMap<u32, HashMap<String, String>>,
+    /// The positions of each table's serial columns.
+    pub(crate) serial_attributes: HashMap<u32, Vec<i32>>,
+    /// The names of each table's not-null constraints, by column position.
+    pub(crate) not_null_constraint_names: HashMap<u32, Vec<(i32, String)>>,
+    /// The `information_schema.columns` rows of each table.
+    pub(crate) columns: HashMap<u32, Vec<Column>>,
+    /// The check constraints of each table.
+    pub(crate) check_constraints: HashMap<u32, Vec<CheckRow>>,
+    /// The primary, unique and foreign keys of each table, as
+    /// `key_column_usage` lists them.
+    pub(crate) key_usages: HashMap<u32, Vec<KeyUsage>>,
+    /// What `pg_constraint` records for each table's foreign keys.
+    pub(crate) foreign_key_constraints: HashMap<u32, HashMap<String, ForeignKeyConstraint>>,
+    /// The constraint each constraint-backed index enforces, by index OID.
+    pub(crate) index_constraints: HashMap<u32, IndexConstraint>,
+    /// The indices of each table.
+    pub(crate) indices: HashMap<u32, Vec<IndexRow>>,
+    /// The names of each table's primary key columns.
+    pub(crate) primary_key_columns: HashMap<u32, Vec<String>>,
+    /// The policies of each table.
+    pub(crate) policies: HashMap<u32, Vec<PolicyRow>>,
+    /// The relations each table descends from.
+    pub(crate) parents: HashMap<u32, Vec<(String, String)>>,
+    /// The entries of each table's explicit ACL.
+    pub(crate) acl_entries: HashMap<u32, Vec<TableAclEntry>>,
+}
+
+impl TableRows {
+    /// Reads the catalog rows of `tables` from a server of `version`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `diesel::result::Error` if a query fails.
+    pub(crate) fn load(
+        tables: &[Table],
+        table_catalog: &str,
+        version: ServerVersion,
+        conn: &mut PgConnection,
+    ) -> Result<Self, diesel::result::Error> {
+        if tables.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut schemas: Vec<&str> = tables
+            .iter()
+            .map(|table| table.table_schema.as_str())
+            .collect();
+        schemas.sort_unstable();
+        schemas.dedup();
+        let names: Vec<&str> = tables
+            .iter()
+            .map(|table| table.table_name.as_str())
+            .collect();
+        let (oids, facts) = table_facts(&schemas, &names, conn)?;
+        let table_oids: Vec<u32> = tables
+            .iter()
+            .filter_map(|table| oids.get(&table.table_schema, &table.table_name))
+            .collect();
+        Ok(Self {
+            facts,
+            attributes: attributes(&table_oids, conn)?,
+            descriptions: descriptions(&table_oids, conn)?,
+            constraint_descriptions: constraint_descriptions(&table_oids, conn)?,
+            serial_attributes: serial_attributes(&table_oids, conn)?,
+            not_null_constraint_names: not_null_constraint_names(&table_oids, conn)?,
+            columns: columns(table_catalog, &schemas, &names, &oids, conn)?,
+            check_constraints: PgCheckConstraint::load_rows(&table_oids, version, conn)?,
+            key_usages: key_usages(table_catalog, &schemas, &names, &oids, conn)?,
+            foreign_key_constraints: foreign_key_constraints(&table_oids, version, conn)?,
+            index_constraints: index_constraints(&table_oids, conn)?,
+            indices: indices(&table_oids, version, conn)?,
+            primary_key_columns: primary_key_columns(table_catalog, &schemas, &names, &oids, conn)?,
+            policies: policies(&table_oids, conn)?,
+            parents: parents(&table_oids, conn)?,
+            acl_entries: table_acl_entries(&table_oids, conn)?,
+            oids,
+        })
     }
 
-    let names: std::collections::HashMap<u32, (String, String)> = pg_class::table
-        .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
-        .filter(pg_class::oid.eq_any(&parent_oids))
-        .select((pg_class::oid, pg_namespace::nspname, pg_class::relname))
-        .load::<(u32, String, String)>(conn)?
-        .into_iter()
-        .map(|(oid, schema, name)| (oid, (schema, name)))
-        .collect();
-
-    Ok(parent_oids
-        .iter()
-        .filter_map(|oid| names.get(oid).cloned())
-        .collect())
+    /// Returns the OID `pg_class` records `table` under, `None` when the
+    /// catalogs hold no such relation.
+    pub(crate) fn oid(&self, table: &Table) -> Option<u32> {
+        self.oids.get(&table.table_schema, &table.table_name)
+    }
 }

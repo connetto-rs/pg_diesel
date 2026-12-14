@@ -114,8 +114,10 @@ pub use sql_features::SqlFeatures;
 pub use sql_implementation_info::SqlImplementationInfo;
 pub use sql_parts::SqlParts;
 pub use sql_sizing::SqlSizing;
-pub(crate) use table::{AttributeFacts, IndexRow, attributes, indices};
-pub use table::{Table, TableFacts, TableMetadataError};
+pub(crate) use table::{
+    AttributeFacts, IndexRow, LoadedTable, TableFacts, TableRows, attributes, indices,
+};
+pub use table::{Table, TableMetadataError};
 pub use table_privileges::TablePrivileges;
 pub use transforms::Transforms;
 pub use triggered_update_columns::TriggeredUpdateColumns;

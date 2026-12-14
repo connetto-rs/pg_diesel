@@ -3,8 +3,6 @@
 
 use diesel::{Queryable, QueryableByName, Selectable};
 
-pub mod cached_queries;
-
 /// Represents a row from the `pg_policy` table.
 #[derive(
     Queryable, QueryableByName, Selectable, Debug, PartialEq, Eq, Clone, Hash, PartialOrd, Ord,

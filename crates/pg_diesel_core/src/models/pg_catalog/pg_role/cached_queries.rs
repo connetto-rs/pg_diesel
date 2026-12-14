@@ -1,5 +1,7 @@
 //! Cached queries for `PgRole`.
 
+use std::collections::HashMap;
+
 use diesel::{PgConnection, QueryDsl, RunQueryDsl, SelectableHelper};
 
 use crate::models::PgRole;
@@ -15,23 +17,23 @@ pub fn load_all(conn: &mut PgConnection) -> Result<Vec<PgRole>, diesel::result::
     pg_roles::table.select(PgRole::as_select()).load(conn)
 }
 
-/// Returns the role memberships for a given role.
+/// Returns the OID of every role each role is a member of, by the OID of
+/// the member, in the order `pg_auth_members` holds them.
 ///
 /// # Errors
 ///
 /// Returns a `diesel::result::Error` if the query fails.
-pub fn member_of(
-    role: &PgRole,
+pub(crate) fn memberships(
     conn: &mut PgConnection,
-) -> Result<Vec<u32>, diesel::result::Error> {
+) -> Result<HashMap<u32, Vec<u32>>, diesel::result::Error> {
     use crate::shared::schema::pg_catalog::pg_auth_members;
-    use diesel::ExpressionMethods;
 
-    // The role's OID might be None, in which case we can't find memberships
-    let role_oid = role.oid.ok_or_else(|| diesel::result::Error::NotFound)?;
-
-    pg_auth_members::table
-        .filter(pg_auth_members::member.eq(role_oid))
-        .select(pg_auth_members::roleid)
-        .load(conn)
+    let mut memberships: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (member, role) in pg_auth_members::table
+        .select((pg_auth_members::member, pg_auth_members::roleid))
+        .load::<(u32, u32)>(conn)?
+    {
+        memberships.entry(member).or_default().push(role);
+    }
+    Ok(memberships)
 }
