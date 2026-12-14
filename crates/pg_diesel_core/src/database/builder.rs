@@ -490,8 +490,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 }
             }
         };
-        let mut table_rows =
-            TableRows::load(&selected_tables, &table_catalog, version, connection)?;
+        let mut table_rows = TableRows::load(&selected_tables, version, connection)?;
         let mut view_facts = view_facts(connection, &table_schemas, version)?;
 
         // A selection reads the functions and operators its relations reach

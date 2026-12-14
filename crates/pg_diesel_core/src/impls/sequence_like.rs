@@ -96,7 +96,7 @@ impl SequenceLike for PgSequenceEntry {
                 .columns(database)?
                 .find(|candidate| {
                     candidate.column_name() == column
-                        && candidate.model().ordinal_position == owned.attnum
+                        && i32::from(candidate.ordinal_position()) == owned.attnum
                 })
                 .map(|column| Some(SequenceOwner::Column(column)))
                 .ok_or_else(missing_column)

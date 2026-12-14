@@ -10,14 +10,14 @@ use diesel::{
     ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, Queryable, QueryableByName, RunQueryDsl,
     SelectableHelper,
     dsl::sql,
-    sql_types::{Array, Bool, Nullable, Oid, Text},
+    sql_types::{Array, Bool, Integer, Nullable, Oid, SmallInt, Text},
 };
 use sql_traits::structs::ConstraintDeferral;
 
 use crate::{
     database::ServerVersion,
     model_metadata::{CheckRow, IndexConstraint, PgCheckConstraint, decode_deferral},
-    models::{Column, KeyColumnUsage, PgDescription, PgPolicyTable, ReferentialConstraint, Table},
+    models::{KeyColumnUsage, PgDescription, PgPolicyTable, ReferentialConstraint, Table},
     shared::models::PgIndex,
 };
 
@@ -38,20 +38,6 @@ impl RelationOids {
     /// Returns the OID of the relation `name` in `schema`.
     pub(crate) fn get(&self, schema: &str, name: &str) -> Option<u32> {
         self.0.get(schema)?.get(name).copied()
-    }
-
-    /// Collects `rows` into the values of each relation an
-    /// `information_schema` row names by `schema_and_name`, dropping the
-    /// rows of relations this map does not hold.
-    fn grouped<V>(
-        &self,
-        rows: impl IntoIterator<Item = V>,
-        schema_and_name: impl Fn(&V) -> (&str, &str),
-    ) -> HashMap<u32, Vec<V>> {
-        grouped(rows.into_iter().filter_map(|row| {
-            let (schema, name) = schema_and_name(&row);
-            Some((self.get(schema, name)?, row))
-        }))
     }
 }
 
@@ -75,31 +61,6 @@ pub(crate) fn load_all_tables(
         Some(names) => query.filter(tables::table_name.eq_any(names)).load(conn),
         None => query.load(conn),
     }
-}
-
-/// Returns the columns of the tables named `table_names` in `table_schemas`,
-/// by the OID `oids` holds for their table, each in declaration order.
-pub(crate) fn columns(
-    table_catalog: &str,
-    table_schemas: &[&str],
-    table_names: &[&str],
-    oids: &RelationOids,
-    conn: &mut PgConnection,
-) -> Result<HashMap<u32, Vec<Column>>, diesel::result::Error> {
-    use crate::schema::information_schema::columns::columns;
-    let rows = columns::table
-        .filter(columns::table_catalog.eq(table_catalog))
-        .filter(columns::table_schema.eq_any(table_schemas))
-        .filter(columns::table_name.eq_any(table_names))
-        .order_by((
-            columns::table_schema,
-            columns::table_name,
-            columns::ordinal_position,
-        ))
-        .load::<Column>(conn)?;
-    Ok(oids.grouped(rows, |column| {
-        (column.table_schema.as_str(), column.table_name.as_str())
-    }))
 }
 
 /// A key as `key_column_usage` lists it, with the columns it holds.
@@ -630,26 +591,97 @@ pub(crate) fn policies(
 }
 
 /// What a table's `pg_attribute` row says about one of its columns.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, QueryableByName)]
 pub(crate) struct AttributeFacts {
     /// The name of the column.
+    #[diesel(sql_type = Text)]
     pub(crate) name: String,
     /// The position the column holds, which a description refers to.
+    #[diesel(sql_type = SmallInt)]
     pub(crate) number: i16,
     /// The OID of the column's type.
+    #[diesel(sql_type = Oid)]
     pub(crate) type_oid: u32,
     /// The type modifier the column carries, `-1` when the type stores none.
+    #[diesel(sql_type = Integer)]
     pub(crate) typmod: i32,
     /// The array dimensions the column declares, `0` when it is not an array.
+    #[diesel(sql_type = Integer)]
     pub(crate) ndims: i32,
     /// The foreign data wrapper options the column declares.
+    #[diesel(sql_type = Nullable<Array<Text>>)]
     pub(crate) fdw_options: Option<Vec<String>>,
     /// Whether the column comes from a parent rather than this table.
+    #[diesel(sql_type = Bool)]
     pub(crate) inherited: bool,
-    /// The `attgenerated` letter: `s` for a stored generated column, `v`
+    /// The `attgenerated` letter, `s` for a stored generated column, `v`
     /// for a virtual one, and empty for a column that is not generated.
+    #[diesel(sql_type = Text)]
     pub(crate) generation: String,
+    /// The expression `pg_attrdef` records for the column, as `pg_get_expr`
+    /// prints it, the generation expression of a generated column and the
+    /// default of any other.
+    #[diesel(sql_type = Nullable<Text>)]
+    pub(crate) expression: Option<String>,
+    /// Whether the column or the domain it is declared with refuses nulls.
+    #[diesel(sql_type = Bool)]
+    pub(crate) not_null: bool,
+    /// The schema of the collation the column declares, absent for the
+    /// database default.
+    #[diesel(sql_type = Nullable<Text>)]
+    pub(crate) collation_schema: Option<String>,
+    /// The name of the collation the column declares, absent for the
+    /// database default.
+    #[diesel(sql_type = Nullable<Text>)]
+    pub(crate) collation_name: Option<String>,
+    /// The `attidentity` letter, `a` for `ALWAYS`, `d` for `BY DEFAULT`, and
+    /// empty for a column that is not an identity.
+    #[diesel(sql_type = Text)]
+    pub(crate) identity: String,
+    /// Whether the reader owns the relation or holds a privilege on the
+    /// column, the filter `information_schema.columns` applies.
+    #[diesel(sql_type = Bool)]
+    pub(crate) readable: bool,
 }
+
+/// An [`AttributeFacts`] beside the OID of its relation.
+#[derive(QueryableByName)]
+struct AttributeRow {
+    /// The OID of the relation.
+    #[diesel(sql_type = Oid)]
+    relation: u32,
+    /// What the `pg_attribute` row records.
+    #[diesel(embed)]
+    facts: AttributeFacts,
+}
+
+/// The live columns of the relations with the OIDs `$1`, in column order.
+///
+/// `attndims` is an `integer` before `PostgreSQL` 16 and a `smallint` from
+/// it on, so the cast reads both widths alike. A collation is named only
+/// when it is not the database default, as `information_schema.columns`
+/// names it.
+const ATTRIBUTE_ROWS: &str = "SELECT a.attrelid AS relation, a.attname::text AS name, \
+     a.attnum AS number, a.atttypid AS type_oid, a.atttypmod AS typmod, \
+     a.attndims::integer AS ndims, a.attfdwoptions AS fdw_options, \
+     NOT a.attislocal AS inherited, a.attgenerated::text AS generation, \
+     pg_get_expr(ad.adbin, ad.adrelid) AS expression, \
+     a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS not_null, \
+     nco.nspname::text AS collation_schema, co.collname::text AS collation_name, \
+     a.attidentity::text AS identity, \
+     pg_has_role(c.relowner, 'USAGE') \
+         OR has_column_privilege(c.oid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES') \
+         AS readable \
+     FROM pg_catalog.pg_attribute AS a \
+     JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid \
+     JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid \
+     LEFT JOIN pg_catalog.pg_attrdef AS ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+     LEFT JOIN (pg_catalog.pg_collation AS co \
+         JOIN pg_catalog.pg_namespace AS nco ON nco.oid = co.collnamespace) \
+         ON co.oid = a.attcollation \
+         AND (nco.nspname <> 'pg_catalog' OR co.collname <> 'default') \
+     WHERE a.attrelid = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped \
+     ORDER BY a.attrelid, a.attnum";
 
 /// The raw row `table_facts` reads, named like its `SELECT` aliases.
 #[derive(diesel::QueryableByName, Debug)]
@@ -881,55 +913,12 @@ pub(crate) fn attributes(
     relation_oids: &[u32],
     conn: &mut PgConnection,
 ) -> Result<HashMap<u32, Vec<AttributeFacts>>, diesel::result::Error> {
-    use crate::shared::schema::pg_catalog::pg_attribute;
-
-    // `attndims` is an `integer` before `PostgreSQL` 16 and a `smallint`
-    // from it on, so the cast reads both widths alike. `attgenerated` is a
-    // `"char"`, whose empty value reads as an empty `text`.
-    let rows = pg_attribute::table
-        .filter(pg_attribute::attrelid.eq_any(relation_oids))
-        .filter(pg_attribute::attnum.gt(0))
-        .filter(pg_attribute::attisdropped.eq(false))
-        .order_by((pg_attribute::attrelid, pg_attribute::attnum))
-        .select((
-            pg_attribute::attrelid,
-            pg_attribute::attname,
-            pg_attribute::attnum,
-            pg_attribute::atttypid,
-            pg_attribute::atttypmod,
-            diesel::dsl::sql::<diesel::sql_types::Integer>("attndims::integer"),
-            pg_attribute::attfdwoptions,
-            pg_attribute::attislocal,
-            diesel::dsl::sql::<diesel::sql_types::Text>("attgenerated::text"),
-        ))
-        .load::<(
-            u32,
-            String,
-            i16,
-            u32,
-            i32,
-            i32,
-            Option<Vec<String>>,
-            bool,
-            String,
-        )>(conn)?;
-    Ok(grouped(rows.into_iter().map(
-        |(relation, name, number, type_oid, typmod, ndims, fdw_options, local, generation)| {
-            (
-                relation,
-                AttributeFacts {
-                    name,
-                    number,
-                    type_oid,
-                    typmod,
-                    ndims,
-                    fdw_options,
-                    inherited: !local,
-                    generation,
-                },
-            )
-        },
-    )))
+    let rows = diesel::sql_query(ATTRIBUTE_ROWS)
+        .bind::<Array<Oid>, _>(relation_oids)
+        .load::<AttributeRow>(conn)?;
+    Ok(grouped(
+        rows.into_iter().map(|row| (row.relation, row.facts)),
+    ))
 }
 
 /// Returns the position of every column of the tables with the OIDs
@@ -1075,8 +1064,6 @@ pub(crate) struct TableRows {
     pub(crate) serial_attributes: HashMap<u32, Vec<i32>>,
     /// The names of each table's not-null constraints, by column position.
     pub(crate) not_null_constraint_names: HashMap<u32, Vec<(i32, String)>>,
-    /// The `information_schema.columns` rows of each table.
-    pub(crate) columns: HashMap<u32, Vec<Column>>,
     /// The check constraints of each table.
     pub(crate) check_constraints: HashMap<u32, Vec<CheckRow>>,
     /// The primary, unique and foreign keys of each table, as
@@ -1106,7 +1093,6 @@ impl TableRows {
     /// Returns a `diesel::result::Error` if a query fails.
     pub(crate) fn load(
         tables: &[Table],
-        table_catalog: &str,
         version: ServerVersion,
         conn: &mut PgConnection,
     ) -> Result<Self, diesel::result::Error> {
@@ -1136,7 +1122,6 @@ impl TableRows {
             constraint_descriptions: constraint_descriptions(&table_oids, conn)?,
             serial_attributes: serial_attributes(&table_oids, conn)?,
             not_null_constraint_names: not_null_constraint_names(&table_oids, conn)?,
-            columns: columns(table_catalog, &schemas, &names, &oids, conn)?,
             check_constraints: PgCheckConstraint::load_rows(&table_oids, version, conn)?,
             key_usages,
             foreign_key_constraints: foreign_key_constraints(&table_oids, version, conn)?,

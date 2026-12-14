@@ -140,7 +140,7 @@ async fn sequences_require_loaded_owning_tables() {
         assert!(matches!(
             SequenceLike::owner(sequence, &whole).unwrap(),
             Some(SequenceOwner::Column(column))
-                if column.column_name() == "id" && column.model().table_name == "skipped"
+                if column.column_name() == "id" && column.table_name() == "skipped"
         ));
 
         let selected = load(&mut connection, &[("app", "kept")]);
@@ -180,7 +180,7 @@ async fn sequence_owners_follow_catalog_column_positions() {
         assert!(matches!(
             SequenceLike::owner(table_sequence, &database).unwrap(),
             Some(SequenceOwner::Column(column))
-                if column.column_name() == "owned" && column.model().ordinal_position == 3
+                if column.column_name() == "owned" && column.ordinal_position() == 3
         ));
         let view_sequence = database
             .sequences()

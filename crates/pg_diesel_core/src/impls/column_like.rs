@@ -27,14 +27,15 @@ fn metadata<'db>(
     column: &PgColumn,
     database: &'db PgDieselDatabase,
 ) -> Result<&'db ColumnMetadata, LookupError> {
-    let model = column.model();
     database
         .column_metadata(column)
         .ok_or_else(|| LookupError::ObjectNotInDatabase {
             object_kind: ObjectKind::Column,
             object: format!(
                 "{}.{}.{}",
-                model.table_schema, model.table_name, model.column_name
+                column.table_schema(),
+                column.table_name(),
+                column.column_name()
             ),
         })
 }
@@ -50,11 +51,10 @@ impl ColumnLike for PgColumn {
         let Some(catalog) = database.ingestion() else {
             return Ok(None);
         };
-        let model = self.model();
         let Some(tree) =
             catalog
                 .stored
-                .column(&model.table_schema, &model.table_name, &model.column_name)
+                .column(self.table_schema(), self.table_name(), self.column_name())
         else {
             return Ok(None);
         };
@@ -115,15 +115,10 @@ impl ColumnLike for PgColumn {
         &'db self,
         database: &'db Self::DB,
     ) -> Result<ColumnCollation<'db>, LookupError> {
-        let model = self.model();
-        let Some(name) = model.collation_name.as_deref() else {
-            // Empty collation columns mean the database default.
+        let Some((schema, name)) = self.named_collation() else {
             return Ok(ColumnCollation::DatabaseDefault);
         };
-        let mut target = TargetName::new(name, true);
-        if let Some(schema) = model.collation_schema.as_deref() {
-            target = target.with_schema(schema, true);
-        }
+        let target = TargetName::new(name, true).with_schema(schema, true);
         let deterministic = metadata(self, database)?.collation_is_deterministic();
         Ok(ColumnCollation::Named(
             NamedColumnCollation::new(target).with_postgres_deterministic(deterministic),
@@ -131,11 +126,7 @@ impl ColumnLike for PgColumn {
     }
 
     fn identity_generation(&self, _database: &Self::DB) -> Option<IdentityGeneration> {
-        match self.model().identity_generation.as_deref() {
-            Some("ALWAYS") => Some(IdentityGeneration::Always),
-            Some("BY DEFAULT") => Some(IdentityGeneration::ByDefault),
-            _ => None,
-        }
+        self.identity()
     }
 
     // `PostgreSQL` records a type for every column a `CREATE TABLE … AS`
@@ -152,7 +143,7 @@ impl ColumnLike for PgColumn {
     }
 
     fn is_nullable(&self, _database: &Self::DB) -> Result<bool, LookupError> {
-        Ok(self.model().__is_nullable == "YES")
+        Ok(self.nullable())
     }
 
     fn not_null_constraint_name<'db>(
