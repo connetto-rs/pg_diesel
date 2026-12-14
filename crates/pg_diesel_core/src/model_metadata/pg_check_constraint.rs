@@ -6,7 +6,7 @@ use diesel::{ExpressionMethods, PgConnection, QueryDsl, RunQueryDsl, dsl::sql, s
 use sql_traits::{
     structs::{
         IdentifierCase, TargetName,
-        metadata::{CheckMetadata, ExpressionCalls},
+        metadata::{CheckMetadata, ExpressionCalls, FunctionsByName},
     },
     utils::columns_in_expression,
 };
@@ -123,7 +123,7 @@ impl PgCheckConstraint {
     pub fn metadata(
         &self,
         table_metadata: &TableMetadata,
-        functions: &[Arc<PgFunction>],
+        functions: &FunctionsByName<PgFunction>,
         search_path: &[(&str, bool)],
     ) -> CheckMetadata<PgCheckConstraint> {
         let target =
