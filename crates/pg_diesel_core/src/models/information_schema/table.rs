@@ -104,8 +104,7 @@ impl Display for Table {
 /// Why the metadata of a table could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum TableMetadataError {
-    /// The catalog rows loaded for the table hold no `pg_class` row for it
-    /// or no `pg_constraint` row for one of its foreign keys.
+    /// The catalog rows loaded for the table hold no `pg_class` row for it.
     #[error(transparent)]
     Query(#[from] diesel::result::Error),
     /// The type of a column reaches an array element or a domain base the
@@ -253,8 +252,7 @@ impl Table {
     /// # Errors
     ///
     /// Returns a [`TableMetadataError`] when `rows` holds no facts for the
-    /// table or no `pg_constraint` row for one of its foreign keys, a
-    /// column's type reaches a type the catalog cache does not hold, a
+    /// table, a column's type reaches a type the catalog cache does not hold, a
     /// column's default or generation expression or an index's predicate
     /// does not parse, or the table records an undocumented replica
     /// identity or a column an undocumented generated column storage.
@@ -358,15 +356,16 @@ impl Table {
             .remove(&oid)
             .unwrap_or_default();
         let mut foreign_keys = Vec::new();
-        for ForeignKeyUsage {
+        for KeyUsage {
             usage,
             host_columns,
-            referential_constraint,
-        } in rows.foreign_keys.remove(&oid).unwrap_or_default()
+        } in rows.key_usages.remove(&oid).unwrap_or_default()
         {
-            let constraint = foreign_key_constraints
-                .remove(&usage.constraint_name)
-                .ok_or(diesel::result::Error::NotFound)?;
+            // A key with no foreign key row is the table's primary or a
+            // unique key.
+            let Some(constraint) = foreign_key_constraints.remove(&usage.constraint_name) else {
+                continue;
+            };
             let foreign_key = Arc::new(PgForeignKey::new(
                 usage,
                 constraint.referenced_schema,
@@ -381,7 +380,7 @@ impl Table {
                 KeyColumnUsageMetadata::new(
                     Arc::clone(table),
                     host_columns,
-                    referential_constraint,
+                    constraint.referential_constraint,
                     constraint.deferral,
                 ),
             ));

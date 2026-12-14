@@ -189,45 +189,28 @@ pub(crate) fn primary_key_columns(
         .collect())
 }
 
-/// A foreign key as `key_column_usage` lists it, with the columns it holds
-/// and its `referential_constraints` row.
+/// A key as `key_column_usage` lists it, with the columns it holds.
 #[derive(Debug)]
-pub(crate) struct ForeignKeyUsage {
-    /// The `key_column_usage` row of the key's first column.
+pub(crate) struct KeyUsage {
+    /// The first `key_column_usage` row of the key.
     pub(crate) usage: KeyColumnUsage,
     /// The names of the key's columns, in the order the constraint declares
     /// them.
     pub(crate) host_columns: Vec<String>,
-    /// The `referential_constraints` row of the key.
-    pub(crate) referential_constraint: ReferentialConstraint,
 }
 
-/// Returns the foreign keys of the tables named `table_names` in
-/// `table_schemas`, by the OID `oids` holds for their table, each table's
-/// ordered by constraint name.
-pub(crate) fn foreign_keys(
+/// Returns the primary, unique and foreign keys of the tables named
+/// `table_names` in `table_schemas`, by the OID `oids` holds for their table,
+/// each table's ordered by constraint name.
+pub(crate) fn key_usages(
     table_catalog: &str,
     table_schemas: &[&str],
     table_names: &[&str],
     oids: &RelationOids,
     conn: &mut PgConnection,
-) -> Result<HashMap<u32, Vec<ForeignKeyUsage>>, diesel::result::Error> {
-    use crate::schema::information_schema::{
-        key_column_usage::key_column_usage, referential_constraints::referential_constraints,
-    };
+) -> Result<HashMap<u32, Vec<KeyUsage>>, diesel::result::Error> {
+    use crate::schema::information_schema::key_column_usage::key_column_usage;
     let rows = key_column_usage::table
-        .inner_join(
-            referential_constraints::table.on(key_column_usage::constraint_name
-                .eq(referential_constraints::constraint_name)
-                .and(
-                    key_column_usage::constraint_schema
-                        .eq(referential_constraints::constraint_schema),
-                )
-                .and(
-                    key_column_usage::constraint_catalog
-                        .eq(referential_constraints::constraint_catalog),
-                )),
-        )
         .filter(key_column_usage::table_name.eq_any(table_names))
         .filter(key_column_usage::table_schema.eq_any(table_schemas))
         .filter(key_column_usage::table_catalog.eq(table_catalog))
@@ -239,40 +222,27 @@ pub(crate) fn foreign_keys(
             key_column_usage::constraint_name,
             key_column_usage::ordinal_position,
         ))
-        .select((
-            KeyColumnUsage::as_select(),
-            ReferentialConstraint::as_select(),
-        ))
-        .load::<(KeyColumnUsage, ReferentialConstraint)>(conn)?;
+        .select(KeyColumnUsage::as_select())
+        .load::<KeyColumnUsage>(conn)?;
 
-    let mut keys: HashMap<u32, Vec<ForeignKeyUsage>> = HashMap::new();
-    for (usage, referential_constraint) in rows {
+    let mut keys: HashMap<u32, Vec<KeyUsage>> = HashMap::new();
+    for usage in rows {
         let Some(oid) = oids.get(&usage.table_schema, &usage.table_name) else {
             continue;
         };
         let table_keys = keys.entry(oid).or_default();
-        // `referential_constraints` names a constraint by schema and name
-        // alone, so a key whose name another table's key shares joins once
-        // per such key.
         match table_keys.last_mut() {
             Some(key)
                 if key.usage.constraint_name == usage.constraint_name
                     && key.usage.constraint_schema == usage.constraint_schema
                     && key.usage.constraint_catalog == usage.constraint_catalog =>
             {
-                let next_position = key.host_columns.len() + 1;
-                if usize::try_from(usage.ordinal_position)
-                    .is_ok_and(|position| position == next_position)
-                {
-                    key.host_columns.push(usage.column_name);
-                }
+                key.host_columns.push(usage.column_name);
             }
-            _ if usage.ordinal_position == 1 => table_keys.push(ForeignKeyUsage {
+            _ => table_keys.push(KeyUsage {
                 host_columns: vec![usage.column_name.clone()],
                 usage,
-                referential_constraint,
             }),
-            _ => {}
         }
     }
     Ok(keys)
@@ -469,9 +439,12 @@ pub(crate) fn constraint_descriptions(
     Ok(descriptions)
 }
 
-/// What `pg_constraint` records for a foreign key beyond the referencing
-/// columns `key_column_usage` lists.
+/// What `pg_constraint` records for a foreign key beyond the first
+/// `key_column_usage` row.
 pub(crate) struct ForeignKeyConstraint {
+    /// The row `information_schema.referential_constraints` holds for the
+    /// key.
+    pub(crate) referential_constraint: ReferentialConstraint,
     /// The schema of the referenced relation.
     pub(crate) referenced_schema: String,
     /// The name of the referenced relation.
@@ -485,6 +458,74 @@ pub(crate) struct ForeignKeyConstraint {
     pub(crate) enforced: bool,
     /// When the key is checked within a transaction.
     pub(crate) deferral: ConstraintDeferral,
+}
+
+/// A foreign key row of `pg_constraint` with what
+/// `information_schema.referential_constraints` derives from it.
+#[derive(Queryable)]
+struct ForeignKeyRow {
+    /// The OID of the referencing table.
+    table: u32,
+    /// The name of the constraint.
+    name: String,
+    /// The schema of the referenced relation.
+    referenced_schema: String,
+    /// The name of the referenced relation.
+    referenced_name: String,
+    /// The `attname` of each referenced column, in the order of `confkey`.
+    referenced_attnames: Vec<String>,
+    /// Whether the key has been validated.
+    validated: bool,
+    /// Whether the key is enforced.
+    enforced: bool,
+    /// Whether the key is deferrable.
+    deferrable: bool,
+    /// Whether the key is initially deferred.
+    initially_deferred: bool,
+    /// The current database.
+    constraint_catalog: String,
+    /// The schema of the constraint.
+    constraint_schema: String,
+    /// The schema of the unique constraint the key references.
+    unique_constraint_schema: Option<String>,
+    /// The name of the unique constraint the key references.
+    unique_constraint_name: Option<String>,
+    /// The match option, as `referential_constraints` spells it.
+    match_option: String,
+    /// The update rule, as `referential_constraints` spells it.
+    update_rule: String,
+    /// The delete rule, as `referential_constraints` spells it.
+    delete_rule: String,
+}
+
+/// The OID of the unique constraint `information_schema.referential_constraints`
+/// pairs with the foreign key `pg_constraint` stands for, through the index the
+/// key depends on.
+const UNIQUE_CONSTRAINT: &str = "(SELECT min(unique_constraint.oid) \
+     FROM pg_catalog.pg_depend AS key_dependency \
+     INNER JOIN pg_catalog.pg_depend AS index_dependency \
+     ON index_dependency.refclassid = 'pg_catalog.pg_constraint'::regclass \
+     AND index_dependency.classid = 'pg_catalog.pg_class'::regclass \
+     AND index_dependency.objid = key_dependency.refobjid \
+     AND index_dependency.objsubid = 0 \
+     AND index_dependency.deptype = 'i' \
+     INNER JOIN pg_catalog.pg_constraint AS unique_constraint \
+     ON unique_constraint.oid = index_dependency.refobjid \
+     AND unique_constraint.contype IN ('p', 'u') \
+     AND unique_constraint.conrelid = pg_constraint.confrelid \
+     WHERE key_dependency.objid = pg_constraint.oid \
+     AND key_dependency.classid = 'pg_catalog.pg_constraint'::regclass \
+     AND key_dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+     AND key_dependency.refobjsubid = 0)";
+
+/// The words `information_schema.referential_constraints` spells the
+/// referential action `action` with.
+fn referential_rule(action: &str) -> String {
+    format!(
+        "CASE pg_constraint.{action} \
+         WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
+         WHEN 'r' THEN 'RESTRICT' WHEN 'a' THEN 'NO ACTION' END"
+    )
 }
 
 /// Returns what `pg_constraint` records for each foreign key of the tables
@@ -526,41 +567,58 @@ pub(crate) fn foreign_key_constraints(
             version.constraint_enforced(),
             pg_constraint::condeferrable,
             pg_constraint::condeferred,
+            sql::<Text>("current_database()::text"),
+            sql::<Text>(
+                "(SELECT constraint_namespace.nspname::text \
+                 FROM pg_catalog.pg_namespace AS constraint_namespace \
+                 WHERE constraint_namespace.oid = pg_constraint.connamespace)",
+            ),
+            sql::<Nullable<Text>>(&format!(
+                "(SELECT unique_namespace.nspname::text \
+                 FROM pg_catalog.pg_constraint AS paired \
+                 INNER JOIN pg_catalog.pg_namespace AS unique_namespace \
+                 ON unique_namespace.oid = paired.connamespace \
+                 WHERE paired.oid = {UNIQUE_CONSTRAINT})"
+            )),
+            sql::<Nullable<Text>>(&format!(
+                "(SELECT paired.conname::text FROM pg_catalog.pg_constraint AS paired \
+                 WHERE paired.oid = {UNIQUE_CONSTRAINT})"
+            )),
+            sql::<Text>(
+                "CASE pg_constraint.confmatchtype \
+                 WHEN 'f' THEN 'FULL' WHEN 'p' THEN 'PARTIAL' WHEN 's' THEN 'NONE' END",
+            ),
+            sql::<Text>(&referential_rule("confupdtype")),
+            sql::<Text>(&referential_rule("confdeltype")),
         ))
-        .load::<(
-            u32,
-            String,
-            String,
-            String,
-            Vec<String>,
-            bool,
-            bool,
-            bool,
-            bool,
-        )>(conn)?;
+        .load::<ForeignKeyRow>(conn)?;
 
     let mut constraints: HashMap<u32, HashMap<String, ForeignKeyConstraint>> = HashMap::new();
-    for (
-        table,
-        name,
-        referenced_schema,
-        referenced_name,
-        referenced_attnames,
-        validated,
-        enforced,
-        deferrable,
-        initially_deferred,
-    ) in rows
-    {
-        constraints.entry(table).or_default().insert(
-            name,
+    for row in rows {
+        let referential_constraint = ReferentialConstraint {
+            unique_constraint_catalog: row
+                .unique_constraint_schema
+                .as_ref()
+                .map(|_| row.constraint_catalog.clone()),
+            constraint_catalog: row.constraint_catalog,
+            constraint_schema: row.constraint_schema,
+            constraint_name: row.name.clone(),
+            unique_constraint_schema: row.unique_constraint_schema,
+            unique_constraint_name: row.unique_constraint_name,
+            match_option: row.match_option,
+            update_rule: row.update_rule,
+            delete_rule: row.delete_rule,
+        };
+        constraints.entry(row.table).or_default().insert(
+            row.name,
             ForeignKeyConstraint {
-                referenced_schema,
-                referenced_name,
-                referenced_attnames,
-                validated,
-                enforced,
-                deferral: decode_deferral(deferrable, initially_deferred),
+                referential_constraint,
+                referenced_schema: row.referenced_schema,
+                referenced_name: row.referenced_name,
+                referenced_attnames: row.referenced_attnames,
+                validated: row.validated,
+                enforced: row.enforced,
+                deferral: decode_deferral(row.deferrable, row.initially_deferred),
             },
         );
     }
@@ -1061,8 +1119,9 @@ pub(crate) struct TableRows {
     pub(crate) columns: HashMap<u32, Vec<Column>>,
     /// The check constraints of each table.
     pub(crate) check_constraints: HashMap<u32, Vec<CheckRow>>,
-    /// The foreign keys of each table.
-    pub(crate) foreign_keys: HashMap<u32, Vec<ForeignKeyUsage>>,
+    /// The primary, unique and foreign keys of each table, as
+    /// `key_column_usage` lists them.
+    pub(crate) key_usages: HashMap<u32, Vec<KeyUsage>>,
     /// What `pg_constraint` records for each table's foreign keys.
     pub(crate) foreign_key_constraints: HashMap<u32, HashMap<String, ForeignKeyConstraint>>,
     /// The constraint each constraint-backed index enforces, by index OID.
@@ -1118,7 +1177,7 @@ impl TableRows {
             not_null_constraint_names: not_null_constraint_names(&table_oids, conn)?,
             columns: columns(table_catalog, &schemas, &names, &oids, conn)?,
             check_constraints: PgCheckConstraint::load_rows(&table_oids, version, conn)?,
-            foreign_keys: foreign_keys(table_catalog, &schemas, &names, &oids, conn)?,
+            key_usages: key_usages(table_catalog, &schemas, &names, &oids, conn)?,
             foreign_key_constraints: foreign_key_constraints(&table_oids, version, conn)?,
             index_constraints: index_constraints(&table_oids, conn)?,
             indices: indices(&table_oids, version, conn)?,
