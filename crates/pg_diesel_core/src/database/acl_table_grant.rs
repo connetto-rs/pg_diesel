@@ -1,7 +1,10 @@
 //! One row the raw read of a relation's `pg_class.relacl` yields, through
 //! `aclexplode`, for the builder's table grants.
 
+use diesel::sql_types::Untyped;
 use diesel::{PgConnection, QueryableByName};
+
+use crate::cached_sql::cached_sql;
 
 /// One privilege a relation's `pg_class.relacl` grants, as `aclexplode`
 /// lists it.
@@ -37,7 +40,7 @@ impl AclTableGrant {
     /// [`TableLike::owner_privileges`](sql_traits::traits::TableLike::owner_privileges)
     /// answers instead.
     ///
-    /// Raw `sql_query`, since the DSL cannot place `aclexplode` in a `FROM`.
+    /// Raw SQL, since the DSL cannot place `aclexplode` in a `FROM`.
     ///
     /// # Errors
     ///
@@ -57,7 +60,7 @@ impl AclTableGrant {
     ) -> Result<Vec<Self>, diesel::result::Error> {
         use diesel::RunQueryDsl;
 
-        diesel::sql_query(
+        cached_sql::<Untyped>(
             "SELECT coalesce(grantor.rolname, entry.grantor::text) AS grantor, \
              CASE WHEN entry.grantee <> 0 \
                   THEN coalesce(grantee.rolname, entry.grantee::text) END AS grantee, \

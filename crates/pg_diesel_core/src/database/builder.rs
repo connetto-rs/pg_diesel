@@ -4,7 +4,6 @@ use std::{collections::HashMap, sync::Arc};
 
 use diesel::{
     ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
-    dsl::sql,
     sql_types::{Array, Nullable, Oid, Text},
 };
 use sql_traits::{
@@ -21,6 +20,7 @@ use sqlparser::{
     parser::Parser,
 };
 
+use crate::cached_sql::cached_sql;
 use crate::{
     PgDieselDatabase,
     database::{
@@ -53,8 +53,9 @@ use crate::{
 fn session_search_path(
     connection: &mut PgConnection,
 ) -> Result<Vec<(String, bool)>, diesel::result::Error> {
-    let schemas: Vec<String> = diesel::select(sql::<Array<Text>>("current_schemas(false)::text[]"))
-        .get_result(connection)?;
+    let schemas: Vec<String> =
+        diesel::select(cached_sql::<Array<Text>>("current_schemas(false)::text[]"))
+            .get_result(connection)?;
     Ok(schemas.into_iter().map(|schema| (schema, true)).collect())
 }
 
@@ -131,9 +132,9 @@ fn catalog_descriptions(
     use crate::schema::pg_catalog::pg_description::pg_description;
 
     Ok(pg_description::table
-        .filter(
-            pg_description::classoid.eq(sql::<Oid>(&format!("'pg_catalog.{catalog}'::regclass"))),
-        )
+        .filter(pg_description::classoid.eq(cached_sql::<Oid>(format!(
+            "'pg_catalog.{catalog}'::regclass"
+        ))))
         .filter(pg_description::objsubid.eq(0))
         .select((pg_description::objoid, pg_description::description))
         .load::<(u32, String)>(connection)?
@@ -194,7 +195,7 @@ fn view_facts(
     // `aclexplode` is a table function the DSL cannot place in a `FROM`, so
     // the owner's entry is read through a fragment. `acldefault` stands for
     // the ACL a relation holds while `relacl` is `NULL`.
-    let owner_entry = sql::<Array<Text>>(
+    let owner_entry = cached_sql::<Array<Text>>(
         "ARRAY(SELECT entry.privilege_type \
          FROM aclexplode(coalesce(pg_class.relacl, acldefault('r', pg_class.relowner))) AS entry \
          WHERE entry.grantee = pg_class.relowner)",
@@ -209,7 +210,7 @@ fn view_facts(
             pg_class::relname,
             pg_class::reloptions,
             owner_entry,
-            sql::<Nullable<Text>>("obj_description(pg_class.oid, 'pg_class')"),
+            cached_sql::<Nullable<Text>>("obj_description(pg_class.oid, 'pg_class')"),
         ))
         .load::<(
             u32,

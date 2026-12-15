@@ -3,10 +3,10 @@
 
 use diesel::{
     PgConnection, RunQueryDsl,
-    dsl::sql,
-    expression::SqlLiteral,
     sql_types::{Bool, Oid},
 };
+
+use crate::cached_sql::{CachedSql, cached_sql};
 
 /// The table privileges every supported `PostgreSQL` hands the owner of a
 /// table and folds into `GRANT ALL`, in the order the server lists them.
@@ -44,9 +44,11 @@ impl ServerVersion {
     ///
     /// Returns a `diesel::result::Error` if the query fails.
     pub fn load(connection: &mut PgConnection) -> Result<Self, diesel::result::Error> {
-        diesel::select(sql::<Oid>("current_setting('server_version_num')::oid"))
-            .get_result(connection)
-            .map(Self)
+        diesel::select(cached_sql::<Oid>(
+            "current_setting('server_version_num')::oid",
+        ))
+        .get_result(connection)
+        .map(Self)
     }
 
     /// Returns the major version, `17` for `server_version_num` `170004`.
@@ -74,8 +76,8 @@ impl ServerVersion {
     /// Returns the selection of whether a `pg_constraint` row is enforced,
     /// its `conenforced` on a server that records `NOT ENFORCED`, and `true`
     /// before `PostgreSQL` 18, where every constraint is enforced.
-    pub(crate) fn constraint_enforced(self) -> SqlLiteral<Bool> {
-        sql::<Bool>(if self.major() >= 18 {
+    pub(crate) fn constraint_enforced(self) -> CachedSql<'static, Bool> {
+        cached_sql::<Bool>(if self.major() >= 18 {
             "conenforced"
         } else {
             "true"

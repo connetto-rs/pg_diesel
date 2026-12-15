@@ -6,14 +6,15 @@ use std::{
     hash::Hash,
 };
 
+use diesel::sql_types::Untyped;
 use diesel::{
     ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, Queryable, QueryableByName, RunQueryDsl,
     SelectableHelper,
-    dsl::sql,
     sql_types::{Array, Bool, Integer, Nullable, Oid, SmallInt, Text},
 };
 use sql_traits::structs::ConstraintDeferral;
 
+use crate::cached_sql::{CachedSql, cached_sql};
 use crate::{
     database::ServerVersion,
     model_metadata::{CheckRow, IndexConstraint, PgCheckConstraint, decode_deferral},
@@ -78,7 +79,7 @@ pub(crate) fn load_all_tables(
     table_names: Option<&[&str]>,
     conn: &mut PgConnection,
 ) -> Result<Vec<Table>, diesel::result::Error> {
-    diesel::sql_query(TABLE_ROWS)
+    cached_sql::<Untyped>(TABLE_ROWS)
         .bind::<Text, _>(table_catalog)
         .bind::<Array<Text>, _>(table_schemas)
         .bind::<Nullable<Array<Text>>, _>(table_names)
@@ -156,7 +157,7 @@ pub(crate) fn keys(
     table_oids: &[u32],
     conn: &mut PgConnection,
 ) -> Result<Keys, diesel::result::Error> {
-    let rows = diesel::sql_query(KEY_ROWS)
+    let rows = cached_sql::<Untyped>(KEY_ROWS)
         .bind::<Array<Oid>, _>(table_oids)
         .load::<KeyRow>(conn)?;
 
@@ -222,20 +223,20 @@ pub(crate) struct IndexRow {
 /// The pretty print wraps an expression key in the one pair of parentheses
 /// `CREATE INDEX` asks for, where the plain print adds a second pair around
 /// an operator expression.
-fn printed_definition() -> diesel::expression::SqlLiteral<Text> {
-    sql::<Text>("pg_get_indexdef(pg_index.indexrelid, 0, true)")
+fn printed_definition() -> CachedSql<'static, Text> {
+    cached_sql::<Text>("pg_get_indexdef(pg_index.indexrelid, 0, true)")
 }
 
 /// The predicate of the selected `pg_index` row as `pg_get_expr` prints it,
 /// `NULL` for an index over every row.
-fn printed_predicate() -> diesel::expression::SqlLiteral<Nullable<Text>> {
-    sql::<Nullable<Text>>("pg_get_expr(indpred, indrelid)")
+fn printed_predicate() -> CachedSql<'static, Nullable<Text>> {
+    cached_sql::<Nullable<Text>>("pg_get_expr(indpred, indrelid)")
 }
 
 /// Whether the selected `pg_index` row treats nulls as equal to one another,
 /// which a server of `version` records only from `PostgreSQL` 15 on.
-fn nulls_not_distinct(version: ServerVersion) -> diesel::expression::SqlLiteral<Bool> {
-    sql::<Bool>(if version.records_nulls_not_distinct() {
+fn nulls_not_distinct(version: ServerVersion) -> CachedSql<'static, Bool> {
+    cached_sql::<Bool>(if version.records_nulls_not_distinct() {
         "indnullsnotdistinct"
     } else {
         "false"
@@ -365,7 +366,9 @@ pub(crate) fn constraint_descriptions(
     let mut descriptions: HashMap<u32, HashMap<String, String>> = HashMap::new();
     for (table, name, description) in pg_description::table
         .inner_join(pg_constraint::table.on(pg_description::objoid.eq(pg_constraint::oid)))
-        .filter(pg_description::classoid.eq(sql::<Oid>("'pg_catalog.pg_constraint'::regclass")))
+        .filter(
+            pg_description::classoid.eq(cached_sql::<Oid>("'pg_catalog.pg_constraint'::regclass")),
+        )
         .filter(pg_constraint::conrelid.eq_any(table_oids))
         .select((
             pg_constraint::conrelid,
@@ -487,18 +490,18 @@ pub(crate) fn foreign_key_constraints(
         .select((
             pg_constraint::conrelid,
             pg_constraint::conname,
-            sql::<Text>(
+            cached_sql::<Text>(
                 "(SELECT referenced_namespace.nspname \
                  FROM pg_catalog.pg_class AS referenced \
                  INNER JOIN pg_catalog.pg_namespace AS referenced_namespace \
                  ON referenced_namespace.oid = referenced.relnamespace \
                  WHERE referenced.oid = pg_constraint.confrelid)",
             ),
-            sql::<Text>(
+            cached_sql::<Text>(
                 "(SELECT referenced.relname FROM pg_catalog.pg_class AS referenced \
                  WHERE referenced.oid = pg_constraint.confrelid)",
             ),
-            sql::<Array<Text>>(
+            cached_sql::<Array<Text>>(
                 "ARRAY(SELECT referenced_column.attname::text \
                  FROM unnest(pg_constraint.confkey) WITH ORDINALITY AS key (attnum, position) \
                  INNER JOIN pg_catalog.pg_attribute AS referenced_column \
@@ -510,29 +513,29 @@ pub(crate) fn foreign_key_constraints(
             version.constraint_enforced(),
             pg_constraint::condeferrable,
             pg_constraint::condeferred,
-            sql::<Text>("current_database()::text"),
-            sql::<Text>(
+            cached_sql::<Text>("current_database()::text"),
+            cached_sql::<Text>(
                 "(SELECT constraint_namespace.nspname::text \
                  FROM pg_catalog.pg_namespace AS constraint_namespace \
                  WHERE constraint_namespace.oid = pg_constraint.connamespace)",
             ),
-            sql::<Nullable<Text>>(&format!(
+            cached_sql::<Nullable<Text>>(format!(
                 "(SELECT unique_namespace.nspname::text \
                  FROM pg_catalog.pg_constraint AS paired \
                  INNER JOIN pg_catalog.pg_namespace AS unique_namespace \
                  ON unique_namespace.oid = paired.connamespace \
                  WHERE paired.oid = {UNIQUE_CONSTRAINT})"
             )),
-            sql::<Nullable<Text>>(&format!(
+            cached_sql::<Nullable<Text>>(format!(
                 "(SELECT paired.conname::text FROM pg_catalog.pg_constraint AS paired \
                  WHERE paired.oid = {UNIQUE_CONSTRAINT})"
             )),
-            sql::<Text>(
+            cached_sql::<Text>(
                 "CASE pg_constraint.confmatchtype \
                  WHEN 'f' THEN 'FULL' WHEN 'p' THEN 'PARTIAL' WHEN 's' THEN 'NONE' END",
             ),
-            sql::<Text>(&referential_rule("confupdtype")),
-            sql::<Text>(&referential_rule("confdeltype")),
+            cached_sql::<Text>(referential_rule("confupdtype")),
+            cached_sql::<Text>(referential_rule("confdeltype")),
         ))
         .load::<ForeignKeyRow>(conn)?;
 
@@ -569,7 +572,7 @@ pub(crate) fn foreign_key_constraints(
 }
 
 /// A `pg_policy` row with the `USING` and `WITH CHECK` expressions
-/// `pg_get_expr` prints for it and the names of the roles it applies to.
+/// `pg_get_expr` prints for it.
 #[derive(Queryable)]
 pub(crate) struct PolicyRow {
     /// The `pg_policy` row.
@@ -578,8 +581,6 @@ pub(crate) struct PolicyRow {
     pub(crate) using: Option<String>,
     /// The `WITH CHECK` expression, as SQL.
     pub(crate) check: Option<String>,
-    /// The `pg_roles.rolname` of each role `polroles` lists.
-    pub(crate) roles: Vec<String>,
 }
 
 /// Returns the policies of the tables with the OIDs `table_oids`, by the
@@ -599,12 +600,8 @@ pub(crate) fn policies(
         .order((pg_policy::polrelid, pg_policy::polname))
         .select((
             PgPolicyTable::as_select(),
-            sql::<Nullable<Text>>("pg_get_expr(polqual, polrelid)"),
-            sql::<Nullable<Text>>("pg_get_expr(polwithcheck, polrelid)"),
-            sql::<Array<Text>>(
-                "ARRAY(SELECT pg_roles.rolname::text FROM pg_catalog.pg_roles \
-                 WHERE pg_roles.oid = ANY(pg_policy.polroles))",
-            ),
+            cached_sql::<Nullable<Text>>("pg_get_expr(polqual, polrelid)"),
+            cached_sql::<Nullable<Text>>("pg_get_expr(polwithcheck, polrelid)"),
         ))
         .load::<PolicyRow>(conn)?;
     Ok(grouped(
@@ -812,7 +809,7 @@ pub(crate) fn table_facts(
     // Raw query: `diesel` refuses to join plain tables once an `Alias` of
     // `pg_class` is in the from clause, and the TOAST row needs exactly that
     // self-join next to `pg_get_expr` on the node-tree bound.
-    let rows = diesel::sql_query(
+    let rows = cached_sql::<Untyped>(
         r"
         SELECT
             nsp.nspname AS schema,
@@ -905,7 +902,7 @@ pub(crate) fn table_acl_entries(
     table_oids: &[u32],
     conn: &mut PgConnection,
 ) -> Result<HashMap<u32, Vec<TableAclEntry>>, diesel::result::Error> {
-    let rows = diesel::sql_query(
+    let rows = cached_sql::<Untyped>(
         r"
         SELECT
             cls.oid AS relation,
@@ -935,7 +932,7 @@ pub(crate) fn attributes(
     relation_oids: &[u32],
     conn: &mut PgConnection,
 ) -> Result<HashMap<u32, Vec<AttributeFacts>>, diesel::result::Error> {
-    let rows = diesel::sql_query(ATTRIBUTE_ROWS)
+    let rows = cached_sql::<Untyped>(ATTRIBUTE_ROWS)
         .bind::<Array<Oid>, _>(relation_oids)
         .load::<AttributeRow>(conn)?;
     Ok(grouped(
@@ -962,16 +959,10 @@ pub(crate) fn serial_attributes(
 
     let owned: HashSet<(u32, u32, i32)> = pg_depend::table
         .inner_join(pg_class::table.on(pg_depend::objid.eq(pg_class::oid)))
-        .filter(
-            pg_depend::classid.eq(diesel::dsl::sql::<diesel::sql_types::Oid>(
-                "'pg_class'::regclass",
-            )),
-        )
+        .filter(pg_depend::classid.eq(cached_sql::<diesel::sql_types::Oid>("'pg_class'::regclass")))
         .filter(pg_depend::objsubid.eq(0))
         .filter(
-            pg_depend::refclassid.eq(diesel::dsl::sql::<diesel::sql_types::Oid>(
-                "'pg_class'::regclass",
-            )),
+            pg_depend::refclassid.eq(cached_sql::<diesel::sql_types::Oid>("'pg_class'::regclass")),
         )
         .filter(pg_depend::refobjid.eq_any(table_oids))
         .filter(pg_depend::deptype.eq("a"))
@@ -987,16 +978,12 @@ pub(crate) fn serial_attributes(
     let defaulted = pg_attrdef::table
         .inner_join(pg_depend::table.on(pg_attrdef::oid.eq(pg_depend::objid)))
         .filter(pg_attrdef::adrelid.eq_any(table_oids))
-        .filter(
-            pg_depend::classid.eq(diesel::dsl::sql::<diesel::sql_types::Oid>(
-                "'pg_attrdef'::regclass",
-            )),
-        )
+        .filter(pg_depend::classid.eq(cached_sql::<diesel::sql_types::Oid>(
+            "'pg_attrdef'::regclass",
+        )))
         .filter(pg_depend::deptype.eq("n"))
         .filter(
-            pg_depend::refclassid.eq(diesel::dsl::sql::<diesel::sql_types::Oid>(
-                "'pg_class'::regclass",
-            )),
+            pg_depend::refclassid.eq(cached_sql::<diesel::sql_types::Oid>("'pg_class'::regclass")),
         )
         .select((pg_attrdef::adrelid, pg_attrdef::adnum, pg_depend::refobjid))
         .load::<(u32, i16, u32)>(conn)?;
@@ -1049,14 +1036,14 @@ pub(crate) fn parents(
         .order_by((pg_inherits::inhrelid, pg_inherits::inhseqno))
         .select((
             pg_inherits::inhrelid,
-            sql::<Text>(
+            cached_sql::<Text>(
                 "(SELECT parent_namespace.nspname \
                  FROM pg_catalog.pg_class AS parent \
                  INNER JOIN pg_catalog.pg_namespace AS parent_namespace \
                  ON parent_namespace.oid = parent.relnamespace \
                  WHERE parent.oid = pg_inherits.inhparent)",
             ),
-            sql::<Text>(
+            cached_sql::<Text>(
                 "(SELECT parent.relname FROM pg_catalog.pg_class AS parent \
                  WHERE parent.oid = pg_inherits.inhparent)",
             ),

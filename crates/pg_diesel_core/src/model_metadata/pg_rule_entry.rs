@@ -9,7 +9,7 @@
 
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
-    dsl::sql, sql_types::Text,
+    sql_types::Text,
 };
 use sqlparser::{
     ast::{CreateRule, CreateRuleAction, CreateRuleDoKind, CreateRuleEvent, Expr, Statement},
@@ -17,6 +17,7 @@ use sqlparser::{
     parser::Parser,
 };
 
+use crate::cached_sql::cached_sql;
 use crate::{
     model_metadata::TargetRelation,
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_rewrite::pg_rewrite},
@@ -143,7 +144,7 @@ impl PgRuleEntry {
                 pg_class::relname,
                 pg_namespace::nspname,
                 pg_class::relkind,
-                sql::<Text>("pg_get_ruledef(pg_rewrite.oid)"),
+                cached_sql::<Text>("pg_get_ruledef(pg_rewrite.oid)"),
             ));
         match table_oids {
             Some(oids) => query

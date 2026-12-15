@@ -5,6 +5,7 @@
 pub use sql_traits;
 /// The AST the trait readers hand back, re-exported for the same reason.
 pub use sqlparser;
+mod cached_sql;
 pub mod database;
 pub mod dialect;
 pub mod impls;

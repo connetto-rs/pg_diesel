@@ -1,10 +1,12 @@
 //! Submodule providing [`PgSchema`], the schema a `PgDieselDatabase` holds.
 
+use diesel::sql_types::Untyped;
 use diesel::{
     PgConnection, QueryableByName, RunQueryDsl,
     sql_types::{Array, Bool, Text},
 };
 
+use crate::cached_sql::cached_sql;
 use crate::models::Schemata;
 
 /// The `information_schema.schemata` row of a schema, computed from
@@ -74,7 +76,7 @@ impl PgSchema {
         schemas: &[String],
         conn: &mut PgConnection,
     ) -> Result<Vec<Self>, diesel::result::Error> {
-        let rows: Vec<SchemaRow> = diesel::sql_query(SCHEMA_ROWS)
+        let rows: Vec<SchemaRow> = cached_sql::<Untyped>(SCHEMA_ROWS)
             .bind::<Text, _>(catalog)
             .bind::<Array<Text>, _>(schemas)
             .load(conn)?;

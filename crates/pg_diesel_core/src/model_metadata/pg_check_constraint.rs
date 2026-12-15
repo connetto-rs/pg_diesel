@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use diesel::{ExpressionMethods, PgConnection, QueryDsl, RunQueryDsl, dsl::sql, sql_types::Text};
+use diesel::{ExpressionMethods, PgConnection, QueryDsl, RunQueryDsl, sql_types::Text};
 use sql_traits::{
     structs::{
         IdentifierCase, TargetName,
@@ -12,6 +12,7 @@ use sql_traits::{
 };
 use sqlparser::{ast::Expr, dialect::PostgreSqlDialect, parser::ParserError};
 
+use crate::cached_sql::cached_sql;
 use crate::{
     database::ServerVersion,
     model_metadata::{PgFunction, PgTable, TableMetadata, parse_printed_expression},
@@ -99,7 +100,7 @@ impl PgCheckConstraint {
             .select((
                 pg_constraint::conrelid,
                 pg_constraint::conname,
-                sql::<Text>("pg_get_expr(conbin, conrelid)"),
+                cached_sql::<Text>("pg_get_expr(conbin, conrelid)"),
                 pg_constraint::convalidated,
                 version.constraint_enforced(),
                 pg_constraint::connoinherit,

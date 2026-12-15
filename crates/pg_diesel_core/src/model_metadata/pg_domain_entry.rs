@@ -10,11 +10,11 @@ use std::collections::HashMap;
 
 use diesel::{
     ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
-    dsl::sql,
     sql_types::{Nullable, Text},
 };
 use sqlparser::{ast::Expr, parser::ParserError};
 
+use crate::cached_sql::cached_sql;
 use crate::{
     database::CatalogCache,
     model_metadata::{PgDataType, parse_printed_expression},
@@ -172,7 +172,7 @@ impl PgDomainEntry {
                 pg_type::typbasetype,
                 pg_type::typtypmod,
                 pg_type::typndims,
-                sql::<Nullable<Text>>("pg_get_expr(typdefaultbin, 0)"),
+                cached_sql::<Nullable<Text>>("pg_get_expr(typdefaultbin, 0)"),
             ))
             .load::<(u32, String, String, u32, i32, i32, Option<String>)>(conn)?;
         let mut checks: HashMap<u32, Vec<(u32, String, String)>> = HashMap::new();
@@ -184,7 +184,7 @@ impl PgDomainEntry {
                 pg_constraint::contypid,
                 pg_constraint::oid,
                 pg_constraint::conname,
-                sql::<Text>("pg_get_expr(conbin, 0)"),
+                cached_sql::<Text>("pg_get_expr(conbin, 0)"),
             ))
             .load::<(u32, u32, String, String)>(conn)?
         {

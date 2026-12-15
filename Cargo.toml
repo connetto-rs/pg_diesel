@@ -45,6 +45,7 @@ diesel = { workspace = true }
 
 [dev-dependencies]
 tokio = { version = "1.49.0", features = ["full"] }
+parking_lot = "0.13"
 testcontainers = { version = "0.28.0" }
 syn = { version = "2.0", features = ["full", "parsing", "visit"] }
 quote = "1.0"

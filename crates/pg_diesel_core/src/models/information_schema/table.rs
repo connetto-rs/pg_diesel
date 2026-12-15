@@ -434,9 +434,15 @@ impl Table {
             policy,
             using,
             check,
-            roles,
         } in rows.policies.remove(&oid).unwrap_or_default()
         {
+            // `PUBLIC`, OID zero, names no role.
+            let roles = policy
+                .polroles
+                .iter()
+                .filter_map(|oid| cache.role(*oid))
+                .map(ToOwned::to_owned)
+                .collect();
             let policy = Arc::new(PgPolicy::new(policy, Arc::clone(table)));
             policies.push(Arc::clone(&policy));
             policy_definitions.push((
