@@ -41,6 +41,35 @@ impl RelationOids {
     }
 }
 
+/// The `information_schema.tables` rows of the base and foreign tables of
+/// catalog `$1` and schemas `$2`, named in `$3` when it is not `NULL`,
+/// computed from `pg_class` as the view computes them, privilege filter
+/// included.
+const TABLE_ROWS: &str = "SELECT current_database()::text AS table_catalog, \
+     nc.nspname::text AS table_schema, c.relname::text AS table_name, \
+     CASE WHEN c.relkind = 'f' THEN 'FOREIGN' ELSE 'BASE TABLE' END AS table_type, \
+     NULL::text AS self_referencing_column_name, NULL::text AS reference_generation, \
+     CASE WHEN t.typname IS NOT NULL THEN current_database()::text END \
+         AS user_defined_type_catalog, \
+     nt.nspname::text AS user_defined_type_schema, \
+     t.typname::text AS user_defined_type_name, \
+     CASE WHEN c.relkind IN ('r', 'p') OR (pg_relation_is_updatable(c.oid, false) & 8) = 8 \
+         THEN 'YES' ELSE 'NO' END AS is_insertable_into, \
+     CASE WHEN t.typname IS NOT NULL THEN 'YES' ELSE 'NO' END AS is_typed, \
+     NULL::text AS commit_action \
+     FROM pg_catalog.pg_namespace AS nc \
+     JOIN pg_catalog.pg_class AS c ON nc.oid = c.relnamespace \
+     LEFT JOIN (pg_catalog.pg_type AS t \
+         JOIN pg_catalog.pg_namespace AS nt ON t.typnamespace = nt.oid) ON c.reloftype = t.oid \
+     WHERE current_database() = $1 AND nc.nspname = ANY($2) \
+         AND ($3::text[] IS NULL OR c.relname = ANY($3)) \
+         AND c.relkind IN ('r', 'p', 'f') AND c.relname <> '__diesel_schema_migrations' \
+         AND nc.oid <> pg_my_temp_schema() AND NOT pg_is_other_temp_schema(nc.oid) \
+         AND (pg_has_role(c.relowner, 'USAGE') \
+         OR has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+         OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')) \
+     ORDER BY nc.nspname, c.relname";
+
 /// Loads the base and foreign tables of `table_schemas`, ordered by schema
 /// and name, optionally restricted to the names `table_names`.
 pub(crate) fn load_all_tables(
@@ -49,18 +78,11 @@ pub(crate) fn load_all_tables(
     table_names: Option<&[&str]>,
     conn: &mut PgConnection,
 ) -> Result<Vec<Table>, diesel::result::Error> {
-    use crate::schema::information_schema::tables::tables;
-    let query = tables::table
-        .filter(tables::table_catalog.eq(table_catalog))
-        .filter(tables::table_schema.eq_any(table_schemas))
-        .filter(tables::table_type.eq_any(["BASE TABLE", "FOREIGN"]))
-        .filter(tables::table_name.ne("__diesel_schema_migrations"))
-        .order_by((tables::table_schema, tables::table_name))
-        .select(Table::as_select());
-    match table_names {
-        Some(names) => query.filter(tables::table_name.eq_any(names)).load(conn),
-        None => query.load(conn),
-    }
+    diesel::sql_query(TABLE_ROWS)
+        .bind::<Text, _>(table_catalog)
+        .bind::<Array<Text>, _>(table_schemas)
+        .bind::<Nullable<Array<Text>>, _>(table_names)
+        .load(conn)
 }
 
 /// A key as `key_column_usage` lists it, with the columns it holds.

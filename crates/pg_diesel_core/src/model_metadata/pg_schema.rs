@@ -1,21 +1,46 @@
 //! Submodule providing [`PgSchema`], the schema a `PgDieselDatabase` holds.
 
-use diesel::{PgConnection, QueryableByName, RunQueryDsl};
+use diesel::{
+    PgConnection, QueryableByName, RunQueryDsl,
+    sql_types::{Array, Bool, Text},
+};
 
 use crate::models::Schemata;
 
-/// The `USAGE` a schema's `pg_namespace.nspacl` records for `PUBLIC` and for
-/// the owner, beside the schema's name.
+/// The `information_schema.schemata` row of a schema, computed from
+/// `pg_namespace` as the view computes it, privilege filter included.
+const SCHEMA_ROWS: &str = "SELECT current_database()::text AS catalog_name, \
+     n.nspname::text AS schema_name, u.rolname::text AS schema_owner, \
+     NULL::text AS default_character_set_catalog, \
+     NULL::text AS default_character_set_schema, \
+     NULL::text AS default_character_set_name, NULL::text AS sql_path, \
+     (n.oid = 2200 AND (n.nspacl IS NULL OR EXISTS ( \
+         SELECT 1 FROM aclexplode(n.nspacl) AS entry \
+         WHERE entry.grantee = 0 AND entry.privilege_type = 'USAGE' \
+     ))) AS public_usage, \
+     (n.nspacl IS NULL OR EXISTS ( \
+         SELECT 1 FROM aclexplode(n.nspacl) AS entry \
+         WHERE entry.grantee = n.nspowner AND entry.privilege_type = 'USAGE' \
+     )) AS owner_usage \
+     FROM pg_catalog.pg_namespace AS n \
+     JOIN pg_catalog.pg_roles AS u ON u.oid = n.nspowner \
+     WHERE current_database() = $1 AND n.nspname = ANY($2) \
+         AND (pg_has_role(n.nspowner, 'USAGE') \
+         OR has_schema_privilege(n.oid, 'CREATE, USAGE')) \
+     ORDER BY n.nspname";
+
+/// The `information_schema.schemata` row of a schema beside the `USAGE` its
+/// `pg_namespace.nspacl` records for `PUBLIC` and for the owner.
 #[derive(QueryableByName)]
-struct SchemaUsageRow {
-    /// The stored name of the schema.
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    name: String,
+struct SchemaRow {
+    /// The `information_schema.schemata` row describing the schema.
+    #[diesel(embed)]
+    model: Schemata,
     /// Whether `PUBLIC` holds the `USAGE` the schema was created with.
-    #[diesel(sql_type = diesel::sql_types::Bool)]
+    #[diesel(sql_type = Bool)]
     public_usage: bool,
     /// Whether the owner's own entry holds `USAGE`.
-    #[diesel(sql_type = diesel::sql_types::Bool)]
+    #[diesel(sql_type = Bool)]
     owner_usage: bool,
 }
 
@@ -49,31 +74,16 @@ impl PgSchema {
         schemas: &[String],
         conn: &mut PgConnection,
     ) -> Result<Vec<Self>, diesel::result::Error> {
-        // Raw `sql_query`, since the DSL cannot place `aclexplode` in a `FROM`.
-        let usage: Vec<SchemaUsageRow> = diesel::sql_query(
-            "SELECT n.nspname AS name, \
-             (n.oid = 2200 AND (n.nspacl IS NULL OR EXISTS ( \
-                 SELECT 1 FROM aclexplode(n.nspacl) AS entry \
-                 WHERE entry.grantee = 0 AND entry.privilege_type = 'USAGE' \
-             ))) AS public_usage, \
-             (n.nspacl IS NULL OR EXISTS ( \
-                 SELECT 1 FROM aclexplode(n.nspacl) AS entry \
-                 WHERE entry.grantee = n.nspowner AND entry.privilege_type = 'USAGE' \
-             )) AS owner_usage \
-             FROM pg_catalog.pg_namespace AS n \
-             WHERE n.nspname = ANY($1)",
-        )
-        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(schemas)
-        .load(conn)?;
-        Ok(Schemata::load_all(catalog, schemas, conn)?
+        let rows: Vec<SchemaRow> = diesel::sql_query(SCHEMA_ROWS)
+            .bind::<Text, _>(catalog)
+            .bind::<Array<Text>, _>(schemas)
+            .load(conn)?;
+        Ok(rows
             .into_iter()
-            .filter_map(|model| {
-                let row = usage.iter().find(|row| row.name == model.schema_name)?;
-                Some(Self {
-                    public_usage: row.public_usage,
-                    owner_usage: row.owner_usage,
-                    model,
-                })
+            .map(|row| Self {
+                model: row.model,
+                public_usage: row.public_usage,
+                owner_usage: row.owner_usage,
             })
             .collect())
     }
