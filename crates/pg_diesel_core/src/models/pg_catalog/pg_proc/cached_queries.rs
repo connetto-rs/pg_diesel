@@ -1,13 +1,14 @@
 //! Submodule defining the cached queries methods used in the [`PgProc`] struct.
 
+use diesel::sql_types::Untyped;
 use diesel::{
     ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl, SelectableHelper,
-    dsl::sql,
     sql_types::{Array, Nullable, Oid, Text},
 };
 
 use sql_traits::structs::AggregateKind;
 
+use crate::cached_sql::cached_sql;
 use crate::models::PgProc;
 
 /// One row of a function's `pg_proc.proacl` as `aclexplode` reads it, or a
@@ -52,7 +53,7 @@ pub(super) fn load_execute_grants(
     conn: &mut PgConnection,
     functions: Option<&[u32]>,
 ) -> Result<Vec<ProcAclEntry>, diesel::result::Error> {
-    diesel::sql_query(
+    cached_sql::<Untyped>(
         r"
         SELECT
             pro.oid AS function_oid,
@@ -88,7 +89,10 @@ pub(super) fn load_bound_definitions(
     let mut query = pg_proc::table
         .filter(pg_proc::prokind.ne("p"))
         .filter(pg_proc::prosqlbody.is_not_null())
-        .select((pg_proc::oid, sql::<Text>("pg_get_functiondef(pg_proc.oid)")))
+        .select((
+            pg_proc::oid,
+            cached_sql::<Text>("pg_get_functiondef(pg_proc.oid)"),
+        ))
         .into_boxed();
     if let Some(functions) = functions {
         query = query.filter(pg_proc::oid.eq_any(functions));
@@ -110,8 +114,8 @@ pub(super) fn load_bound_dependencies(
     let mut query = pg_depend::table
         .inner_join(pg_proc::table.on(pg_proc::oid.eq(pg_depend::objid)))
         .filter(pg_proc::prosqlbody.is_not_null())
-        .filter(pg_depend::classid.eq(sql::<Oid>("'pg_proc'::regclass")))
-        .filter(pg_depend::refclassid.eq(sql::<Oid>("'pg_proc'::regclass")))
+        .filter(pg_depend::classid.eq(cached_sql::<Oid>("'pg_proc'::regclass")))
+        .filter(pg_depend::refclassid.eq(cached_sql::<Oid>("'pg_proc'::regclass")))
         .filter(pg_depend::deptype.eq("n"))
         .select((pg_depend::objid, pg_depend::refobjid))
         .into_boxed();
@@ -134,8 +138,8 @@ pub(super) fn load_extension_memberships(
     use crate::schema::pg_catalog::{pg_depend::pg_depend, pg_extension::pg_extension};
     let mut query = pg_depend::table
         .inner_join(pg_extension::table.on(pg_extension::oid.eq(pg_depend::refobjid)))
-        .filter(pg_depend::classid.eq(sql::<Oid>("'pg_proc'::regclass")))
-        .filter(pg_depend::refclassid.eq(sql::<Oid>("'pg_extension'::regclass")))
+        .filter(pg_depend::classid.eq(cached_sql::<Oid>("'pg_proc'::regclass")))
+        .filter(pg_depend::refclassid.eq(cached_sql::<Oid>("'pg_extension'::regclass")))
         .filter(pg_depend::deptype.eq("e"))
         .select((pg_depend::objid, pg_extension::extname))
         .into_boxed();
@@ -153,7 +157,7 @@ pub(super) fn load_descriptions(
 ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
     use crate::schema::pg_catalog::pg_description::pg_description;
     let mut query = pg_description::table
-        .filter(pg_description::classoid.eq(sql::<Oid>("'pg_catalog.pg_proc'::regclass")))
+        .filter(pg_description::classoid.eq(cached_sql::<Oid>("'pg_catalog.pg_proc'::regclass")))
         .filter(pg_description::objsubid.eq(0))
         .select((pg_description::objoid, pg_description::description))
         .into_boxed();

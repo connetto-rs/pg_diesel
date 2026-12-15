@@ -16,7 +16,6 @@ use std::{
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection,
     QueryDsl, RunQueryDsl,
-    dsl::sql,
     sql_types::{Array, Bool, Oid, Text},
 };
 use sql_traits::{
@@ -28,6 +27,7 @@ use sqlparser::ast::{
     ObjectNamePart, Value, ValueWithSpan, visit_expressions,
 };
 
+use crate::cached_sql::cached_sql;
 use crate::{
     impls::string_to_action,
     schema::pg_catalog::{
@@ -275,7 +275,7 @@ impl PgSequenceEntry {
         // `aclexplode` is a table function the DSL cannot place in a `FROM`,
         // so the owner's entry is read through a fragment. `acldefault` stands
         // for the ACL a sequence holds while `relacl` is `NULL`.
-        let owner_entry = sql::<Array<Text>>(
+        let owner_entry = cached_sql::<Array<Text>>(
             "ARRAY(SELECT entry.privilege_type \
              FROM aclexplode(coalesce(pg_class.relacl, acldefault('s', pg_class.relowner))) AS entry \
              WHERE entry.grantee = pg_class.relowner)",
@@ -295,9 +295,9 @@ impl PgSequenceEntry {
                 pg_sequence::seqmin,
                 pg_sequence::seqcache,
                 pg_sequence::seqcycle,
-                sql::<Text>("pg_get_userbyid(pg_class.relowner)::text"),
+                cached_sql::<Text>("pg_get_userbyid(pg_class.relowner)::text"),
                 owner_entry,
-                sql::<Text>("pg_class.oid::regclass::text"),
+                cached_sql::<Text>("pg_class.oid::regclass::text"),
             ))
             .load(conn)
     }
@@ -318,19 +318,17 @@ impl PgSequenceEntry {
             // `refobjsubid` is an int4 and `attnum`, `adnum` are int2, a
             // comparison the server coerces and the DSL cannot express.
             .left_join(
-                pg_attribute::table.on(pg_depend::refobjid.eq(pg_attribute::attrelid).and(sql::<
-                    Bool,
-                >(
-                    "pg_depend.refobjsubid = pg_attribute.attnum",
-                ))),
+                pg_attribute::table.on(pg_depend::refobjid.eq(pg_attribute::attrelid).and(
+                    cached_sql::<Bool>("pg_depend.refobjsubid = pg_attribute.attnum"),
+                )),
             )
             .left_join(
-                pg_attrdef::table.on(pg_depend::refobjid
-                    .eq(pg_attrdef::adrelid)
-                    .and(sql::<Bool>("pg_depend.refobjsubid = pg_attrdef.adnum"))),
+                pg_attrdef::table.on(pg_depend::refobjid.eq(pg_attrdef::adrelid).and(
+                    cached_sql::<Bool>("pg_depend.refobjsubid = pg_attrdef.adnum"),
+                )),
             )
-            .filter(pg_depend::classid.eq(sql::<Oid>("'pg_class'::regclass")))
-            .filter(pg_depend::refclassid.eq(sql::<Oid>("'pg_class'::regclass")))
+            .filter(pg_depend::classid.eq(cached_sql::<Oid>("'pg_class'::regclass")))
+            .filter(pg_depend::refclassid.eq(cached_sql::<Oid>("'pg_class'::regclass")))
             .filter(pg_depend::deptype.eq_any(&["a", "i"]))
             .filter(pg_depend::refobjsubid.gt(0))
             .filter(pg_depend::objid.eq_any(oids))
@@ -379,9 +377,9 @@ impl PgSequenceEntry {
         conn: &mut PgConnection,
     ) -> Result<HashSet<(u32, u32)>, diesel::result::Error> {
         pg_depend::table
-            .filter(pg_depend::classid.eq(sql::<Oid>("'pg_attrdef'::regclass")))
+            .filter(pg_depend::classid.eq(cached_sql::<Oid>("'pg_attrdef'::regclass")))
             .filter(pg_depend::deptype.eq("n"))
-            .filter(pg_depend::refclassid.eq(sql::<Oid>("'pg_class'::regclass")))
+            .filter(pg_depend::refclassid.eq(cached_sql::<Oid>("'pg_class'::regclass")))
             .filter(pg_depend::refobjid.eq_any(oids))
             .select((pg_depend::objid, pg_depend::refobjid))
             .load::<(u32, u32)>(conn)

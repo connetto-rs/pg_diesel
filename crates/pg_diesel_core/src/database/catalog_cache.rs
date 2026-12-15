@@ -5,13 +5,13 @@ use std::{
     sync::Arc,
 };
 
-use diesel::dsl::sql;
 use diesel::sql_types::{Integer, Text};
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection,
     QueryDsl, RunQueryDsl, SelectableHelper,
 };
 
+use crate::cached_sql::cached_sql;
 use crate::models::PgType;
 
 /// The first OID `PostgreSQL` hands to an object created after `initdb`.
@@ -116,7 +116,7 @@ impl CatalogCache {
         // The name a type reads as is the session's own print of it, no type
         // modifier.
         let type_names = pg_type::table
-            .select((pg_type::oid, sql::<Text>("format_type(oid, NULL)")))
+            .select((pg_type::oid, cached_sql::<Text>("format_type(oid, NULL)")))
             .load::<(u32, String)>(conn)?
             .into_iter()
             .collect();
@@ -303,7 +303,7 @@ impl CatalogCache {
                     pg_attribute::attname,
                     pg_attribute::atttypid,
                     pg_attribute::atttypmod,
-                    sql::<Integer>("attndims::integer"),
+                    cached_sql::<Integer>("attndims::integer"),
                     pg_attribute::attnotnull,
                     pg_attribute::attcollation,
                     (

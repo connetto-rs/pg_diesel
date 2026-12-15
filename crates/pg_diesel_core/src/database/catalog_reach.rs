@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, IntoSql, NullableExpressionMethods, PgConnection,
     QueryDsl, RunQueryDsl, SelectableHelper,
-    dsl::sql,
     sql_types::{Array, Bool, Nullable, Oid, Text},
 };
 
+use crate::cached_sql::cached_sql;
 use crate::models::{PgOperator, PgProc};
 
 /// The operators sql-traits reaches through syntax naming none, such as
@@ -249,7 +249,7 @@ fn seeds(
     pg_attrdef::table
         .filter(pg_attrdef::adrelid.eq_any(relations))
         .select((
-            sql::<Nullable<Text>>("pg_attrdef.adbin::text"),
+            cached_sql::<Nullable<Text>>("pg_attrdef.adbin::text"),
             no_oid(),
             no_oid(),
         ))
@@ -264,7 +264,7 @@ fn seeds(
                             .and(pg_constraint::connamespace.eq_any(schema_oids()))),
                 )
                 .select((
-                    sql::<Nullable<Text>>("pg_constraint.conbin::text"),
+                    cached_sql::<Nullable<Text>>("pg_constraint.conbin::text"),
                     no_oid(),
                     no_oid(),
                 )),
@@ -276,7 +276,7 @@ fn seeds(
                 .select((
                     None::<String>.into_sql::<Nullable<Text>>(),
                     no_oid(),
-                    sql::<Nullable<Oid>>("unnest(pg_constraint.conexclop)"),
+                    cached_sql::<Nullable<Oid>>("unnest(pg_constraint.conexclop)"),
                 )),
         )
         .union_all(
@@ -285,7 +285,7 @@ fn seeds(
                 .filter(pg_type::typtype.eq("d"))
                 .filter(pg_type::typnamespace.eq_any(schema_oids()))
                 .select((
-                    sql::<Nullable<Text>>("pg_type.typdefaultbin::text"),
+                    cached_sql::<Nullable<Text>>("pg_type.typdefaultbin::text"),
                     no_oid(),
                     no_oid(),
                 )),
@@ -294,7 +294,9 @@ fn seeds(
             pg_index::table
                 .filter(pg_index::indrelid.eq_any(relations))
                 .select((
-                    sql::<Nullable<Text>>("concat_ws(' ', pg_index.indexprs, pg_index.indpred)"),
+                    cached_sql::<Nullable<Text>>(
+                        "concat_ws(' ', pg_index.indexprs, pg_index.indpred)",
+                    ),
                     no_oid(),
                     no_oid(),
                 )),
@@ -303,7 +305,7 @@ fn seeds(
             pg_policy::table
                 .filter(pg_policy::polrelid.eq_any(relations))
                 .select((
-                    sql::<Nullable<Text>>(
+                    cached_sql::<Nullable<Text>>(
                         "concat_ws(' ', pg_policy.polqual, pg_policy.polwithcheck)",
                     ),
                     no_oid(),
@@ -319,7 +321,7 @@ fn seeds(
                         .or(pg_trigger::tgparentid.ne(0)),
                 )
                 .select((
-                    sql::<Nullable<Text>>("pg_trigger.tgqual::text"),
+                    cached_sql::<Nullable<Text>>("pg_trigger.tgqual::text"),
                     pg_trigger::tgfoid.nullable(),
                     no_oid(),
                 )),
@@ -328,7 +330,7 @@ fn seeds(
             pg_rewrite::table
                 .filter(pg_rewrite::ev_class.eq_any(relations))
                 .select((
-                    sql::<Nullable<Text>>(
+                    cached_sql::<Nullable<Text>>(
                         "concat_ws(' ', pg_rewrite.ev_action, pg_rewrite.ev_qual)",
                     ),
                     no_oid(),
@@ -352,15 +354,16 @@ fn read_functions(
     // Hashed subqueries spare the planner estimating every array element.
     let mut query = pg_proc::table
         .filter(
-            sql::<Bool>("(pg_proc.oid IN (SELECT unnest(")
-                .bind::<Array<Oid>, _>(oids)
-                .sql(")) OR pg_proc.proname IN (SELECT unnest(")
-                .bind::<Array<Text>, _>(names)
-                .sql("::name[])))"),
+            cached_sql::<Bool>(
+                "(pg_proc.oid IN (SELECT unnest($1)) \
+                 OR pg_proc.proname IN (SELECT unnest($2::name[])))",
+            )
+            .bind::<Array<Oid>, _>(oids)
+            .bind::<Array<Text>, _>(names),
         )
         .select((
             PgProc::as_select(),
-            sql::<Text>(
+            cached_sql::<Text>(
                 "(SELECT language.lanname::text FROM pg_catalog.pg_language AS language \
                  WHERE language.oid = pg_proc.prolang)",
             ),
@@ -387,11 +390,12 @@ fn read_operators(
 
     pg_operator::table
         .filter(
-            sql::<Bool>("(pg_operator.oid IN (SELECT unnest(")
-                .bind::<Array<Oid>, _>(oids)
-                .sql(")) OR pg_operator.oprname IN (SELECT unnest(")
-                .bind::<Array<Text>, _>(names)
-                .sql("::name[])))"),
+            cached_sql::<Bool>(
+                "(pg_operator.oid IN (SELECT unnest($1)) \
+                 OR pg_operator.oprname IN (SELECT unnest($2::name[])))",
+            )
+            .bind::<Array<Oid>, _>(oids)
+            .bind::<Array<Text>, _>(names),
         )
         .select(PgOperator::as_select())
         .load(connection)

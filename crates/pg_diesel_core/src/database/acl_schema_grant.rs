@@ -1,7 +1,10 @@
 //! One row the raw read of a schema's `pg_namespace.nspacl` yields, through
 //! `aclexplode`, for the builder's schema grants.
 
+use diesel::sql_types::Untyped;
 use diesel::{PgConnection, QueryableByName};
+
+use crate::cached_sql::cached_sql;
 
 /// One privilege a schema's `pg_namespace.nspacl` grants, as `aclexplode`
 /// lists it.
@@ -33,7 +36,7 @@ impl AclSchemaGrant {
     /// [`SchemaLike::public_holds_usage`](sql_traits::traits::SchemaLike::public_holds_usage)
     /// answer instead.
     ///
-    /// Raw `sql_query`, since the DSL cannot place `aclexplode` in a `FROM`.
+    /// Raw SQL, since the DSL cannot place `aclexplode` in a `FROM`.
     ///
     /// # Errors
     ///
@@ -44,7 +47,7 @@ impl AclSchemaGrant {
     ) -> Result<Vec<Self>, diesel::result::Error> {
         use diesel::RunQueryDsl;
 
-        diesel::sql_query(
+        cached_sql::<Untyped>(
             "SELECT coalesce(grantor.rolname, entry.grantor::text) AS grantor, \
              CASE WHEN entry.grantee <> 0 \
                   THEN coalesce(grantee.rolname, entry.grantee::text) END AS grantee, \

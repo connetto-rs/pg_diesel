@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
-    dsl::sql,
     sql_types::{Nullable, Text},
 };
 use sql_traits::structs::{CatalogType, ExpressionBindings, OperandType, TargetName};
@@ -12,6 +11,7 @@ use sql_values::postgres::BuiltinType;
 use sqlparser::ast::Expr;
 use sqlparser_expr_eval::Type;
 
+use crate::cached_sql::cached_sql;
 use crate::{PgDieselDatabase, database::CatalogCache, node_tree};
 
 /// A type's exact stored identity and array element.
@@ -77,7 +77,7 @@ impl StoredExpressions {
                 pg_type::typelem,
                 pg_type::typbasetype,
                 pg_type::typtypmod,
-                sql::<Nullable<Text>>("typdefaultbin::text"),
+                cached_sql::<Nullable<Text>>("typdefaultbin::text"),
             ))
             .load::<(u32, u32, String, u32, u32, i32, Option<String>)>(connection)?
         {

@@ -3,7 +3,6 @@
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
     SelectableHelper,
-    dsl::sql,
     sql_types::{Array, Bool, Nullable, Text},
 };
 use sql_traits::structs::TriggerEnablement;
@@ -13,6 +12,7 @@ use sqlparser::{
     parser::{Parser, ParserError},
 };
 
+use crate::cached_sql::cached_sql;
 use crate::{
     model_metadata::TargetRelation,
     models::PgTrigger,
@@ -188,7 +188,7 @@ impl TriggerMetadata {
             .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
             .filter(pg_class::relkind.eq_any(&["r", "p", "f", "v"]))
             .filter(pg_namespace::nspname.eq_any(schemas))
-            .filter(pg_trigger::tgisinternal.eq(false).or(sql::<Bool>(
+            .filter(pg_trigger::tgisinternal.eq(false).or(cached_sql::<Bool>(
                 "EXISTS (SELECT 1 FROM pg_catalog.pg_depend \
                  WHERE pg_depend.objid = pg_trigger.oid \
                  AND pg_depend.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass \
@@ -198,21 +198,21 @@ impl TriggerMetadata {
             .select((
                 PgTrigger::as_select(),
                 pg_proc::proname,
-                sql::<Nullable<Text>>(
+                cached_sql::<Nullable<Text>>(
                     "CASE WHEN pg_trigger.tgqual IS NULL THEN NULL \
                      ELSE pg_get_triggerdef(pg_trigger.oid) END",
                 ),
                 pg_namespace::nspname,
                 pg_class::relname,
                 pg_class::relkind,
-                sql::<Array<Text>>(
+                cached_sql::<Array<Text>>(
                     "ARRAY(SELECT attribute.attname::text \
                      FROM unnest(pg_trigger.tgattr::int2[]) WITH ORDINALITY AS fired(number, position) \
                      JOIN pg_catalog.pg_attribute AS attribute \
                      ON attribute.attrelid = pg_trigger.tgrelid AND attribute.attnum = fired.number \
                      ORDER BY fired.position)",
                 ),
-                sql::<Nullable<Text>>("obj_description(pg_trigger.oid, 'pg_trigger')"),
+                cached_sql::<Nullable<Text>>("obj_description(pg_trigger.oid, 'pg_trigger')"),
             ))
             .into_boxed();
         if let Some(oids) = table_oids {

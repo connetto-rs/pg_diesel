@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
-use diesel::{PgConnection, RunQueryDsl, dsl::sql, result::Error, sql_types::Oid};
+use diesel::{PgConnection, RunQueryDsl, result::Error, sql_types::Oid};
 use sql_traits::{
     structs::{DomainFacts, TargetName, TypeCategory, TypeFacts, TypeKind},
     traits::DatabaseLike,
     utils::identifier_resolution::stored_identifier,
 };
 
+use crate::cached_sql::cached_sql;
 use crate::{
     PgDieselDatabase,
     model_metadata::catalog_identity::{CatalogIdentity, CatalogObjects},
@@ -62,8 +63,8 @@ impl PgTypeCatalog {
         objects: &mut CatalogObjects<'_>,
     ) -> Result<Self, Error> {
         let (array_handler, temporary_namespace): (u32, u32) = diesel::select((
-            sql::<Oid>("'pg_catalog.array_subscript_handler'::regproc::oid"),
-            sql::<Oid>("pg_my_temp_schema()"),
+            cached_sql::<Oid>("'pg_catalog.array_subscript_handler'::regproc::oid"),
+            cached_sql::<Oid>("pg_my_temp_schema()"),
         ))
         .get_result(connection)?;
         let mut entries = Vec::with_capacity(cache.types().len());

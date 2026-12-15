@@ -14,6 +14,7 @@ use diesel::{
     Connection, PgConnection,
     connection::{InstrumentationEvent, SimpleConnection},
 };
+use parking_lot::Mutex;
 use pg_diesel::dialect::PostgresDialect;
 use pg_diesel::sqlparser::{
     ast::{
@@ -2930,6 +2931,80 @@ fn load_statements(conn: &mut PgConnection, database_name: &str, tables: &[&str]
         tables.len()
     );
     statements.load(Ordering::Relaxed)
+}
+
+/// The statements a connection ran, each without its binds, and the ones
+/// diesel prepared into the connection's statement cache.
+#[derive(Default)]
+struct StatementLog {
+    executed: Vec<String>,
+    cached: BTreeSet<String>,
+}
+
+/// Loads the `app` schema, only the tables `tables` when given.
+fn load_app(conn: &mut PgConnection, database_name: &str, tables: Option<&[&str]>) {
+    let mut builder = PgDieselDatabaseBuilder::default()
+        .connection(conn)
+        .catalog(database_name)
+        .schema("app");
+    if let Some(tables) = tables {
+        builder = builder.tables(tables.iter().map(|table| ("app", *table)));
+    }
+    let _: PgDieselDatabase = builder.try_into().expect("the schema loads");
+}
+
+/// A load repeated on a connection prepares no statement again, so the
+/// server parses and plans none of its catalog reads from scratch.
+#[tokio::test]
+async fn a_repeated_load_reuses_every_prepared_statement() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "repeated_load";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(FIXTURE).expect("the fixture applies");
+        let log = Arc::new(Mutex::new(StatementLog::default()));
+        let recorded = Arc::clone(&log);
+        conn.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+            let mut log = recorded.lock();
+            match event {
+                InstrumentationEvent::CacheQuery { sql, .. } => {
+                    log.cached.insert(sql.to_owned());
+                }
+                InstrumentationEvent::StartQuery { query, .. } => {
+                    let printed = query.to_string();
+                    let sql = printed
+                        .split_once(" -- binds: ")
+                        .map_or(printed.as_str(), |(sql, _)| sql);
+                    log.executed.push(sql.to_owned());
+                }
+                _ => {}
+            }
+        });
+
+        for tables in [None, Some(&["children", "parents"][..])] {
+            load_app(&mut conn, database_name, tables);
+            let cached = {
+                let mut log = log.lock();
+                log.executed.clear();
+                log.cached.clone()
+            };
+            load_app(&mut conn, database_name, tables);
+            let log = log.lock();
+            let prepared_again: Vec<&str> = log
+                .executed
+                .iter()
+                .map(String::as_str)
+                .filter(|sql| !cached.contains(*sql))
+                .collect();
+            assert!(
+                prepared_again.is_empty(),
+                "PostgreSQL {major} prepares again for the tables {tables:?}: {prepared_again:#?}"
+            );
+        }
+    }
 }
 
 /// A load runs as many statements for one table as for every table with

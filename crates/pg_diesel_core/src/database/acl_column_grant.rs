@@ -1,7 +1,10 @@
 //! One row the raw read of a column's `pg_attribute.attacl` yields, through
 //! `aclexplode`, for the builder's column grants.
 
+use diesel::sql_types::Untyped;
 use diesel::{PgConnection, QueryableByName};
+
+use crate::cached_sql::cached_sql;
 
 /// One privilege a column's `pg_attribute.attacl` grants, as `aclexplode`
 /// lists it.
@@ -46,7 +49,7 @@ impl AclColumnGrant {
 
     /// Loads column grants, restricting table grants to the selected OIDs.
     ///
-    /// Raw `sql_query`, since the DSL cannot place `aclexplode` in a `FROM`.
+    /// Raw SQL, since the DSL cannot place `aclexplode` in a `FROM`.
     pub(crate) fn load_filtered(
         table_schemas: &[String],
         table_oids: Option<&[u32]>,
@@ -54,7 +57,7 @@ impl AclColumnGrant {
     ) -> Result<Vec<Self>, diesel::result::Error> {
         use diesel::RunQueryDsl;
 
-        diesel::sql_query(
+        cached_sql::<Untyped>(
             "SELECT coalesce(grantor.rolname, entry.grantor::text) AS grantor, \
              CASE WHEN entry.grantee <> 0 \
                   THEN coalesce(grantee.rolname, entry.grantee::text) END AS grantee, \
