@@ -3242,9 +3242,10 @@ async fn selected_load_answers_as_the_full_load() {
     }
 }
 
-/// A reader with partial privileges sees the primary and foreign keys the
-/// `information_schema` views show it. A key column it holds no privilege on
-/// hides its foreign key, and a primary key stays hidden unless it holds a
+/// A reader with partial privileges sees the schemas, tables, primary keys
+/// and foreign keys the `information_schema` views show it. A schema or table
+/// it holds no privilege on stays hidden, a key column it holds no privilege
+/// on hides its foreign key, and a primary key stays hidden unless it holds a
 /// privilege beyond `SELECT` on the table.
 #[tokio::test]
 async fn keys_follow_the_reader_privileges() {
@@ -3274,6 +3275,8 @@ async fn keys_follow_the_reader_privileges() {
         GRANT SELECT ON app.children TO reader;
         GRANT REFERENCES (parent_id) ON app.children TO reader;
         GRANT SELECT (id) ON app.hidden TO reader;
+        CREATE TABLE app.secret (id INTEGER PRIMARY KEY);
+        CREATE SCHEMA closed;
         SET ROLE reader;
         ",
         )
@@ -3282,9 +3285,21 @@ async fn keys_follow_the_reader_privileges() {
         let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
             .connection(&mut conn)
             .catalog(database_name)
-            .schema("app")
+            .schemas(["app", "closed"])
             .try_into()
             .expect("the schema loads");
+        let schemas: Vec<String> = database
+            .schemas()
+            .map(|(schema, ())| schema.stored_name().into_owned())
+            .collect();
+        assert_eq!(schemas, ["app"], "PostgreSQL {major}");
+        let mut tables: Vec<&str> = database.tables().map(TableLike::table_name).collect();
+        tables.sort_unstable();
+        assert_eq!(
+            tables,
+            ["children", "hidden", "mine", "parents"],
+            "PostgreSQL {major}"
+        );
         let keys = |name: &str| {
             let loaded = table(&database, name);
             let primary: Vec<&str> = loaded

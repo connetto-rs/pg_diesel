@@ -3,9 +3,9 @@
 use std::{collections::HashMap, fmt::Display, sync::Arc};
 
 use diesel::{PgConnection, Queryable, QueryableByName, Selectable};
-use sql_traits::structs::ForeignTableSource;
+use sql_traits::{structs::ForeignTableSource, traits::IdentityGeneration};
 use sqlparser::{
-    ast::{Action, Expr, GeneratedExpressionMode},
+    ast::{Action, GeneratedExpressionMode},
     parser::ParserError,
 };
 
@@ -13,11 +13,11 @@ use crate::{
     database::{CatalogCache, KeyColumnUsageMetadata, ServerVersion},
     impls::string_to_action,
     model_metadata::{
-        CheckDefinitionError, ColumnMetadata, IndexDefinitionError, PgCheckConstraint, PgColumn,
-        PgDataType, PgForeignKey, PgIndexEntry, PgPolicy, PgTable, ReplicaIdentitySetting,
-        TableMetadata, TableMetadataDetails, parse_printed_expression, storage_option_entries,
+        CheckDefinitionError, ColumnExpression, ColumnMetadata, IndexDefinitionError,
+        PgCheckConstraint, PgColumn, PgDataType, PgForeignKey, PgIndexEntry, PgPolicy, PgTable,
+        ReplicaIdentitySetting, TableMetadata, TableMetadataDetails, parse_printed_expression,
+        storage_option_entries,
     },
-    models::Column,
 };
 
 mod cached_queries;
@@ -42,22 +42,6 @@ fn owner_privileges(
                 })
         })
         .filter_map(|privilege| string_to_action(privilege))
-        .collect()
-}
-
-/// The foreign data wrapper options `PostgreSQL` stores for a column, each
-/// key and value as stored, key first.
-///
-/// The catalogs store one entry per option as `key=value`, and a key never
-/// holds an `=`, so the first one separates the two halves.
-fn foreign_options_of(options: Option<&[String]>) -> Vec<(String, String)> {
-    let Some(options) = options else {
-        return Vec::new();
-    };
-    options
-        .iter()
-        .filter_map(|option| option.split_once('='))
-        .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
 }
 
@@ -120,8 +104,8 @@ pub enum TableMetadataError {
         /// The name of the column.
         column: String,
     },
-    /// The default or generation expression a column's
-    /// `information_schema` row prints does not parse.
+    /// The default or generation expression `pg_get_expr` prints for a
+    /// column does not parse.
     #[error(
         "the expression `{expression}` of column {column} of table {schema}.{table} does not parse: {source}"
     )]
@@ -170,34 +154,79 @@ pub enum TableMetadataError {
         /// The `pg_attribute.attgenerated` value.
         letter: String,
     },
+    /// `pg_attribute.attidentity` records an identity column mode
+    /// `PostgreSQL` does not document.
+    #[error(
+        "column {column} of table {schema}.{table} records the undocumented identity column mode `{letter}`"
+    )]
+    UnknownIdentityGeneration {
+        /// The schema of the table.
+        schema: String,
+        /// The name of the table.
+        table: String,
+        /// The name of the column.
+        column: String,
+        /// The `pg_attribute.attidentity` value.
+        letter: String,
+    },
 }
 
 impl Table {
-    /// Parses `printed`, an expression the `information_schema` row of
-    /// `column` prints.
+    /// Parses the expression `attribute` records, as the default of the
+    /// column or, when `generation` holds its storage, as its generation
+    /// expression.
     ///
     /// # Errors
     ///
-    /// Returns [`TableMetadataError::UnparsableColumnExpression`] when
-    /// `printed` does not parse.
+    /// Returns [`TableMetadataError::UnparsableColumnExpression`] when the
+    /// expression does not parse.
     fn column_expression(
         &self,
-        column: &Column,
-        printed: Option<&str>,
-    ) -> Result<Option<Expr>, TableMetadataError> {
-        printed
-            .map(|printed| {
-                parse_printed_expression(printed).map_err(|source| {
-                    TableMetadataError::UnparsableColumnExpression {
-                        schema: self.table_schema.clone(),
-                        table: self.table_name.clone(),
-                        column: column.column_name.clone(),
-                        expression: printed.to_owned(),
-                        source: Box::new(source),
-                    }
-                })
-            })
-            .transpose()
+        attribute: &AttributeFacts,
+        generation: Option<GeneratedExpressionMode>,
+    ) -> Result<Option<ColumnExpression>, TableMetadataError> {
+        let Some(printed) = attribute.expression.as_deref() else {
+            return Ok(None);
+        };
+        let expression = parse_printed_expression(printed).map_err(|source| {
+            TableMetadataError::UnparsableColumnExpression {
+                schema: self.table_schema.clone(),
+                table: self.table_name.clone(),
+                column: attribute.name.clone(),
+                expression: printed.to_owned(),
+                source: Box::new(source),
+            }
+        })?;
+        Ok(Some(match generation {
+            Some(storage) => ColumnExpression::Generated(expression, storage),
+            None => ColumnExpression::Default(expression),
+        }))
+    }
+
+    /// Reads `letter`, the `pg_attribute.attidentity` the column named
+    /// `column` records, `a` for `ALWAYS`, `d` for `BY DEFAULT`, and empty
+    /// for a column that is not an identity, which answers [`None`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TableMetadataError::UnknownIdentityGeneration`] when
+    /// `letter` is not one `PostgreSQL` documents.
+    fn identity_generation(
+        &self,
+        column: &str,
+        letter: &str,
+    ) -> Result<Option<IdentityGeneration>, TableMetadataError> {
+        match letter {
+            "" => Ok(None),
+            "a" => Ok(Some(IdentityGeneration::Always)),
+            "d" => Ok(Some(IdentityGeneration::ByDefault)),
+            _ => Err(TableMetadataError::UnknownIdentityGeneration {
+                schema: self.table_schema.clone(),
+                table: self.table_name.clone(),
+                column: column.to_owned(),
+                letter: letter.to_owned(),
+            }),
+        }
     }
 
     /// Reads `letter`, the `pg_class.relreplident` the table records.
@@ -284,13 +313,7 @@ impl Table {
 
         let mut sql_metadata = sql_traits::structs::TableMetadata::default();
         let mut column_metadata = HashMap::new();
-        for column in rows.columns.remove(&oid).unwrap_or_default() {
-            let Some(attribute) = attributes
-                .iter()
-                .find(|attribute| attribute.name == column.column_name)
-            else {
-                continue;
-            };
+        for attribute in attributes.iter().filter(|attribute| attribute.readable) {
             let Some(pg_type) = cache.pg_type(attribute.type_oid) else {
                 continue;
             };
@@ -301,10 +324,10 @@ impl Table {
                 .iter()
                 .find(|description| description.objsubid == i32::from(attribute.number))
                 .cloned();
-            let collation = column
+            let collation = attribute
                 .collation_schema
                 .as_deref()
-                .zip(column.collation_name.as_deref())
+                .zip(attribute.collation_name.as_deref())
                 .and_then(|(schema, name)| cache.collation_is_deterministic(schema, name));
             let serial = serial_numbers.contains(&i32::from(attribute.number))
                 && PgDataType::is_serial_integer(&pg_type.typname);
@@ -313,36 +336,21 @@ impl Table {
                     .ok_or_else(|| TableMetadataError::UnresolvedColumnType {
                         schema: self.table_schema.clone(),
                         table: self.table_name.clone(),
-                        column: column.column_name.clone(),
+                        column: attribute.name.clone(),
                     })?;
-            let foreign_options = foreign_options_of(attribute.fdw_options.as_deref());
             let not_null = not_null_names
                 .iter()
                 .find(|(number, _)| *number == i32::from(attribute.number))
                 .map(|(_, name)| name.clone());
-            let default_expression =
-                self.column_expression(&column, column.column_default.as_deref())?;
-            let generation_storage =
-                self.generation_storage(&column.column_name, &attribute.generation)?;
-            let generation_expression = self.column_expression(
-                &column,
-                column
-                    .generation_expression
-                    .as_deref()
-                    .filter(|_| generation_storage.is_some()),
-            )?;
+            let generation = self.generation_storage(&attribute.name, &attribute.generation)?;
+            let expression = self.column_expression(attribute, generation)?;
+            let identity = self.identity_generation(&attribute.name, &attribute.identity)?;
             column_metadata.insert(
-                column.column_name.clone(),
+                attribute.name.clone(),
                 ColumnMetadata::new(Arc::clone(table), description, collation),
             );
             sql_metadata.add_column(Arc::new(PgColumn::new(
-                column,
-                data_type,
-                foreign_options,
-                not_null,
-                serial,
-                default_expression,
-                generation_expression.zip(generation_storage),
+                self, attribute, data_type, not_null, serial, identity, expression,
             )));
         }
         for check_constraint in PgCheckConstraint::from_rows(
@@ -548,10 +556,13 @@ pub(crate) struct PolicyDefinition {
 
 #[cfg(test)]
 mod tests {
+    use sql_traits::traits::IdentityGeneration;
     use sqlparser::ast::GeneratedExpressionMode;
 
-    use super::{Table, TableMetadataError};
-    use crate::model_metadata::ReplicaIdentitySetting;
+    use super::{AttributeFacts, Table, TableMetadataError};
+    use crate::model_metadata::{
+        ColumnExpression, ReplicaIdentitySetting, parse_printed_expression,
+    };
 
     /// Returns the `information_schema.tables` row of `app.events`.
     fn events() -> Table {
@@ -569,6 +580,97 @@ mod tests {
             is_typed: "NO".to_owned(),
             commit_action: None,
         }
+    }
+
+    /// Returns the `pg_attribute` facts of the `integer` column `total`
+    /// whose `pg_attrdef` expression prints as `expression`.
+    fn total(expression: &str) -> AttributeFacts {
+        AttributeFacts {
+            name: "total".to_owned(),
+            number: 2,
+            type_oid: 23,
+            typmod: -1,
+            ndims: 0,
+            fdw_options: None,
+            inherited: false,
+            generation: String::new(),
+            expression: Some(expression.to_owned()),
+            not_null: false,
+            collation_schema: None,
+            collation_name: None,
+            identity: String::new(),
+            readable: true,
+        }
+    }
+
+    #[test]
+    fn a_column_expression_reads_as_the_generation_expression_only_when_the_column_is_generated() {
+        let table = events();
+        let attribute = total("(price * 2)");
+        let expression = parse_printed_expression("(price * 2)").expect("the expression parses");
+        assert_eq!(
+            table
+                .column_expression(&attribute, None)
+                .expect("the expression parses"),
+            Some(ColumnExpression::Default(expression.clone()))
+        );
+        assert_eq!(
+            table
+                .column_expression(&attribute, Some(GeneratedExpressionMode::Stored))
+                .expect("the expression parses"),
+            Some(ColumnExpression::Generated(
+                expression,
+                GeneratedExpressionMode::Stored
+            ))
+        );
+    }
+
+    #[test]
+    fn an_unparsable_column_expression_fails_the_load_naming_the_column() {
+        let error = events()
+            .column_expression(&total("(price *"), None)
+            .expect_err("the expression is cut short");
+        assert!(matches!(
+            &error,
+            TableMetadataError::UnparsableColumnExpression { schema, table, column, expression, .. }
+                if schema == "app" && table == "events" && column == "total" && expression == "(price *"
+        ));
+        assert!(error.to_string().starts_with(
+            "the expression `(price *` of column total of table app.events does not parse: "
+        ));
+    }
+
+    #[test]
+    fn every_documented_identity_letter_reads() {
+        let table = events();
+        for (letter, identity) in [
+            ("", None),
+            ("a", Some(IdentityGeneration::Always)),
+            ("d", Some(IdentityGeneration::ByDefault)),
+        ] {
+            assert_eq!(
+                table
+                    .identity_generation("total", letter)
+                    .expect("PostgreSQL documents the letter"),
+                identity
+            );
+        }
+    }
+
+    #[test]
+    fn an_undocumented_identity_letter_fails_the_load_naming_the_column() {
+        let error = events()
+            .identity_generation("total", "x")
+            .expect_err("PostgreSQL documents no `x` identity column mode");
+        assert!(matches!(
+            &error,
+            TableMetadataError::UnknownIdentityGeneration { schema, table, column, letter }
+                if schema == "app" && table == "events" && column == "total" && letter == "x"
+        ));
+        assert_eq!(
+            error.to_string(),
+            "column total of table app.events records the undocumented identity column mode `x`"
+        );
     }
 
     #[test]

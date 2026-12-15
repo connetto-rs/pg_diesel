@@ -16,6 +16,7 @@ mod pg_check_constraint;
 pub(crate) use pg_check_constraint::CheckRow;
 pub use pg_check_constraint::{CheckDefinitionError, PgCheckConstraint};
 mod pg_column;
+pub(crate) use pg_column::ColumnExpression;
 pub use pg_column::PgColumn;
 mod pg_data_type;
 pub use pg_data_type::PgDataType;
