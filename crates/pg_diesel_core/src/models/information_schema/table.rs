@@ -104,8 +104,8 @@ pub enum TableMetadataError {
         /// The name of the column.
         column: String,
     },
-    /// The default or generation expression a column's
-    /// `information_schema` row prints does not parse.
+    /// The default or generation expression `pg_get_expr` prints for a
+    /// column does not parse.
     #[error(
         "the expression `{expression}` of column {column} of table {schema}.{table} does not parse: {source}"
     )]
@@ -556,10 +556,13 @@ pub(crate) struct PolicyDefinition {
 
 #[cfg(test)]
 mod tests {
+    use sql_traits::traits::IdentityGeneration;
     use sqlparser::ast::GeneratedExpressionMode;
 
-    use super::{Table, TableMetadataError};
-    use crate::model_metadata::ReplicaIdentitySetting;
+    use super::{AttributeFacts, Table, TableMetadataError};
+    use crate::model_metadata::{
+        ColumnExpression, ReplicaIdentitySetting, parse_printed_expression,
+    };
 
     /// Returns the `information_schema.tables` row of `app.events`.
     fn events() -> Table {
@@ -577,6 +580,97 @@ mod tests {
             is_typed: "NO".to_owned(),
             commit_action: None,
         }
+    }
+
+    /// Returns the `pg_attribute` facts of the `integer` column `total`
+    /// whose `pg_attrdef` expression prints as `expression`.
+    fn total(expression: &str) -> AttributeFacts {
+        AttributeFacts {
+            name: "total".to_owned(),
+            number: 2,
+            type_oid: 23,
+            typmod: -1,
+            ndims: 0,
+            fdw_options: None,
+            inherited: false,
+            generation: String::new(),
+            expression: Some(expression.to_owned()),
+            not_null: false,
+            collation_schema: None,
+            collation_name: None,
+            identity: String::new(),
+            readable: true,
+        }
+    }
+
+    #[test]
+    fn a_column_expression_reads_as_the_generation_expression_only_when_the_column_is_generated() {
+        let table = events();
+        let attribute = total("(price * 2)");
+        let expression = parse_printed_expression("(price * 2)").expect("the expression parses");
+        assert_eq!(
+            table
+                .column_expression(&attribute, None)
+                .expect("the expression parses"),
+            Some(ColumnExpression::Default(expression.clone()))
+        );
+        assert_eq!(
+            table
+                .column_expression(&attribute, Some(GeneratedExpressionMode::Stored))
+                .expect("the expression parses"),
+            Some(ColumnExpression::Generated(
+                expression,
+                GeneratedExpressionMode::Stored
+            ))
+        );
+    }
+
+    #[test]
+    fn an_unparsable_column_expression_fails_the_load_naming_the_column() {
+        let error = events()
+            .column_expression(&total("(price *"), None)
+            .expect_err("the expression is cut short");
+        assert!(matches!(
+            &error,
+            TableMetadataError::UnparsableColumnExpression { schema, table, column, expression, .. }
+                if schema == "app" && table == "events" && column == "total" && expression == "(price *"
+        ));
+        assert!(error.to_string().starts_with(
+            "the expression `(price *` of column total of table app.events does not parse: "
+        ));
+    }
+
+    #[test]
+    fn every_documented_identity_letter_reads() {
+        let table = events();
+        for (letter, identity) in [
+            ("", None),
+            ("a", Some(IdentityGeneration::Always)),
+            ("d", Some(IdentityGeneration::ByDefault)),
+        ] {
+            assert_eq!(
+                table
+                    .identity_generation("total", letter)
+                    .expect("PostgreSQL documents the letter"),
+                identity
+            );
+        }
+    }
+
+    #[test]
+    fn an_undocumented_identity_letter_fails_the_load_naming_the_column() {
+        let error = events()
+            .identity_generation("total", "x")
+            .expect_err("PostgreSQL documents no `x` identity column mode");
+        assert!(matches!(
+            &error,
+            TableMetadataError::UnknownIdentityGeneration { schema, table, column, letter }
+                if schema == "app" && table == "events" && column == "total" && letter == "x"
+        ));
+        assert_eq!(
+            error.to_string(),
+            "column total of table app.events records the undocumented identity column mode `x`"
+        );
     }
 
     #[test]
