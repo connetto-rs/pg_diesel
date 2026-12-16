@@ -1086,12 +1086,14 @@ mod tests {
         let function = PgFunction::new(PgProc::fixture(1), "app".to_owned(), None);
         let error = parse_argument_defaults(&function, "1, )".to_owned())
             .expect_err("a closing parenthesis is no default");
-        match error {
-            PgDatabaseBuildError::UnparsableArgumentDefaults {
-                function, printed, ..
-            } => assert_eq!((function.as_str(), printed.as_str()), ("app.func", "1, )")),
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert!(
+            matches!(
+                &error,
+                PgDatabaseBuildError::UnparsableArgumentDefaults { function, printed, .. }
+                    if function == "app.func" && printed == "1, )"
+            ),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
