@@ -37,6 +37,7 @@ use crate::{
         PgSequenceEntry, PgTable, PgTableError, PgTableGrant, PgUserDefinedType, PgViewDefinition,
         RuleDefinitionError, TriggerDefinitionError, TriggerMetadata, UserDefinedTypeError,
         ViewDefinitionError, ViewFacts, catalog_identity::CatalogObjects,
+        parse_printed_expressions,
     },
     models::{
         LoadedTable, PgDbRoleSetting, PgMatview, PgProc, PgRole, PgView, RoleSettingError, Table,
@@ -314,6 +315,18 @@ pub enum PgDatabaseBuildError {
     #[error("Index definition: {0}")]
     /// An index on a materialized view could not be read from the catalogs.
     IndexDefinition(#[from] IndexDefinitionError),
+    #[error("The argument defaults `{printed}` of the function {function} do not parse: {source}")]
+    /// The defaults `pg_get_expr` prints for a function's arguments do not
+    /// parse.
+    UnparsableArgumentDefaults {
+        /// The schema-qualified name of the function.
+        function: String,
+        /// The defaults as `pg_get_expr` prints them.
+        printed: String,
+        /// The parser's complaint.
+        #[source]
+        source: sqlparser::parser::ParserError,
+    },
     #[error("The privilege {privilege} on {object} has no sqlparser action")]
     /// The catalog grants a privilege `sqlparser::ast::Action` cannot spell.
     UnrepresentablePrivilege {
@@ -565,6 +578,10 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             PgProc::load_bound_definitions(connection, function_filter)?
                 .into_iter()
                 .collect();
+        let mut argument_defaults: HashMap<u32, String> =
+            PgProc::load_argument_defaults(connection, function_filter)?
+                .into_iter()
+                .collect();
         let mut bound_dependencies = PgProc::load_bound_dependencies(connection, function_filter)?
             .into_iter()
             .fold(
@@ -604,9 +621,24 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 .to_owned();
             let language = cache.language(function.prolang).map(ToOwned::to_owned);
             let definition = bound_definitions.remove(&function.oid);
+            let defaults = argument_defaults.remove(&function.oid);
             let mut pg_function = PgFunction::new(function, schema, language);
             if let Some(definition) = definition {
                 pg_function = pg_function.with_bound_definition(definition);
+            }
+            if let Some(printed) = defaults {
+                let parsed = parse_printed_expressions(&printed).map_err(|source| {
+                    PgDatabaseBuildError::UnparsableArgumentDefaults {
+                        function: format!(
+                            "{}.{}",
+                            pg_function.schema(),
+                            pg_function.model().proname
+                        ),
+                        printed,
+                        source,
+                    }
+                })?;
+                pg_function = pg_function.with_argument_defaults(parsed);
             }
             loaded.push((Arc::new(pg_function), metadata));
         }

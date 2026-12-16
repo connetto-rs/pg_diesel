@@ -85,3 +85,19 @@ pub(crate) fn parse_printed_expression(
     parser.expect_token(&sqlparser::tokenizer::Token::EOF)?;
     Ok(expression)
 }
+
+/// Parses the whole of a comma-separated list of expressions `PostgreSQL`
+/// printed, such as `pg_get_expr` output for `pg_proc.proargdefaults`.
+///
+/// # Errors
+///
+/// Returns the parser's error when `printed` is no such list.
+pub(crate) fn parse_printed_expressions(
+    printed: &str,
+) -> Result<Vec<sqlparser::ast::Expr>, sqlparser::parser::ParserError> {
+    let mut parser = sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
+        .try_with_sql(printed)?;
+    let expressions = parser.parse_comma_separated(sqlparser::parser::Parser::parse_expr)?;
+    parser.expect_token(&sqlparser::tokenizer::Token::EOF)?;
+    Ok(expressions)
+}

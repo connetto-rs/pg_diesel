@@ -1,7 +1,7 @@
 -- Argument modes and defaults, one function per shape: a named argument
 -- beside an unnamed one, arguments none of which has a name, an `INOUT`
--- argument, a `VARIADIC` argument, and trailing input arguments carrying
--- defaults.
+-- argument, a `VARIADIC` argument, trailing input arguments carrying
+-- defaults, and a default after an `OUT` argument.
 DROP SCHEMA IF EXISTS app CASCADE;
 CREATE SCHEMA app;
 
@@ -34,3 +34,8 @@ CREATE FUNCTION app.all_defaults(first int DEFAULT 1, label text DEFAULT 'app')
     RETURNS int
     LANGUAGE plpgsql
     AS $$ BEGIN RETURN first; END; $$;
+
+CREATE FUNCTION app.default_after_out(a int, OUT total int, b int DEFAULT NULL, label text DEFAULT 'reader, writer')
+    RETURNS int
+    LANGUAGE sql
+    AS 'SELECT a';

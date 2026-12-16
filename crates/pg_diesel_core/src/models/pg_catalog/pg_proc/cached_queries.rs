@@ -100,6 +100,31 @@ pub(super) fn load_bound_definitions(
     query.load(conn)
 }
 
+/// Loads the defaults `pg_get_expr` prints for every function among
+/// `functions`, or every function when `None`, that declares any, beside the
+/// function's OID.
+///
+/// `proargdefaults` is a node tree, which `pg_get_expr` prints as one
+/// comma-separated list of the trailing input arguments' defaults.
+pub(super) fn load_argument_defaults(
+    conn: &mut PgConnection,
+    functions: Option<&[u32]>,
+) -> Result<Vec<(u32, String)>, diesel::result::Error> {
+    use crate::schema::pg_catalog::pg_proc::pg_proc;
+    let mut query = pg_proc::table
+        .filter(pg_proc::prokind.ne("p"))
+        .filter(pg_proc::proargdefaults.is_not_null())
+        .select((
+            pg_proc::oid,
+            cached_sql::<Text>("pg_get_expr(pg_proc.proargdefaults, 0)"),
+        ))
+        .into_boxed();
+    if let Some(functions) = functions {
+        query = query.filter(pg_proc::oid.eq_any(functions));
+    }
+    query.load(conn)
+}
+
 /// Loads the function each bound body among `functions`, or every bound
 /// body when `None`, reached, as `(function, reached)` OID pairs in the
 /// order `pg_depend` lists them.
