@@ -26,6 +26,7 @@ sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main
 sqlparser-expr-eval = { git = "https://github.com/connetto-rs/sqlparser-expr-eval", branch = "main" }
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 sqlparser = { version = "0.64", features = ["serde", "visitor"] }
+sqlparser-walk = { git = "https://github.com/connetto-rs/sqlparser-walk", branch = "main" }
 thiserror = "2.0.17"
 
 [package]
