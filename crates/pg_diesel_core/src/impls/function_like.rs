@@ -9,7 +9,8 @@ use sql_traits::{
     utils::{identifier_resolution::SearchPath, postgres_null_returning_arguments},
 };
 use sqlparser::ast::{
-    ArgMode, FunctionBehavior, FunctionCalledOnNull, FunctionDefinitionSetParam, FunctionSecurity,
+    ArgMode, Expr, FunctionBehavior, FunctionCalledOnNull, FunctionDefinitionSetParam,
+    FunctionSecurity,
 };
 
 use crate::{
@@ -142,6 +143,17 @@ impl FunctionLike for PgFunction {
     fn argument_default_count(&self) -> usize {
         let defaults = self.model().pronargdefaults.max(0);
         usize::try_from(defaults).unwrap_or_default()
+    }
+
+    fn argument_defaults(&self) -> impl Iterator<Item = Option<&Expr>> {
+        // `proargtypes` lists the input arguments, and the defaults belong to the trailing ones.
+        let defaults = self.trailing_argument_defaults();
+        let leading = self
+            .model()
+            .proargtypes
+            .len()
+            .saturating_sub(defaults.len());
+        std::iter::repeat_n(None, leading).chain(defaults.iter().map(Some))
     }
 
     fn return_type_name<'db>(&'db self, database: &'db Self::DB) -> Option<Cow<'db, str>> {

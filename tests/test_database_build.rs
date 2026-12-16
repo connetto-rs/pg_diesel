@@ -780,6 +780,71 @@ async fn function_row_estimate() {
     }
 }
 
+/// A function name, its argument types and the default each input argument
+/// prints.
+type DefaultsCase<'a> = (&'a str, &'a [&'a str], &'a [Option<&'a str>]);
+
+#[tokio::test]
+async fn function_argument_defaults() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "function_argument_defaults";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE FUNCTION public.f(a integer, OUT total integer, b integer DEFAULT NULL)
+                LANGUAGE sql AS 'SELECT a';
+            CREATE FUNCTION public.labelled(a integer DEFAULT 1, label text DEFAULT 'reader, writer')
+                RETURNS integer LANGUAGE sql AS 'SELECT a';
+            CREATE FUNCTION public.rows_from(x integer DEFAULT 2) RETURNS TABLE (y integer)
+                LANGUAGE sql AS 'SELECT x';
+            CREATE FUNCTION public.no_defaults(a integer) RETURNS integer
+                LANGUAGE sql AS 'SELECT a';
+            ",
+        )
+        .expect("the function fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("public")
+            .try_into()
+            .expect("the public schema loads");
+        let cases: [DefaultsCase<'_>; 4] = [
+            (
+                "f",
+                &["integer", "integer", "integer"],
+                &[None, Some("NULL::INTEGER")],
+            ),
+            (
+                "labelled",
+                &["integer", "text"],
+                &[Some("1"), Some("'reader, writer'::TEXT")],
+            ),
+            ("rows_from", &["integer"], &[Some("2")]),
+            ("no_defaults", &["integer"], &[None]),
+        ];
+        for (name, arguments, expected) in cases {
+            let function = function(&database, "public", name, arguments);
+            let defaults: Vec<Option<String>> = function
+                .argument_defaults()
+                .map(|default| default.map(ToString::to_string))
+                .collect();
+            assert_eq!(
+                defaults,
+                expected
+                    .iter()
+                    .map(|default| default.map(str::to_owned))
+                    .collect::<Vec<_>>(),
+                "public.{name} on PostgreSQL {major}"
+            );
+        }
+    }
+}
+
 /// The name, character length, precision and scale `declared` answers.
 fn type_facts(
     declared: &PgDataType,
