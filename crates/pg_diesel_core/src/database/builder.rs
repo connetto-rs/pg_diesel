@@ -172,6 +172,26 @@ fn bound_calls(
     Ok(pinned)
 }
 
+/// Returns the defaults of `function`'s trailing input arguments from
+/// `printed`, the list `pg_get_expr` prints for its `proargdefaults`.
+///
+/// # Errors
+///
+/// Returns [`PgDatabaseBuildError::UnparsableArgumentDefaults`] when
+/// `printed` is no comma-separated list of expressions.
+fn parse_argument_defaults(
+    function: &PgFunction,
+    printed: String,
+) -> Result<Vec<Expr>, PgDatabaseBuildError> {
+    parse_printed_expressions(&printed).map_err(|source| {
+        PgDatabaseBuildError::UnparsableArgumentDefaults {
+            function: format!("{}.{}", function.schema(), function.model().proname),
+            printed,
+            source,
+        }
+    })
+}
+
 /// The OID and the facts of each view and materialized view, by the schema
 /// and name `pg_class` records the relation under.
 type ViewFactsByName = HashMap<(String, String), (u32, ViewFacts)>;
@@ -627,17 +647,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 pg_function = pg_function.with_bound_definition(definition);
             }
             if let Some(printed) = defaults {
-                let parsed = parse_printed_expressions(&printed).map_err(|source| {
-                    PgDatabaseBuildError::UnparsableArgumentDefaults {
-                        function: format!(
-                            "{}.{}",
-                            pg_function.schema(),
-                            pg_function.model().proname
-                        ),
-                        printed,
-                        source,
-                    }
-                })?;
+                let parsed = parse_argument_defaults(&pg_function, printed)?;
                 pg_function = pg_function.with_argument_defaults(parsed);
             }
             loaded.push((Arc::new(pg_function), metadata));
@@ -1070,6 +1080,19 @@ mod tests {
     /// The builder under test. Its configuration methods hold for any
     /// version catalog, so the unit type stands in for one.
     type Builder<'conn> = PgDieselDatabaseBuilder<'conn, ()>;
+
+    #[test]
+    fn unparsable_argument_defaults_name_the_function_and_the_print() {
+        let function = PgFunction::new(PgProc::fixture(1), "app".to_owned(), None);
+        let error = parse_argument_defaults(&function, "1, )".to_owned())
+            .expect_err("a closing parenthesis is no default");
+        match error {
+            PgDatabaseBuildError::UnparsableArgumentDefaults {
+                function, printed, ..
+            } => assert_eq!((function.as_str(), printed.as_str()), ("app.func", "1, )")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
 
     #[test]
     fn test_denylist_type() {
