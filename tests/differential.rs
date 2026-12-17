@@ -295,7 +295,7 @@ fn compare_document(port: u16, database: &str, ddl: &str, server_major: u32) -> 
     // creates.
     let source = match ParseOptions::default()
         .with_session_role(SUPERUSER)
-        .parse::<PostgreSqlDialect>(ddl)
+        .parse(&PostgreSqlDialect {}, ddl)
     {
         Ok(source) => {
             if let Some(gap) = parser_gap(ddl) {

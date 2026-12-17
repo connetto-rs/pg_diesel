@@ -461,10 +461,13 @@ mod tests {
             ("bloom", "text"),
             ("hnsw", "text"),
         ] {
-            let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-                "CREATE TABLE docs (body {key_type});
+            let database = ParserDB::parse(
+                &PostgreSqlDialect {},
+                &format!(
+                    "CREATE TABLE docs (body {key_type});
                  CREATE INDEX probe ON docs USING {method} (body);"
-            ))
+                ),
+            )
             .expect("the schema parses");
             let index = database
                 .indexes()
@@ -508,10 +511,13 @@ mod tests {
                  INCLUDE (body) WHERE a > 0",
             ),
         ] {
-            let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-                "CREATE TABLE docs (a int, title text, body text);
+            let database = ParserDB::parse(
+                &PostgreSqlDialect {},
+                &format!(
+                    "CREATE TABLE docs (a int, title text, body text);
                  CREATE INDEX probe ON docs {written};"
-            ))
+                ),
+            )
             .expect("the schema parses");
             let parsed = database
                 .indexes()
