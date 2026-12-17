@@ -24,8 +24,9 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     Action, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    ObjectNamePart, Value, ValueWithSpan, visit_expressions,
+    ObjectNamePart, Value, ValueWithSpan,
 };
+use sqlparser_walk::walk_expressions;
 
 use crate::cached_sql::cached_sql;
 use crate::{
@@ -396,7 +397,7 @@ impl PgSequenceEntry {
     pub(crate) fn drawn_by(default: Option<&Expr>, sequences: &[Arc<Self>]) -> Vec<Arc<Self>> {
         let mut drawn: Vec<Arc<Self>> = Vec::new();
         if let Some(default) = default {
-            let _ = visit_expressions(default, |expression| {
+            let _ = walk_expressions(default, |expression| {
                 if let Some(regclass) = Self::nextval_constant(expression)
                     && let Some(sequence) = sequences
                         .iter()

@@ -16,6 +16,7 @@ sql-traits = { workspace = true }
 sqlparser-expr-eval = { workspace = true }
 sql-values = { workspace = true }
 sqlparser = { workspace = true }
+sqlparser-walk = { workspace = true }
 thiserror = { workspace = true }
 
 [features]
