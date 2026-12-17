@@ -780,6 +780,71 @@ async fn function_row_estimate() {
     }
 }
 
+/// A function name, its argument types and the default each input argument
+/// prints.
+type DefaultsCase<'a> = (&'a str, &'a [&'a str], &'a [Option<&'a str>]);
+
+#[tokio::test]
+async fn function_argument_defaults() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "function_argument_defaults";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE FUNCTION public.f(a integer, OUT total integer, b integer DEFAULT NULL)
+                LANGUAGE sql AS 'SELECT a';
+            CREATE FUNCTION public.labelled(a integer DEFAULT 1, label text DEFAULT 'reader, writer')
+                RETURNS integer LANGUAGE sql AS 'SELECT a';
+            CREATE FUNCTION public.rows_from(x integer DEFAULT 2) RETURNS TABLE (y integer)
+                LANGUAGE sql AS 'SELECT x';
+            CREATE FUNCTION public.no_defaults(a integer) RETURNS integer
+                LANGUAGE sql AS 'SELECT a';
+            ",
+        )
+        .expect("the function fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("public")
+            .try_into()
+            .expect("the public schema loads");
+        let cases: [DefaultsCase<'_>; 4] = [
+            (
+                "f",
+                &["integer", "integer", "integer"],
+                &[None, Some("NULL::INTEGER")],
+            ),
+            (
+                "labelled",
+                &["integer", "text"],
+                &[Some("1"), Some("'reader, writer'::TEXT")],
+            ),
+            ("rows_from", &["integer"], &[Some("2")]),
+            ("no_defaults", &["integer"], &[None]),
+        ];
+        for (name, arguments, expected) in cases {
+            let function = function(&database, "public", name, arguments);
+            let defaults: Vec<Option<String>> = function
+                .argument_defaults()
+                .map(|default| default.map(ToString::to_string))
+                .collect();
+            assert_eq!(
+                defaults,
+                expected
+                    .iter()
+                    .map(|default| default.map(str::to_owned))
+                    .collect::<Vec<_>>(),
+                "public.{name} on PostgreSQL {major}"
+            );
+        }
+    }
+}
+
 /// The name, character length, precision and scale `declared` answers.
 fn type_facts(
     declared: &PgDataType,
@@ -1518,6 +1583,21 @@ async fn stored_names_keep_their_case() {
             .map(ToString::to_string)
             .collect();
         assert_eq!(column_grantees, ["\"Admin\""], "PostgreSQL {major}");
+        assert_eq!(
+            memos.grants(&database).expect("in database").count(),
+            1,
+            "PostgreSQL {major}"
+        );
+        let column_grant = database
+            .column_grants()
+            .next()
+            .expect("the column grant is read");
+        assert!(
+            column_grant
+                .table(&database)
+                .is_some_and(|granted| std::ptr::eq(granted, memos)),
+            "PostgreSQL {major}"
+        );
 
         let trigger = memos
             .triggers(&database)
@@ -2353,6 +2433,8 @@ async fn test_database_build() {
         // A catalog name is reported quoted, the spelling that resolves back.
         assert_eq!(targets, vec![r#""app"."children""#.to_string()]);
         assert_eq!(grant.relations(&database).count(), 1);
+        let granted_tables: Vec<&str> = grant.tables(&database).map(PgTable::name).collect();
+        assert_eq!(granted_tables, vec!["children"]);
         assert!(!grant.applies_to_public());
 
         // A column grant names the relation and resolves to the granted column.
@@ -2768,6 +2850,7 @@ async fn test_database_build() {
             view_grant.relation(&database),
             Some(Relation::View(_))
         ));
+        assert!(view_grant.table(&database).is_none(), "a view is no table");
         let materialized_grant = database
             .column_grants()
             .find(|grant| grant.relation_name() == "parent_ids")
@@ -2805,6 +2888,11 @@ async fn test_database_build() {
                 .expect("the grant reaches a relation"),
             Relation::Sequence(_)
         ));
+        assert_eq!(
+            sequence_grant.tables(&database).count(),
+            0,
+            "a sequence is no table"
+        );
         let all = database
             .table_grants()
             .find(|grant| {

@@ -198,7 +198,8 @@ fn assert_stored_bindings(database: &PgDieselDatabase) {
         )
         .expect("lookup")
         .expect("table");
-    let reference = sql_traits::structs::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+    let reference = sql_traits::structs::ParserDB::parse(
+        &sqlparser::dialect::PostgreSqlDialect {},
         "CREATE TABLE membership_binding (value integer CHECK (value = ANY(ARRAY[1, 2])) CHECK (value > 3));",
     ).expect("reference catalog");
     let reference_table = reference

@@ -12,7 +12,7 @@ use diesel::{
 };
 use pg_diesel::{
     schema::pg_catalog::{
-        pg_attrdef::pg_attrdef, pg_policy::pg_policy, pg_rewrite::pg_rewrite,
+        pg_attrdef::pg_attrdef, pg_policy::pg_policy, pg_proc::pg_proc, pg_rewrite::pg_rewrite,
         pg_trigger::pg_trigger,
     },
     sqlparser::ast::{CreateRule, CreateTrigger, Expr, Query},
@@ -188,6 +188,42 @@ impl StoredForm for ThroughPostgres<'_> {
         }
         .map_err(|error| refused(error.to_string()))?
         .ok_or_else(|| refused("PostgreSQL printed nothing".to_owned()))?;
+        parse_expression(&printed)
+    }
+
+    fn argument_default(
+        &mut self,
+        argument_type: &str,
+        written: &str,
+    ) -> Result<Expr, StoredFormError> {
+        self.counter += 1;
+        let function = format!("pgdiff_defaults_{}", self.counter);
+        let refused = |message: String| StoredFormError::Refused {
+            table: String::new(),
+            slot: "argument default".to_owned(),
+            sql: written.to_owned(),
+            message,
+        };
+        let printed = self
+            .scratch(
+                &format!(
+                    "CREATE FUNCTION pg_temp.{function}({argument_type} DEFAULT {written}) \
+                     RETURNS void LANGUAGE plpgsql AS $$BEGIN END$$;"
+                ),
+                |connection| {
+                    pg_proc::table
+                        .filter(pg_proc::proname.eq(&function))
+                        .filter(
+                            pg_proc::pronamespace
+                                .nullable()
+                                .eq(sql::<Nullable<Oid>>("pg_my_temp_schema()")),
+                        )
+                        .select(sql::<Nullable<Text>>("pg_get_expr(proargdefaults, 0)"))
+                        .first(connection)
+                },
+            )
+            .map_err(|error| refused(error.to_string()))?
+            .ok_or_else(|| refused("PostgreSQL printed nothing".to_owned()))?;
         parse_expression(&printed)
     }
 

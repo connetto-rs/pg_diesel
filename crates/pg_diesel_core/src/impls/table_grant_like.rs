@@ -1,10 +1,9 @@
 //! Implementation of `TableGrantLike` trait for `PgTableGrant`.
 
 use sql_traits::{
-    structs::TargetName,
+    structs::{IdentifierCase, TargetName},
     traits::{
-        DatabaseLike, GrantLike, Metadata, Relation, SequenceLike, TableGrantLike, TableLike,
-        ViewLike, grant::GrantTarget,
+        DatabaseLike, GrantLike, Metadata, Relation, TableGrantLike, TableLike, grant::GrantTarget,
     },
 };
 use sqlparser::ast::{Action, Grantee, GranteesType};
@@ -26,6 +25,59 @@ fn names_relation(
     relation_schema == Some(schema) && name == Some(relation_name)
 }
 
+/// Returns the stored `name` of `schema` as a target, both parts quoted so
+/// that folding cannot rename them.
+fn stored_target<'a>(schema: &'a str, name: &'a str) -> TargetName<'a> {
+    TargetName::new(name, true).with_schema(schema, true)
+}
+
+/// Returns the relation `database` holds under the stored `schema` and
+/// `name`, found through the name index of each relation kind.
+///
+/// `pg_class` admits one relation per schema and name across every kind, so
+/// no lookup of the qualified stored name is ambiguous.
+pub(crate) fn stored_relation<'db>(
+    database: &'db PgDieselDatabase,
+    schema: &str,
+    name: &str,
+) -> Option<Relation<'db, PgDieselDatabase>> {
+    let case = IdentifierCase::AsWritten;
+    let target = || stored_target(schema, name);
+    database
+        .table_by_target(target(), case)
+        .ok()
+        .flatten()
+        .map(Relation::Table)
+        .or_else(|| {
+            database
+                .foreign_table_by_target(target(), case)
+                .ok()
+                .flatten()
+                .map(Relation::ForeignTable)
+        })
+        .or_else(|| {
+            database
+                .view_by_target(target(), case)
+                .ok()
+                .flatten()
+                .map(Relation::View)
+        })
+        .or_else(|| {
+            database
+                .materialized_view_by_target(target(), case)
+                .ok()
+                .flatten()
+                .map(Relation::MaterializedView)
+        })
+        .or_else(|| {
+            database
+                .sequence_by_target(target(), case)
+                .ok()
+                .flatten()
+                .map(Relation::Sequence)
+        })
+}
+
 /// Returns the grant target of a privilege `aclexplode` read from one
 /// relation, the relation `name` of `schema`, or from `schema` itself when
 /// `name` is `None`.
@@ -38,9 +90,7 @@ pub(crate) fn relation_target<'a>(
 ) -> GrantTarget<std::option::IntoIter<TargetName<'a>>> {
     match name {
         None => GrantTarget::Schemas(Some(TargetName::new(schema, true)).into_iter()),
-        Some(name) => GrantTarget::Tables(
-            Some(TargetName::new(name, true).with_schema(schema, true)).into_iter(),
-        ),
+        Some(name) => GrantTarget::Tables(Some(stored_target(schema, name)).into_iter()),
     }
 }
 
@@ -91,58 +141,20 @@ impl TableGrantLike for PgTableGrant {
         &'a self,
         database: &'a Self::DB,
     ) -> impl Iterator<Item = &'a <Self::DB as DatabaseLike>::Table> {
-        database.tables().filter(move |table| {
-            names_relation(
-                self.schema_name(),
-                self.relation_name(),
-                table.table_schema(),
-                table.table_name(),
-            )
-        })
+        self.relations(database)
+            .filter_map(|relation| match relation {
+                Relation::Table(table) => Some(table),
+                _ => None,
+            })
     }
 
     fn relations<'a>(
         &'a self,
         database: &'a Self::DB,
     ) -> impl Iterator<Item = Relation<'a, Self::DB>> {
-        let names = move |relation_schema: Option<&str>, relation_name: &str| {
-            names_relation(
-                self.schema_name(),
-                self.relation_name(),
-                relation_schema,
-                relation_name,
-            )
-        };
-        database
-            .tables()
-            .filter(move |table| names(table.table_schema(), table.table_name()))
-            .map(Relation::Table)
-            .chain(
-                database
-                    .foreign_tables()
-                    .filter(move |table| names(table.table_schema(), table.table_name()))
-                    .map(Relation::ForeignTable),
-            )
-            .chain(
-                database
-                    .views()
-                    .filter(move |view| names(view.view_schema(), view.view_name()))
-                    .map(Relation::View),
-            )
-            .chain(
-                database
-                    .materialized_views()
-                    .filter(move |view| names(view.view_schema(), view.view_name()))
-                    .map(Relation::MaterializedView),
-            )
-            .chain(
-                database
-                    .sequences()
-                    .filter(move |sequence| {
-                        names(sequence.sequence_schema(), sequence.sequence_name())
-                    })
-                    .map(Relation::Sequence),
-            )
+        self.relation_name()
+            .and_then(|name| stored_relation(database, self.schema_name(), name))
+            .into_iter()
     }
 
     fn applies_to_table(

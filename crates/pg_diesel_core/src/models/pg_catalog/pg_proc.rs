@@ -112,6 +112,20 @@ impl PgProc {
         cached_queries::load_bound_definitions(conn, functions)
     }
 
+    /// Loads the defaults `pg_get_expr` prints for every function among
+    /// `functions`, every function when `None`, that declares any, beside
+    /// its OID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `diesel::result::Error` if the query fails.
+    pub fn load_argument_defaults(
+        conn: &mut PgConnection,
+        functions: Option<&[u32]>,
+    ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
+        cached_queries::load_argument_defaults(conn, functions)
+    }
+
     /// Loads `(function, reached)` OID pairs, one per function a bound body
     /// among `functions`, every one when `None`, reached.
     ///

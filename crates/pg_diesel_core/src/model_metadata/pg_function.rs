@@ -27,6 +27,8 @@ pub struct PgFunction {
     /// `PostgreSQL` bound at creation, a `RETURN` expression or a
     /// `BEGIN ATOMIC` block.
     bound_definition: Option<String>,
+    /// The defaults of the trailing input arguments, from `proargdefaults`.
+    argument_defaults: Vec<Expr>,
 }
 
 /// The settings `PostgreSQL` flags `GUC_LIST_QUOTE`, whose `proconfig` value
@@ -100,7 +102,23 @@ impl PgFunction {
             language,
             configuration,
             bound_definition: None,
+            argument_defaults: Vec::new(),
         }
+    }
+
+    /// Attaches the defaults of the trailing input arguments, as
+    /// `pg_get_expr` prints `proargdefaults`.
+    #[must_use]
+    pub fn with_argument_defaults(mut self, defaults: Vec<Expr>) -> Self {
+        self.argument_defaults = defaults;
+        self
+    }
+
+    /// Returns the defaults of the trailing input arguments, one per
+    /// argument `pronargdefaults` counts.
+    #[must_use]
+    pub(crate) fn trailing_argument_defaults(&self) -> &[Expr] {
+        &self.argument_defaults
     }
 
     /// Attaches the definition `pg_get_functiondef` prints for a body

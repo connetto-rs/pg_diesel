@@ -45,7 +45,7 @@ use pg_diesel::{
     },
     sqlparser::{
         ast::{
-            Action, CreateRule, CreateTrigger, Expr, Function, FunctionDefinitionSetParam,
+            Action, ArgMode, CreateRule, CreateTrigger, Expr, Function, FunctionDefinitionSetParam,
             FunctionSetValue, Grantee, GranteeName, Ident, IndexType, ObjectName, ObjectNamePart,
             OrderByOptions, Owner, Query, Statement, TriggerEvent, Value as SqlValue, Visit,
             Visitor, visit_expressions, visit_expressions_mut,
@@ -145,6 +145,19 @@ pub trait StoredForm {
         slot: Slot<'_>,
         written: &str,
         bound: &str,
+    ) -> Result<Expr, StoredFormError>;
+
+    /// Returns the default `written` for an input argument of type
+    /// `argument_type` as `PostgreSQL` prints it back.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoredFormError`] when `PostgreSQL` refuses the default
+    /// or its print does not parse.
+    fn argument_default(
+        &mut self,
+        argument_type: &str,
+        written: &str,
     ) -> Result<Expr, StoredFormError>;
 
     /// Returns the view query `sql` as `PostgreSQL` stores it.
@@ -259,6 +272,14 @@ impl StoredForm for AlreadyStored {
         _slot: Slot<'_>,
         written: &str,
         _bound: &str,
+    ) -> Result<Expr, StoredFormError> {
+        parse_expression(written)
+    }
+
+    fn argument_default(
+        &mut self,
+        _argument_type: &str,
+        written: &str,
     ) -> Result<Expr, StoredFormError> {
         parse_expression(written)
     }
@@ -2012,6 +2033,41 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
         Ok(())
     }
 
+    /// Records how many input arguments of `function` have a default, and
+    /// each such default by its `$n` position, in the form `PostgreSQL`
+    /// stores.
+    fn argument_defaults(
+        &mut self,
+        subject: &str,
+        function: &DB::Function,
+    ) -> Result<(), DescribeError> {
+        self.text(
+            format!("{subject} / argument defaults"),
+            function.argument_default_count().to_string(),
+        );
+        let input_types: Vec<Cow<'_, str>> = function
+            .argument_modes()
+            .zip(function.argument_type_names(self.database))
+            .filter(|(mode, _)| !matches!(mode, ArgMode::Out))
+            .map(|(_, argument_type)| argument_type)
+            .collect();
+        for (position, (default, argument_type)) in
+            function.argument_defaults().zip(&input_types).enumerate()
+        {
+            let Some(default) = default else {
+                continue;
+            };
+            let stored = self
+                .stored
+                .argument_default(argument_type, &default.to_string())?;
+            self.facts.insert(
+                format!("{subject} / argument default ${}", position + 1),
+                Value::Expr(Box::new(stored)),
+            );
+        }
+        Ok(())
+    }
+
     /// Records the functions in scope, keyed by name and argument types.
     fn functions(&mut self) -> Result<(), DescribeError> {
         let database = self.database;
@@ -2055,10 +2111,7 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                         .collect::<Vec<_>>()
                 ),
             );
-            self.text(
-                format!("{subject} / argument defaults"),
-                function.argument_default_count().to_string(),
-            );
+            self.argument_defaults(&subject, function)?;
             self.text(
                 format!("{subject} / kind"),
                 format!("{:?}", function.kind(database)?),

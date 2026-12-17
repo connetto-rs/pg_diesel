@@ -37,6 +37,7 @@ use crate::{
         PgSequenceEntry, PgTable, PgTableError, PgTableGrant, PgUserDefinedType, PgViewDefinition,
         RuleDefinitionError, TriggerDefinitionError, TriggerMetadata, UserDefinedTypeError,
         ViewDefinitionError, ViewFacts, catalog_identity::CatalogObjects,
+        parse_printed_expressions,
     },
     models::{
         LoadedTable, PgDbRoleSetting, PgMatview, PgProc, PgRole, PgView, RoleSettingError, Table,
@@ -169,6 +170,26 @@ fn bound_calls(
         }
     }
     Ok(pinned)
+}
+
+/// Returns the defaults of `function`'s trailing input arguments from
+/// `printed`, the list `pg_get_expr` prints for its `proargdefaults`.
+///
+/// # Errors
+///
+/// Returns [`PgDatabaseBuildError::UnparsableArgumentDefaults`] when
+/// `printed` is no comma-separated list of expressions.
+fn parse_argument_defaults(
+    function: &PgFunction,
+    printed: String,
+) -> Result<Vec<Expr>, PgDatabaseBuildError> {
+    parse_printed_expressions(&printed).map_err(|source| {
+        PgDatabaseBuildError::UnparsableArgumentDefaults {
+            function: format!("{}.{}", function.schema(), function.model().proname),
+            printed,
+            source,
+        }
+    })
 }
 
 /// The OID and the facts of each view and materialized view, by the schema
@@ -314,6 +335,18 @@ pub enum PgDatabaseBuildError {
     #[error("Index definition: {0}")]
     /// An index on a materialized view could not be read from the catalogs.
     IndexDefinition(#[from] IndexDefinitionError),
+    #[error("The argument defaults `{printed}` of the function {function} do not parse: {source}")]
+    /// The defaults `pg_get_expr` prints for a function's arguments do not
+    /// parse.
+    UnparsableArgumentDefaults {
+        /// The schema-qualified name of the function.
+        function: String,
+        /// The defaults as `pg_get_expr` prints them.
+        printed: String,
+        /// The parser's complaint.
+        #[source]
+        source: sqlparser::parser::ParserError,
+    },
     #[error("The privilege {privilege} on {object} has no sqlparser action")]
     /// The catalog grants a privilege `sqlparser::ast::Action` cannot spell.
     UnrepresentablePrivilege {
@@ -565,6 +598,10 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             PgProc::load_bound_definitions(connection, function_filter)?
                 .into_iter()
                 .collect();
+        let mut argument_defaults: HashMap<u32, String> =
+            PgProc::load_argument_defaults(connection, function_filter)?
+                .into_iter()
+                .collect();
         let mut bound_dependencies = PgProc::load_bound_dependencies(connection, function_filter)?
             .into_iter()
             .fold(
@@ -604,9 +641,14 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 .to_owned();
             let language = cache.language(function.prolang).map(ToOwned::to_owned);
             let definition = bound_definitions.remove(&function.oid);
+            let defaults = argument_defaults.remove(&function.oid);
             let mut pg_function = PgFunction::new(function, schema, language);
             if let Some(definition) = definition {
                 pg_function = pg_function.with_bound_definition(definition);
+            }
+            if let Some(printed) = defaults {
+                let parsed = parse_argument_defaults(&pg_function, printed)?;
+                pg_function = pg_function.with_argument_defaults(parsed);
             }
             loaded.push((Arc::new(pg_function), metadata));
         }
@@ -675,15 +717,9 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             (left.schema(), left.name()).cmp(&(right.schema(), right.name()))
         });
 
-        let mut tables_by_schema_name: HashMap<(String, String), Arc<PgTable>> = HashMap::new();
         let mut policies_by_role: HashMap<String, Vec<Arc<PgPolicy>>> = HashMap::new();
 
         for table in tables {
-            tables_by_schema_name.insert(
-                (table.schema().to_string(), table.name().to_string()),
-                Arc::clone(&table),
-            );
-
             let LoadedTable {
                 metadata: table_metadata,
                 foreign_keys,
@@ -1005,9 +1041,6 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                     privilege: row.privilege_type.clone(),
                 }
             })?;
-            let table = tables_by_schema_name
-                .get(&(row.table_schema.clone(), row.table_name.clone()))
-                .cloned();
             let grant = PgColumnGrant::new(
                 row.grantor,
                 row.grantee.as_deref(),
@@ -1017,7 +1050,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 action,
                 row.is_grantable,
             );
-            generic_builder = generic_builder.add_column_grant(Arc::new(grant), table);
+            generic_builder = generic_builder.add_column_grant(Arc::new(grant), ());
         }
 
         Ok(generic_builder
@@ -1038,6 +1071,21 @@ mod tests {
     /// The builder under test. Its configuration methods hold for any
     /// version catalog, so the unit type stands in for one.
     type Builder<'conn> = PgDieselDatabaseBuilder<'conn, ()>;
+
+    #[test]
+    fn unparsable_argument_defaults_name_the_function_and_the_print() {
+        let function = PgFunction::new(PgProc::fixture(1), "app".to_owned(), None);
+        let error = parse_argument_defaults(&function, "1, )".to_owned())
+            .expect_err("a closing parenthesis is no default");
+        assert!(
+            matches!(
+                &error,
+                PgDatabaseBuildError::UnparsableArgumentDefaults { function, printed, .. }
+                    if function == "app.func" && printed == "1, )"
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
 
     #[test]
     fn test_denylist_type() {
