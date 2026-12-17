@@ -1,7 +1,7 @@
 //! The `PostgreSQL` dialect the introspected catalogs speak.
 
-use sql_traits::traits::{ColumnLike, DataTypeLike, DialectLike, TypeMatch};
-use sqlparser::dialect::{Dialect, PostgreSqlDialect};
+use sql_traits::traits::{ColumnLike, DataTypeLike, DialectLike, ParserDialect, TypeMatch};
+use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::{PgDieselDatabase, model_metadata::PgColumn};
 
@@ -37,7 +37,7 @@ impl DialectLike for PostgresDialect {
         Self::declares(database, column, "UUID")
     }
 
-    fn sqlparser_dialect(&self) -> &dyn Dialect {
+    fn sqlparser_dialect(&self) -> &dyn ParserDialect<Self::DB> {
         &PostgreSqlDialect {}
     }
 }

@@ -421,7 +421,7 @@ async fn selected_operators_and_coercions_match_the_server_and_parser() {
         let live = load(&mut connection);
         let parsed = ParseOptions::default()
             .with_postgres_catalog(catalog())
-            .parse::<PostgreSqlDialect>(SHARED_DDL)
+            .parse(&PostgreSqlDialect {}, SHARED_DDL)
             .unwrap();
         let catalog = Catalog::load(&mut connection, &live);
         for case in concrete_cases().into_iter().chain(polymorphic_cases()) {
@@ -487,7 +487,7 @@ async fn refused_operators_match_server_errors_and_parser_candidates() {
         let live = load(&mut connection);
         let parsed = ParseOptions::default()
             .with_postgres_catalog(catalog())
-            .parse::<PostgreSqlDialect>(SHARED_DDL)
+            .parse(&PostgreSqlDialect {}, SHARED_DDL)
             .unwrap();
         let cases = [
             (
@@ -556,7 +556,7 @@ async fn operator_search_path_and_qualification_match_the_server() {
             let live = load(&mut connection);
             let parsed = ParseOptions::default()
                 .with_postgres_catalog(catalog())
-                .parse::<PostgreSqlDialect>(&format!("{SHARED_DDL}\n{setting}"))
+                .parse(&PostgreSqlDialect {}, &format!("{SHARED_DDL}\n{setting}"))
                 .unwrap();
             let catalog = Catalog::load(&mut connection, &live);
             for operator in [
@@ -618,7 +618,7 @@ async fn unsupported_facts_stay_undetermined_for_valid_server_expressions() {
         let live = load(&mut connection);
         let parsed = ParseOptions::default()
             .with_postgres_catalog(catalog())
-            .parse::<PostgreSqlDialect>(SHARED_DDL)
+            .parse(&PostgreSqlDialect {}, SHARED_DDL)
             .unwrap();
         let cases = [
             Case {
@@ -689,7 +689,7 @@ async fn non_enum_operand_cannot_select_an_anyenum_operator() {
         let live = load(&mut connection);
         let parsed = ParseOptions::default()
             .with_postgres_catalog(catalog())
-            .parse::<PostgreSqlDialect>(SHARED_DDL)
+            .parse(&PostgreSqlDialect {}, SHARED_DDL)
             .unwrap();
         for (name, right) in [
             ("integer", pg("i", "int4")),
