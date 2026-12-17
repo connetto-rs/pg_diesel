@@ -1583,6 +1583,21 @@ async fn stored_names_keep_their_case() {
             .map(ToString::to_string)
             .collect();
         assert_eq!(column_grantees, ["\"Admin\""], "PostgreSQL {major}");
+        assert_eq!(
+            memos.grants(&database).expect("in database").count(),
+            1,
+            "PostgreSQL {major}"
+        );
+        let column_grant = database
+            .column_grants()
+            .next()
+            .expect("the column grant is read");
+        assert!(
+            column_grant
+                .table(&database)
+                .is_some_and(|granted| std::ptr::eq(granted, memos)),
+            "PostgreSQL {major}"
+        );
 
         let trigger = memos
             .triggers(&database)

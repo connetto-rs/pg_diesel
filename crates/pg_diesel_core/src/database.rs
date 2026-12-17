@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use sql_traits::structs::{GenericDB, SchemaProfile};
+use sql_traits::structs::{GenericDB, SchemaProfile, generic_db::OwnedObject};
 
 use crate::dialect::PostgresDialect;
 use crate::model_metadata::{
@@ -123,6 +123,24 @@ impl SchemaProfile for PgDieselProfile {
 
     fn is_foreign_table(metadata: &TableMetadata) -> bool {
         metadata.foreign_source().is_some()
+    }
+
+    fn owner_names(object: OwnedObject<'_, Self>, sink: &mut dyn FnMut(&str)) {
+        match object {
+            OwnedObject::TableGrant(grant) => {
+                if let Some(name) = grant.relation_name() {
+                    sink(name);
+                }
+            }
+            OwnedObject::ColumnGrant(grant) => sink(grant.relation_name()),
+            OwnedObject::Column(_)
+            | OwnedObject::Index(_)
+            | OwnedObject::MaterializedViewIndex(_)
+            | OwnedObject::UniqueIndex(_)
+            | OwnedObject::ExclusionIndex(_)
+            | OwnedObject::ForeignKey(_)
+            | OwnedObject::CheckConstraint(_) => {}
+        }
     }
 }
 

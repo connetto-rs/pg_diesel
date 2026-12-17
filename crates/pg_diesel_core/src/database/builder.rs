@@ -717,15 +717,9 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
             (left.schema(), left.name()).cmp(&(right.schema(), right.name()))
         });
 
-        let mut tables_by_schema_name: HashMap<(String, String), Arc<PgTable>> = HashMap::new();
         let mut policies_by_role: HashMap<String, Vec<Arc<PgPolicy>>> = HashMap::new();
 
         for table in tables {
-            tables_by_schema_name.insert(
-                (table.schema().to_string(), table.name().to_string()),
-                Arc::clone(&table),
-            );
-
             let LoadedTable {
                 metadata: table_metadata,
                 foreign_keys,
@@ -1047,9 +1041,6 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                     privilege: row.privilege_type.clone(),
                 }
             })?;
-            let table = tables_by_schema_name
-                .get(&(row.table_schema.clone(), row.table_name.clone()))
-                .cloned();
             let grant = PgColumnGrant::new(
                 row.grantor,
                 row.grantee.as_deref(),
@@ -1059,7 +1050,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 action,
                 row.is_grantable,
             );
-            generic_builder = generic_builder.add_column_grant(Arc::new(grant), table);
+            generic_builder = generic_builder.add_column_grant(Arc::new(grant), ());
         }
 
         Ok(generic_builder
