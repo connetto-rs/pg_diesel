@@ -1583,6 +1583,21 @@ async fn stored_names_keep_their_case() {
             .map(ToString::to_string)
             .collect();
         assert_eq!(column_grantees, ["\"Admin\""], "PostgreSQL {major}");
+        assert_eq!(
+            memos.grants(&database).expect("in database").count(),
+            1,
+            "PostgreSQL {major}"
+        );
+        let column_grant = database
+            .column_grants()
+            .next()
+            .expect("the column grant is read");
+        assert!(
+            column_grant
+                .table(&database)
+                .is_some_and(|granted| std::ptr::eq(granted, memos)),
+            "PostgreSQL {major}"
+        );
 
         let trigger = memos
             .triggers(&database)
@@ -2418,6 +2433,8 @@ async fn test_database_build() {
         // A catalog name is reported quoted, the spelling that resolves back.
         assert_eq!(targets, vec![r#""app"."children""#.to_string()]);
         assert_eq!(grant.relations(&database).count(), 1);
+        let granted_tables: Vec<&str> = grant.tables(&database).map(PgTable::name).collect();
+        assert_eq!(granted_tables, vec!["children"]);
         assert!(!grant.applies_to_public());
 
         // A column grant names the relation and resolves to the granted column.
@@ -2833,6 +2850,7 @@ async fn test_database_build() {
             view_grant.relation(&database),
             Some(Relation::View(_))
         ));
+        assert!(view_grant.table(&database).is_none(), "a view is no table");
         let materialized_grant = database
             .column_grants()
             .find(|grant| grant.relation_name() == "parent_ids")
@@ -2870,6 +2888,11 @@ async fn test_database_build() {
                 .expect("the grant reaches a relation"),
             Relation::Sequence(_)
         ));
+        assert_eq!(
+            sequence_grant.tables(&database).count(),
+            0,
+            "a sequence is no table"
+        );
         let all = database
             .table_grants()
             .find(|grant| {

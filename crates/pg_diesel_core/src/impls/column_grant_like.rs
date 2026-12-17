@@ -1,26 +1,23 @@
 //! Implementation of `ColumnGrantLike` trait for `PgColumnGrant`.
 
-use std::sync::Arc;
-
 use sql_traits::{
     errors::LookupError,
     structs::TargetName,
     traits::{
         ColumnGrantLike, ColumnLike, DatabaseLike, GrantLike, Metadata, Relation, TableLike,
-        ViewLike, grant::GrantTarget,
+        grant::GrantTarget,
     },
 };
 use sqlparser::ast::{Action, Grantee, GranteesType};
 
 use crate::{
     PgDieselDatabase,
-    impls::table_grant_like::relation_target,
-    model_metadata::{PgColumnGrant, PgTable},
+    impls::table_grant_like::{relation_target, stored_relation},
+    model_metadata::PgColumnGrant,
 };
 
 impl Metadata for PgColumnGrant {
-    /// The table the column belongs to, `None` for a view's column.
-    type Meta = Option<Arc<PgTable>>;
+    type Meta = ();
 }
 
 impl GrantLike for PgColumnGrant {
@@ -85,36 +82,13 @@ impl ColumnGrantLike for PgColumnGrant {
         &'a self,
         database: &'a Self::DB,
     ) -> Option<&'a <Self::DB as DatabaseLike>::Table> {
-        database
-            .column_grant_metadata(self)
-            .and_then(Option::as_deref)
+        match self.relation(database) {
+            Some(Relation::Table(table) | Relation::ForeignTable(table)) => Some(table),
+            _ => None,
+        }
     }
 
     fn relation<'a>(&'a self, database: &'a Self::DB) -> Option<Relation<'a, Self::DB>> {
-        let names = |schema: Option<&str>, name: &str| {
-            schema == Some(self.schema_name()) && name == self.relation_name()
-        };
-        if let Some(table) = database
-            .tables()
-            .find(|t| names(t.table_schema(), t.table_name()))
-        {
-            return Some(Relation::Table(table));
-        }
-        if let Some(table) = database
-            .foreign_tables()
-            .find(|t| names(t.table_schema(), t.table_name()))
-        {
-            return Some(Relation::ForeignTable(table));
-        }
-        if let Some(view) = database
-            .views()
-            .find(|v| names(v.view_schema(), v.view_name()))
-        {
-            return Some(Relation::View(view));
-        }
-        database
-            .materialized_views()
-            .find(|v| names(v.view_schema(), v.view_name()))
-            .map(Relation::MaterializedView)
+        stored_relation(database, self.schema_name(), self.relation_name())
     }
 }
