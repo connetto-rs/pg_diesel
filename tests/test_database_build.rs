@@ -2433,6 +2433,8 @@ async fn test_database_build() {
         // A catalog name is reported quoted, the spelling that resolves back.
         assert_eq!(targets, vec![r#""app"."children""#.to_string()]);
         assert_eq!(grant.relations(&database).count(), 1);
+        let granted_tables: Vec<&str> = grant.tables(&database).map(PgTable::name).collect();
+        assert_eq!(granted_tables, vec!["children"]);
         assert!(!grant.applies_to_public());
 
         // A column grant names the relation and resolves to the granted column.
@@ -2848,6 +2850,7 @@ async fn test_database_build() {
             view_grant.relation(&database),
             Some(Relation::View(_))
         ));
+        assert!(view_grant.table(&database).is_none(), "a view is no table");
         let materialized_grant = database
             .column_grants()
             .find(|grant| grant.relation_name() == "parent_ids")
@@ -2885,6 +2888,11 @@ async fn test_database_build() {
                 .expect("the grant reaches a relation"),
             Relation::Sequence(_)
         ));
+        assert_eq!(
+            sequence_grant.tables(&database).count(),
+            0,
+            "a sequence is no table"
+        );
         let all = database
             .table_grants()
             .find(|grant| {
