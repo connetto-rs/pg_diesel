@@ -9,7 +9,7 @@ use crate::{
     model_metadata::{PgDataType, vector_kind},
 };
 
-use super::FIRST_NORMAL_OBJECT_ID;
+use super::{FIRST_NORMAL_OBJECT_ID, ServerVersion};
 
 /// Returns the type `written` names in `database` along `search_path`, or a
 /// type known by its written name alone when the catalog holds none.
@@ -80,7 +80,7 @@ fn element_oid<S: AsRef<str>>(
         return catalog.types.oid_on_path(&target_name(name)?, search_path);
     }
     let builtin = sqlparser_expr_eval::builtin_type(element)?;
-    if names_system_type(element) {
+    if names_system_type(element, catalog.server) {
         return Some(builtin.oid());
     }
     catalog
@@ -110,9 +110,9 @@ fn target_name(name: &ObjectName) -> Option<TargetName<'_>> {
 }
 
 /// Whether `element` is spelled with one of the SQL keywords `PostgreSQL`'s
-/// grammar turns into a `pg_catalog` type whatever the search path says,
-/// `JSON` among them as `PostgreSQL` 16 and later read it.
-fn names_system_type(element: &DataType) -> bool {
+/// grammar turns into a `pg_catalog` type whatever the search path says on
+/// `server`, `JSON` among them from `PostgreSQL` 17.
+fn names_system_type(element: &DataType, server: Option<ServerVersion>) -> bool {
     match element {
         DataType::Time(_, zone) | DataType::Timestamp(_, zone) => *zone != TimezoneInfo::Tz,
         DataType::Int(_)
@@ -139,8 +139,8 @@ fn names_system_type(element: &DataType) -> bool {
         | DataType::NationalCharacterVarying(_)
         | DataType::NationalCharVarying(_)
         | DataType::NcharVarying(_)
-        | DataType::Interval { .. }
-        | DataType::JSON => true,
+        | DataType::Interval { .. } => true,
+        DataType::JSON => server.is_some_and(|server| server.major() >= 17),
         _ => false,
     }
 }
@@ -237,6 +237,7 @@ mod tests {
 
     #[test]
     fn keywords_name_catalog_types_and_names_follow_the_path() {
+        let server = Some(ServerVersion::from_server_version_num(180_000));
         for keyword in [
             "integer",
             "numeric(5)",
@@ -250,7 +251,7 @@ mod tests {
             "double precision",
             "json",
         ] {
-            assert!(names_system_type(&written(keyword)), "{keyword}");
+            assert!(names_system_type(&written(keyword), server), "{keyword}");
         }
         for name in [
             "int4",
@@ -263,8 +264,11 @@ mod tests {
             "jsonb",
             "score",
         ] {
-            assert!(!names_system_type(&written(name)), "{name}");
+            assert!(!names_system_type(&written(name), server), "{name}");
         }
+        let before_json_keyword = Some(ServerVersion::from_server_version_num(160_000));
+        assert!(!names_system_type(&written("json"), before_json_keyword));
+        assert!(names_system_type(&written("integer"), before_json_keyword));
     }
 
     #[test]
