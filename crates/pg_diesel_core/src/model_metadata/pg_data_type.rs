@@ -31,8 +31,9 @@ pub struct PgDataType {
     base_type: Option<Box<PgDataType>>,
     /// The array dimensions the column declares.
     dimensions: Option<NonZeroU32>,
-    /// The modifier the catalog records, the element's for an array.
-    typmod: TypeModifier,
+    /// The modifier the catalog records, the element's for an array, or
+    /// `None` when only the server could work it out.
+    typmod: Option<TypeModifier>,
     /// The most characters a value of the type can hold.
     max_character_length: Option<u64>,
     /// The most bits a value of a bit-string type can hold.
@@ -107,7 +108,7 @@ impl PgDataType {
                 element: None,
                 base_type: Some(Box::new(base_type)),
                 dimensions: None,
-                typmod: type_modifier(typmod),
+                typmod: Some(type_modifier(typmod)),
                 max_character_length: None,
                 max_bit_length: None,
                 numeric_precision: None,
@@ -135,7 +136,7 @@ impl PgDataType {
                 name,
                 element: Some(Box::new(element)),
                 dimensions,
-                typmod: type_modifier(typmod),
+                typmod: Some(type_modifier(typmod)),
                 base_type: None,
                 max_character_length: None,
                 max_bit_length: None,
@@ -151,6 +152,37 @@ impl PgDataType {
             });
         }
         scalar(pg_type, typmod, cache, in_progress)
+    }
+
+    /// A type the catalog does not hold, known by `name` alone.
+    pub(crate) fn name_only(name: String) -> PgDataType {
+        PgDataType {
+            name,
+            element: None,
+            base_type: None,
+            dimensions: None,
+            typmod: None,
+            max_character_length: None,
+            max_bit_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            fractional_seconds_precision: None,
+            interval_fields: None,
+            vector: None,
+            send_function: None,
+            range_subtype: None,
+            composite_fields: None,
+            enum_labels: None,
+        }
+    }
+
+    /// The same type with its modifier, and its array element's, unknown.
+    pub(crate) fn with_unknown_typmod(mut self) -> PgDataType {
+        self.typmod = None;
+        if let Some(element) = &mut self.element {
+            element.typmod = None;
+        }
+        self
     }
 
     /// Whether `typname` names one of the integer types a serial column
@@ -270,7 +302,7 @@ fn scalar(
         element: None,
         base_type: None,
         dimensions: None,
-        typmod: type_modifier(typmod),
+        typmod: Some(type_modifier(typmod)),
         max_character_length,
         max_bit_length: match pg_type.typname.as_str() {
             "bit" | "varbit" => u64::try_from(typmod).ok(),
@@ -427,7 +459,7 @@ fn interval_fields(range: i32) -> Option<IntervalFields> {
 }
 
 /// The pgvector kind a type name spells.
-fn vector_kind(typname: &str) -> Option<VectorKind> {
+pub(crate) fn vector_kind(typname: &str) -> Option<VectorKind> {
     match typname {
         "vector" => Some(VectorKind::Vector),
         "halfvec" => Some(VectorKind::HalfVec),
@@ -503,7 +535,7 @@ impl DataTypeLike for PgDataType {
     }
 
     fn typmod(&self, _database: &Self::DB) -> Option<TypeModifier> {
-        Some(self.typmod)
+        self.typmod
     }
 
     fn vector(&self, _database: &Self::DB) -> Option<VectorType> {
@@ -732,7 +764,7 @@ mod tests {
             element: None,
             base_type: None,
             dimensions: None,
-            typmod: TypeModifier::Unmodified,
+            typmod: Some(TypeModifier::Unmodified),
             max_character_length: None,
             max_bit_length: None,
             numeric_precision: None,

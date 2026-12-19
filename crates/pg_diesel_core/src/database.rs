@@ -1,6 +1,6 @@
 //! The `DatabaseLike` catalog a `PostgreSQL` connection is read into.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use sql_traits::structs::{GenericDB, SchemaProfile, generic_db::OwnedObject};
 
@@ -27,6 +27,7 @@ mod catalog_reach;
 pub use catalog_cache::{CatalogCache, CompositeAttribute, FIRST_NORMAL_OBJECT_ID};
 mod server_version;
 mod type_facts;
+mod written_type;
 pub use server_version::ServerVersion;
 mod version_catalog;
 pub use version_catalog::VersionCatalog;
@@ -45,6 +46,9 @@ pub struct PgCatalogMetadata {
     types: type_facts::PgTypeCatalog,
     /// The node trees and identities captured for stored expressions.
     pub(crate) stored: crate::model_metadata::StoredExpressions,
+    /// The catalog rows the read built its data types from, which types
+    /// written in statement text are built from too.
+    cache: CatalogCache,
 }
 
 /// The kinds of schema object a database read through `pg_catalog` holds.
@@ -111,6 +115,20 @@ impl SchemaProfile for PgDieselProfile {
         type_name: sql_traits::structs::TargetName<'_>,
     ) -> Option<sql_traits::structs::TypeFacts<'a>> {
         ingestion.as_ref()?.types.find(database, &type_name)
+    }
+
+    /// Builds the type `written` names along `search_path` as a column's
+    /// declared type is built.
+    fn written_data_type<'a, S: AsRef<str>>(
+        database: &'a GenericDB<Self>,
+        written: &'a sqlparser::ast::DataType,
+        search_path: &[(S, bool)],
+    ) -> Cow<'a, Self::DataType> {
+        Cow::Owned(written_type::written_data_type(
+            database,
+            written,
+            search_path,
+        ))
     }
 
     /// The schemas a fresh read of this profile starts with, none, since the
