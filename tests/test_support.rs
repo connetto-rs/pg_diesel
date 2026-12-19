@@ -15,13 +15,21 @@ use pg_diesel::test_support::{ClusterSource, Lease, Pool, TestDbError};
 use pg_diesel::v18::schema::pg_catalog::{
     pg_class::pg_class, pg_database::pg_database, pg_db_role_setting::pg_db_role_setting,
     pg_replication_slots::pg_replication_slots, pg_roles::pg_roles,
+    pg_subscription::pg_subscription,
 };
 
 #[diesel::declare_sql_function]
 extern "SQL" {
     /// The current value of the setting `name`.
     fn current_setting(name: Text) -> Text;
+
+    /// The name of the connected database.
+    fn current_database() -> Text;
 }
+
+/// A `PostgreSQL` 17 image, which the pool must refuse.
+const POSTGRES_17_IMAGE: &str =
+    "postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325";
 
 /// The variable naming the pool directory of the killed holder.
 const KILLED_HOLDER_DIR: &str = "PG_DIESEL_TESTDB_KILLED_HOLDER_DIR";
@@ -66,12 +74,17 @@ fn leave_leftovers(lease: &Lease) {
              GRANT CONNECT ON DATABASE postgres TO leftover_role;
              ALTER ROLE ALL SET search_path = \"$user\", public, postgis;
              ALTER ROLE postgres SET work_mem = '8MB';
+             ALTER ROLE ALL IN DATABASE postgres SET work_mem = '7MB';
+             ALTER ROLE leftover_role IN DATABASE postgres SET work_mem = '6MB';
              CREATE TABLE leftover_table (id integer);",
         )
         .expect("the cluster-wide leftovers");
     admin
         .batch_execute("ALTER SYSTEM SET work_mem = '9MB'")
         .expect("the system setting");
+    admin
+        .batch_execute("CREATE DATABASE leftover_template IS_TEMPLATE true")
+        .expect("the template database");
     let database = lease.create_database().expect("a database");
     database
         .apply("CREATE TABLE owned (id integer); ALTER TABLE owned OWNER TO leftover_role;")
@@ -80,6 +93,13 @@ fn leave_leftovers(lease: &Lease) {
     database
         .apply("SELECT pg_create_logical_replication_slot('leftover_slot', 'pgoutput')")
         .expect("the replication slot");
+    database
+        .apply(
+            "CREATE SUBSCRIPTION leftover_subscription
+             CONNECTION 'host=127.0.0.1 dbname=nowhere' PUBLICATION nothing
+             WITH (connect = false)",
+        )
+        .expect("the subscription");
     let mut template1 = PgConnection::establish(&lease.url("template1")).expect("template1");
     template1
         .batch_execute("CREATE TABLE leftover_in_template (id integer)")
@@ -107,6 +127,11 @@ fn assert_pristine(lease: &Lease) {
         .get_result(&mut admin)
         .expect("the role settings");
     assert_eq!(role_settings, 0, "role settings left behind");
+    let subscriptions: i64 = pg_subscription::table
+        .count()
+        .get_result(&mut admin)
+        .expect("the subscriptions");
+    assert_eq!(subscriptions, 0, "subscriptions left behind");
     let slots: i64 = pg_replication_slots::table
         .count()
         .get_result(&mut admin)
@@ -123,7 +148,7 @@ fn a_lease_leaves_nothing_for_the_next_holder() {
     let pool = own_pool("a_lease_leaves_nothing_for_the_next_holder", 1);
     let lease = pool.lease().expect("a lease");
     leave_leftovers(&lease);
-    drop(lease);
+    lease.close().expect("the release");
     assert_pristine(&pool.lease().expect("the next lease"));
     pool.stop_idle().expect("the clusters stop");
 }
@@ -175,6 +200,8 @@ fn concurrent_leases_hold_distinct_clusters_until_one_is_released() {
         matches!(full, Err(TestDbError::Timeout { .. })),
         "a third lease on a full pool: {full:?}"
     );
+    pool.stop_idle().expect("held clusters stay up");
+    PgConnection::establish(&second.url("postgres")).expect("a held cluster still answers");
     let released = first.url("postgres");
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| own_pool(name, 2).lease().map(|lease| lease.url("postgres")));
@@ -197,11 +224,108 @@ fn a_copied_database_carries_its_template_and_reads_back() {
         .apply("CREATE TABLE item (id integer PRIMARY KEY)")
         .expect("the table");
     let copy = lease.create_database_from(&template).expect("the copy");
+    let mut connection = PgConnection::establish(&copy.url()).expect("the copy's URL");
+    assert_eq!(
+        diesel::select(current_database())
+            .get_result::<String>(&mut connection)
+            .expect("the database name"),
+        copy.name()
+    );
+    drop(connection);
     let database = copy.read(["public"]).expect("the read");
     let tables: Vec<&str> = database.tables().map(TableLike::table_name).collect();
     assert_eq!(tables, ["item"]);
     drop(lease);
     pool.stop_idle().expect("the clusters stop");
+}
+
+#[test]
+fn a_cluster_of_another_major_is_refused() {
+    let pool = Pool::new(
+        ClusterSource::Image {
+            reference: POSTGRES_17_IMAGE.to_owned(),
+        },
+        pool_dir("a_cluster_of_another_major_is_refused"),
+        NonZeroUsize::MIN,
+    );
+    let refused = pool.lease();
+    assert!(
+        matches!(refused, Err(TestDbError::UnsupportedMajor { found: 17 })),
+        "{refused:?}"
+    );
+    pool.stop_idle().expect("the clusters stop");
+}
+
+#[test]
+fn a_stopped_container_restarts_on_the_next_lease() {
+    let dir = pool_dir("a_stopped_container_restarts_on_the_next_lease");
+    let pool = Pool::new(
+        ClusterSource::Image {
+            reference: pg_diesel::test_support::DEFAULT_IMAGE.to_owned(),
+        },
+        &dir,
+        NonZeroUsize::MIN,
+    );
+    pool.lease()
+        .expect("the first lease")
+        .close()
+        .expect("the release");
+    let root = std::fs::read_dir(&dir)
+        .expect("the pool directory")
+        .next()
+        .expect("the pool root")
+        .expect("the pool root entry")
+        .path();
+    let container = Command::new("docker")
+        .args(["ps", "--quiet", "--filter"])
+        .arg(format!("label=pg_diesel.testdb={}", root.display()))
+        .output()
+        .expect("docker ps");
+    let container = String::from_utf8(container.stdout).expect("a container id");
+    let stopped = Command::new("docker")
+        .args(["stop", container.trim()])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("docker stop");
+    assert!(stopped.success());
+    let lease = pool.lease().expect("the lease after the stop");
+    lease
+        .create_database()
+        .expect("a database on the restarted cluster");
+    drop(lease);
+    pool.stop_idle().expect("the clusters stop");
+}
+
+#[test]
+fn an_unusable_directory_or_program_is_reported() {
+    let file = pool_dir("an_unusable_directory_or_program_is_reported");
+    std::fs::create_dir_all(file.parent().expect("a parent")).expect("the target directory");
+    std::fs::write(&file, "").expect("a file where the pool directory goes");
+    let under_file = Pool::new(ClusterSource::from_env(), &file, NonZeroUsize::MIN);
+    assert!(
+        matches!(
+            under_file.lease(),
+            Err(TestDbError::Io {
+                action: "creating",
+                ..
+            })
+        ),
+        "a pool under a file"
+    );
+    under_file
+        .stop_idle()
+        .expect("a pool never created stops nothing");
+    let missing = Pool::new(
+        ClusterSource::Native {
+            bin: file.join("bin"),
+        },
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("missing_programs"),
+        NonZeroUsize::MIN,
+    );
+    assert!(
+        matches!(missing.lease(), Err(TestDbError::Spawn { .. })),
+        "a bin directory without initdb"
+    );
 }
 
 #[test]

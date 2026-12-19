@@ -10,6 +10,7 @@ mod reset;
 use core::cell::Cell;
 use core::num::NonZeroUsize;
 use core::time::Duration;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -60,11 +61,19 @@ impl ClusterSource {
     /// [`IMAGE_VARIABLE`] or else [`DEFAULT_IMAGE`] otherwise.
     #[must_use]
     pub fn from_env() -> Self {
-        if let Some(bin) = std::env::var_os(BIN_VARIABLE) {
+        Self::from_lookup(|name| std::env::var_os(name))
+    }
+
+    /// As [`ClusterSource::from_env`], with `lookup` reading the variables.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        if let Some(bin) = lookup(BIN_VARIABLE) {
             return Self::Native { bin: bin.into() };
         }
         Self::Image {
-            reference: std::env::var(IMAGE_VARIABLE).unwrap_or_else(|_| DEFAULT_IMAGE.to_owned()),
+            reference: lookup(IMAGE_VARIABLE).map_or_else(
+                || DEFAULT_IMAGE.to_owned(),
+                |reference| reference.to_string_lossy().into_owned(),
+            ),
         }
     }
 
@@ -118,14 +127,27 @@ impl Pool {
     /// Returns [`TestDbError::InvalidClusterCount`] when
     /// [`CLUSTERS_VARIABLE`] is no positive integer.
     pub fn from_env(default_dir: impl AsRef<Path>) -> Result<Self, TestDbError> {
-        let size = match std::env::var(CLUSTERS_VARIABLE) {
-            Ok(value) => value
-                .parse()
-                .map_err(|_| TestDbError::InvalidClusterCount { value })?,
-            Err(_) => std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+        Self::from_lookup(|name| std::env::var_os(name), default_dir)
+    }
+
+    /// As [`Pool::from_env`], with `lookup` reading the variables.
+    fn from_lookup(
+        lookup: impl Fn(&str) -> Option<OsString>,
+        default_dir: impl AsRef<Path>,
+    ) -> Result<Self, TestDbError> {
+        let size = match lookup(CLUSTERS_VARIABLE) {
+            Some(value) => {
+                let value = value.to_string_lossy();
+                value
+                    .parse()
+                    .map_err(|_| TestDbError::InvalidClusterCount {
+                        value: value.into_owned(),
+                    })?
+            }
+            None => std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
         };
-        let source = ClusterSource::from_env();
-        Ok(match std::env::var_os(DIR_VARIABLE) {
+        let source = ClusterSource::from_lookup(&lookup);
+        Ok(match lookup(DIR_VARIABLE) {
             Some(dir) => Self::new(source, PathBuf::from(dir), size),
             None => Self::new(source, default_dir, size),
         })
@@ -555,4 +577,80 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BIN_VARIABLE, CLUSTERS_VARIABLE, ClusterSource, DEFAULT_IMAGE, DIR_VARIABLE,
+        IMAGE_VARIABLE, Pool, TestDbError,
+    };
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    /// A lookup answering `variables` and nothing else.
+    fn variables<'a>(variables: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    #[test]
+    fn the_default_image_serves_when_no_variable_names_a_source() {
+        assert_eq!(
+            ClusterSource::from_lookup(variables(&[])),
+            ClusterSource::Image {
+                reference: DEFAULT_IMAGE.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_bin_directory_selects_native_clusters_over_an_image() {
+        let pool = Pool::from_lookup(
+            variables(&[
+                (BIN_VARIABLE, "/opt/pg18/bin"),
+                (IMAGE_VARIABLE, "elsewhere:18"),
+                (CLUSTERS_VARIABLE, "3"),
+                (DIR_VARIABLE, "/pool"),
+            ]),
+            "/unused",
+        )
+        .expect("a pool");
+        assert_eq!(
+            pool.source,
+            ClusterSource::Native {
+                bin: "/opt/pg18/bin".into()
+            }
+        );
+        assert_eq!(pool.size.get(), 3);
+        assert_eq!(pool.root.parent(), Some(Path::new("/pool")));
+    }
+
+    #[test]
+    fn a_named_image_and_the_default_directory_serve_when_unset_otherwise() {
+        let pool = Pool::from_lookup(variables(&[(IMAGE_VARIABLE, "elsewhere:18")]), "/target")
+            .expect("a pool");
+        assert_eq!(
+            pool.source,
+            ClusterSource::Image {
+                reference: "elsewhere:18".to_owned()
+            }
+        );
+        assert_eq!(pool.root.parent(), Some(Path::new("/target")));
+    }
+
+    #[test]
+    fn a_cluster_count_other_than_a_positive_integer_is_refused() {
+        for value in ["0", "two"] {
+            let refused = Pool::from_lookup(variables(&[(CLUSTERS_VARIABLE, value)]), "/target");
+            assert!(
+                matches!(&refused, Err(TestDbError::InvalidClusterCount { value: found }) if found == value),
+                "{value}: {refused:?}"
+            );
+        }
+    }
 }
