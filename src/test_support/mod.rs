@@ -1,0 +1,558 @@
+//! A pool of `PostgreSQL` 18 clusters for tests, each held by one lease at a
+//! time through a lock file and reset when a lease starts and ends.
+//!
+//! [`Pool::from_env`] reads `PG_DIESEL_TESTDB_BIN`, `PG_DIESEL_TESTDB_IMAGE`,
+//! `PG_DIESEL_TESTDB_DIR` and `PG_DIESEL_TESTDB_CLUSTERS`.
+
+mod cluster;
+mod reset;
+
+use core::cell::Cell;
+use core::num::NonZeroUsize;
+use core::time::Duration;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::sync::{Arc, mpsc};
+
+use diesel::connection::SimpleConnection;
+use diesel::{Connection, ConnectionError, PgConnection};
+
+use crate::database::{PgDatabaseBuildError, PgDieselDatabase, PgDieselDatabaseBuilder};
+use pg_diesel_core::database::ServerVersion;
+
+/// The image [`ClusterSource::from_env`] runs when no variable names another.
+pub const DEFAULT_IMAGE: &str = "ghcr.io/connetto-rs/pg_diesel-testdb:pg18";
+
+/// The `PostgreSQL` major version every pooled cluster must run.
+pub const MAJOR: u32 = 18;
+
+/// The environment variable naming a native `PostgreSQL` 18 bin directory.
+pub const BIN_VARIABLE: &str = "PG_DIESEL_TESTDB_BIN";
+/// The environment variable naming the image when no bin directory is set.
+pub const IMAGE_VARIABLE: &str = "PG_DIESEL_TESTDB_IMAGE";
+/// The environment variable naming the directory holding the pool.
+pub const DIR_VARIABLE: &str = "PG_DIESEL_TESTDB_DIR";
+/// The environment variable naming how many clusters the pool holds.
+pub const CLUSTERS_VARIABLE: &str = "PG_DIESEL_TESTDB_CLUSTERS";
+
+/// How long [`Pool::lease`] waits for a cluster unless told otherwise.
+const DEFAULT_LEASE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Where the clusters of a pool come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterSource {
+    /// Clusters made by `initdb` and run by `pg_ctl` from this bin directory.
+    Native {
+        /// The directory holding `initdb`, `pg_ctl` and `postgres`.
+        bin: PathBuf,
+    },
+    /// Containers of this image, run through the `docker` command.
+    Image {
+        /// The image reference, pinned by digest.
+        reference: String,
+    },
+}
+
+impl ClusterSource {
+    /// Native clusters when [`BIN_VARIABLE`] is set, containers of
+    /// [`IMAGE_VARIABLE`] or else [`DEFAULT_IMAGE`] otherwise.
+    #[must_use]
+    pub fn from_env() -> Self {
+        if let Some(bin) = std::env::var_os(BIN_VARIABLE) {
+            return Self::Native { bin: bin.into() };
+        }
+        Self::Image {
+            reference: std::env::var(IMAGE_VARIABLE).unwrap_or_else(|_| DEFAULT_IMAGE.to_owned()),
+        }
+    }
+
+    /// Names the pool directory of this source, so pools of different
+    /// sources sharing a directory never share a lock.
+    fn key(&self) -> String {
+        match self {
+            Self::Native { bin } => {
+                format!("native-{:016x}", fnv1a(bin.as_os_str().as_encoded_bytes()))
+            }
+            Self::Image { reference } => format!("image-{:016x}", fnv1a(reference.as_bytes())),
+        }
+    }
+}
+
+/// A fixed set of clusters that [`Pool::lease`] hands out one test at a
+/// time, shared by every process using the same directory and source.
+#[derive(Debug)]
+pub struct Pool {
+    /// Where the clusters come from.
+    source: ClusterSource,
+    /// The directory holding the lock files and native data directories.
+    root: Arc<Path>,
+    /// How many clusters the pool holds.
+    size: NonZeroUsize,
+    /// How long a lease waits for a free cluster.
+    lease_timeout: Duration,
+}
+
+impl Pool {
+    /// A pool of `size` clusters from `source`, its lock files under `dir`.
+    #[must_use]
+    pub fn new(source: ClusterSource, dir: impl AsRef<Path>, size: NonZeroUsize) -> Self {
+        let root = dir
+            .as_ref()
+            .join(format!("pg_diesel-testdb-{}", source.key()));
+        Self {
+            source,
+            root: root.into(),
+            size,
+            lease_timeout: DEFAULT_LEASE_TIMEOUT,
+        }
+    }
+
+    /// A pool configured by the environment, under `default_dir` unless
+    /// [`DIR_VARIABLE`] names another directory, holding as many clusters as
+    /// [`CLUSTERS_VARIABLE`] says or else the available parallelism.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestDbError::InvalidClusterCount`] when
+    /// [`CLUSTERS_VARIABLE`] is no positive integer.
+    pub fn from_env(default_dir: impl AsRef<Path>) -> Result<Self, TestDbError> {
+        let size = match std::env::var(CLUSTERS_VARIABLE) {
+            Ok(value) => value
+                .parse()
+                .map_err(|_| TestDbError::InvalidClusterCount { value })?,
+            Err(_) => std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+        };
+        let source = ClusterSource::from_env();
+        Ok(match std::env::var_os(DIR_VARIABLE) {
+            Some(dir) => Self::new(source, PathBuf::from(dir), size),
+            None => Self::new(source, default_dir, size),
+        })
+    }
+
+    /// Bounds how long [`Pool::lease`] waits for a free cluster.
+    #[must_use]
+    pub fn with_lease_timeout(mut self, lease_timeout: Duration) -> Self {
+        self.lease_timeout = lease_timeout;
+        self
+    }
+
+    /// Takes a cluster no other lease holds, starting it when it is down and
+    /// dropping whatever an earlier holder left on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestDbError::Timeout`] when no cluster comes free within the
+    /// lease timeout, [`TestDbError::UnsupportedMajor`] when the cluster runs
+    /// another major than [`MAJOR`], and the error of a failed start or reset.
+    pub fn lease(&self) -> Result<Lease, TestDbError> {
+        std::fs::create_dir_all(&self.root).map_err(|source| TestDbError::Io {
+            action: "creating",
+            path: self.root.to_path_buf(),
+            source,
+        })?;
+        let (index, lock) = self.lock_slot()?;
+        let port = cluster::start(&self.source, &self.root, index)?;
+        let endpoint = Endpoint { port };
+        let mut admin = endpoint.connect(ADMIN_DATABASE)?;
+        let found = ServerVersion::load(&mut admin)?.major();
+        if found != MAJOR {
+            return Err(TestDbError::UnsupportedMajor { found });
+        }
+        reset::run(endpoint, admin)?;
+        Ok(Lease {
+            endpoint,
+            databases: Cell::new(0),
+            reset: false,
+            _lock: lock,
+        })
+    }
+
+    /// Stops every cluster of the pool that no lease holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a lock file that cannot be opened or of a failed
+    /// stop.
+    pub fn stop_idle(&self) -> Result<(), TestDbError> {
+        if !self.root.exists() {
+            return Ok(());
+        }
+        for index in 0..self.size.get() {
+            let lock = self.open_lock(index)?;
+            match lock.try_lock() {
+                Ok(()) => cluster::stop(&self.source, &self.root, index)?,
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(source)) => return Err(self.lock_error(index, source)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Locks a free slot, waiting for the first release when every slot is
+    /// held.
+    fn lock_slot(&self) -> Result<(usize, File), TestDbError> {
+        let size = self.size.get();
+        let first = usize::try_from(std::process::id()).unwrap_or_default() % size;
+        for index in (first..size).chain(0..first) {
+            let lock = self.open_lock(index)?;
+            match lock.try_lock() {
+                Ok(()) => return Ok((index, lock)),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(source)) => return Err(self.lock_error(index, source)),
+            }
+        }
+        let (sender, receiver) = mpsc::channel();
+        for index in 0..size {
+            let lock = self.open_lock(index)?;
+            let sender = sender.clone();
+            // A lock taken after the receiver is gone closes with the unsent message.
+            std::thread::spawn(move || {
+                if lock.lock().is_ok() {
+                    let _ = sender.send((index, lock));
+                }
+            });
+        }
+        drop(sender);
+        receiver
+            .recv_timeout(self.lease_timeout)
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => TestDbError::Timeout {
+                    directory: Arc::clone(&self.root),
+                    waited: self.lease_timeout,
+                },
+                mpsc::RecvTimeoutError::Disconnected => TestDbError::Unlockable {
+                    directory: Arc::clone(&self.root),
+                },
+            })
+    }
+
+    /// Opens the lock file of slot `index`.
+    fn open_lock(&self, index: usize) -> Result<File, TestDbError> {
+        let path = self.root.join(format!("slot-{index}.lock"));
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|source| TestDbError::Io {
+                action: "opening",
+                path,
+                source,
+            })
+    }
+
+    /// The error of locking slot `index` failing outright.
+    fn lock_error(&self, index: usize, source: std::io::Error) -> TestDbError {
+        TestDbError::Io {
+            action: "locking",
+            path: self.root.join(format!("slot-{index}.lock")),
+            source,
+        }
+    }
+}
+
+/// The database every cluster keeps, which administrative connections use.
+const ADMIN_DATABASE: &str = "postgres";
+
+/// The address of a running cluster, reached as its bootstrap superuser.
+#[derive(Debug, Clone, Copy)]
+struct Endpoint {
+    /// The port the cluster listens on at `127.0.0.1`.
+    port: u16,
+}
+
+impl Endpoint {
+    /// The URL of `database` on this cluster.
+    fn url(self, database: &str) -> String {
+        format!("postgres://postgres@127.0.0.1:{}/{database}", self.port)
+    }
+
+    /// Connects to `database` on this cluster.
+    fn connect(self, database: &str) -> Result<PgConnection, TestDbError> {
+        let url = self.url(database);
+        PgConnection::establish(&url).map_err(|source| TestDbError::Connect { url, source })
+    }
+}
+
+/// One cluster held exclusively until the lease drops, when its databases,
+/// roles and settings are dropped and its lock released.
+#[derive(Debug)]
+pub struct Lease {
+    /// The cluster this lease holds.
+    endpoint: Endpoint,
+    /// How many databases this lease created, which numbers the next one.
+    databases: Cell<u32>,
+    /// Whether [`Lease::close`] already reset the cluster.
+    reset: bool,
+    /// The slot's lock file, released when it closes after the reset.
+    _lock: File,
+}
+
+impl Lease {
+    /// The URL of `database` on the held cluster, as its bootstrap superuser.
+    #[must_use]
+    pub fn url(&self, database: &str) -> String {
+        self.endpoint.url(database)
+    }
+
+    /// Connects to the `postgres` database as the bootstrap superuser, the
+    /// place for cluster-wide statements such as `CREATE ROLE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestDbError::Connect`] when the cluster refuses.
+    pub fn admin(&self) -> Result<PgConnection, TestDbError> {
+        self.endpoint.connect(ADMIN_DATABASE)
+    }
+
+    /// Creates an empty database from `template0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of connecting or of `CREATE DATABASE`.
+    pub fn create_database(&self) -> Result<TestDatabase<'_>, TestDbError> {
+        self.create_database_with_template("template0")
+    }
+
+    /// Creates a database copied from `template`, which nobody may be
+    /// connected to.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of connecting or of `CREATE DATABASE`.
+    pub fn create_database_from(
+        &self,
+        template: &TestDatabase<'_>,
+    ) -> Result<TestDatabase<'_>, TestDbError> {
+        self.create_database_with_template(&template.name)
+    }
+
+    /// Resets the cluster and releases it, reporting what [`Drop`] could only
+    /// print.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the reset, which the next lease retries.
+    pub fn close(mut self) -> Result<(), TestDbError> {
+        self.reset = true;
+        self.reset_cluster()
+    }
+
+    /// Drops the databases, roles and settings left on the cluster.
+    fn reset_cluster(&self) -> Result<(), TestDbError> {
+        self.endpoint
+            .connect(ADMIN_DATABASE)
+            .and_then(|admin| reset::run(self.endpoint, admin))
+    }
+
+    /// Creates the next numbered database from `template`.
+    fn create_database_with_template(
+        &self,
+        template: &str,
+    ) -> Result<TestDatabase<'_>, TestDbError> {
+        let number = self.databases.get();
+        self.databases.set(number.wrapping_add(1));
+        let name = format!("test_{number}");
+        self.admin()?.batch_execute(&format!(
+            "CREATE DATABASE {name} TEMPLATE {}",
+            quote_identifier(template)
+        ))?;
+        Ok(TestDatabase { lease: self, name })
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.reset {
+            return;
+        }
+        if let Err(error) = self.reset_cluster() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "resetting the cluster on port {} failed, the next lease retries: {error}",
+                self.endpoint.port
+            );
+        }
+    }
+}
+
+/// A database on a leased cluster, dropped when the lease ends.
+#[derive(Debug)]
+pub struct TestDatabase<'lease> {
+    /// The lease whose cluster holds the database.
+    lease: &'lease Lease,
+    /// The database's name.
+    name: String,
+}
+
+impl TestDatabase<'_> {
+    /// The database's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The URL of the database, as the bootstrap superuser.
+    #[must_use]
+    pub fn url(&self) -> String {
+        self.lease.url(&self.name)
+    }
+
+    /// Connects to the database as the bootstrap superuser.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestDbError::Connect`] when the cluster refuses.
+    pub fn connect(&self) -> Result<PgConnection, TestDbError> {
+        self.lease.endpoint.connect(&self.name)
+    }
+
+    /// Runs `sql` on a connection of its own through the simple query
+    /// protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of connecting or of the first failing statement.
+    pub fn apply(&self, sql: &str) -> Result<(), TestDbError> {
+        Ok(self.connect()?.batch_execute(sql)?)
+    }
+
+    /// Reads `schemas` into a [`PgDieselDatabase`] inside one
+    /// `REPEATABLE READ READ ONLY` transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of connecting or of the read.
+    pub fn read<I, S>(&self, schemas: I) -> Result<PgDieselDatabase, TestDbError>
+    where
+        I: IntoIterator<Item = S>,
+        S: ToString + AsRef<str>,
+    {
+        let mut connection = self.connect()?;
+        Ok(connection
+            .build_transaction()
+            .repeatable_read()
+            .read_only()
+            .run(|connection| {
+                PgDieselDatabase::try_from(
+                    PgDieselDatabaseBuilder::default()
+                        .connection(connection)
+                        .catalog(&self.name)
+                        .schemas(schemas),
+                )
+            })?)
+    }
+}
+
+/// The errors of leasing a cluster and working on it.
+#[derive(Debug, thiserror::Error)]
+pub enum TestDbError {
+    /// A file system operation failed.
+    #[error("{action} {}: {source}", .path.display())]
+    Io {
+        /// What was being done to the path.
+        action: &'static str,
+        /// The path acted on.
+        path: PathBuf,
+        /// The failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// No free port on `127.0.0.1` could be found.
+    #[error("finding a free port on 127.0.0.1: {source}")]
+    FreePort {
+        /// The failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A command could not start.
+    #[error("starting `{command}`: {source}")]
+    Spawn {
+        /// The command line.
+        command: String,
+        /// The failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A command exited unsuccessfully.
+    #[error("`{command}` exited with {status}: {stderr}")]
+    Command {
+        /// The command line.
+        command: String,
+        /// The exit status.
+        status: ExitStatus,
+        /// What the command wrote to standard error.
+        stderr: String,
+    },
+    /// A command printed something this module cannot read.
+    #[error("`{command}` printed `{output}`")]
+    Output {
+        /// The command line.
+        command: String,
+        /// What the command printed.
+        output: String,
+    },
+    /// A container stopped or stayed silent before accepting connections.
+    #[error("the container {name} was not ready within {waited:?}")]
+    NotReady {
+        /// The container's name.
+        name: String,
+        /// How long the readiness wait lasted.
+        waited: Duration,
+    },
+    /// Every cluster stayed held for the whole lease timeout.
+    #[error("no cluster in {} came free within {waited:?}", .directory.display())]
+    Timeout {
+        /// The pool directory.
+        directory: Arc<Path>,
+        /// How long the lease waited.
+        waited: Duration,
+    },
+    /// Every lock file of the pool failed to lock.
+    #[error("no lock file in {} could be locked", .directory.display())]
+    Unlockable {
+        /// The pool directory.
+        directory: Arc<Path>,
+    },
+    /// [`CLUSTERS_VARIABLE`] holds no positive integer.
+    #[error("{CLUSTERS_VARIABLE}={value} is no positive cluster count")]
+    InvalidClusterCount {
+        /// The variable's value.
+        value: String,
+    },
+    /// The cluster runs a major version other than [`MAJOR`].
+    #[error("the cluster runs PostgreSQL {found}, the pool needs {MAJOR}")]
+    UnsupportedMajor {
+        /// The major version the cluster runs.
+        found: u32,
+    },
+    /// Connecting to a database failed.
+    #[error("connecting to {url}: {source}")]
+    Connect {
+        /// The database URL.
+        url: String,
+        /// The failure.
+        #[source]
+        source: ConnectionError,
+    },
+    /// A statement failed.
+    #[error(transparent)]
+    Query(#[from] diesel::result::Error),
+    /// Reading the catalog failed.
+    #[error(transparent)]
+    Read(#[from] PgDatabaseBuildError),
+}
+
+/// Quotes `identifier` for SQL.
+fn quote_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+/// The 64-bit FNV-1a hash of `bytes`, stable across Rust releases.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}

@@ -18,6 +18,8 @@ Not published on `crates.io` yet, so the registry and docs.rs badges are still m
 pg_diesel = { version = "*", default-features = false, features = ["serde", "postgres-16", "postgres-17"] }
 ```
 
+`test-support` adds `pg_diesel::test_support`, a pool of PostgreSQL 18 clusters that tests lease one at a time, natively when `PG_DIESEL_TESTDB_BIN` names a bin directory and in containers of the image under `testdb/` otherwise.
+
 ## Known limitations
 
 Columns of types Diesel cannot read are absent from the schemas: `anyarray`, the internal statistics types (`pg_ndistinct`, `pg_dependencies`, `pg_mcv_list`, `_pg_statistic`), and `aclitem`, which the server has no binary output function for. The last one removes every ACL column, `relacl` and `initprivs` among them.
