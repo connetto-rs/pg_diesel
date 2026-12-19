@@ -1,0 +1,41 @@
+---
+name: Test cluster image
+
+"on":
+  push:
+    paths:
+      - testdb/**
+      - .github/workflows/testdb-image.yml
+
+permissions: {}
+
+concurrency:
+  group: testdb-image-${{ github.ref }}
+  cancel-in-progress: false
+
+# Each push publishes the image under a tag naming its Dockerfile's content, and
+# `DEFAULT_IMAGE` pins the digest the summary prints.
+jobs:
+  publish:
+    name: Build and publish the test cluster image
+    if: github.repository == 'connetto-rs/pg_diesel'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and push the image
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="ghcr.io/connetto-rs/pg_diesel-testdb:pg18-$(git hash-object testdb/Dockerfile | cut -c1-12)"
+          echo "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          docker build --tag "$tag" testdb
+          docker push "$tag"
+          echo "Published \`$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")\`" >> "$GITHUB_STEP_SUMMARY"

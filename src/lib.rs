@@ -5,6 +5,8 @@ pub use pg_diesel_core::{
 };
 pub mod database;
 pub use database::PgDieselDatabase;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 /// The `PostgreSQL` 14 catalog, the version-independent tables and models
 /// beside the ones `PostgreSQL` 14 shapes its own way.
 #[cfg(feature = "postgres-14")]

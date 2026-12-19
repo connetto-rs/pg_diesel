@@ -53,7 +53,7 @@ jobs:
           - name: each PostgreSQL version alone
             feature-sets: postgres-14 postgres-15 postgres-16 postgres-17 postgres-18
           - name: every feature
-            feature-sets: postgres-14,postgres-15,postgres-16,postgres-17,postgres-18,serde,routines
+            feature-sets: postgres-14,postgres-15,postgres-16,postgres-17,postgres-18,serde,routines,test-support
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Install Rust
@@ -133,8 +133,24 @@ jobs:
       uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
       with:
         tool: cargo-llvm-cov
-    - name: Test every compiled version and measure coverage
-      run: cargo llvm-cov --workspace --all-targets --all-features --lcov --output-path target/lcov.info
+    - name: Install PostgreSQL 18 for the native cluster pool
+      run: |
+        sudo apt-get install -y postgresql-common
+        sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+        echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf > /dev/null
+        sudo apt-get install -y --no-install-recommends \
+          postgresql-18=18.7-1.pgdg26.04+5 \
+          postgresql-18-postgis-3=3.7.0+dfsg-3.pgdg26.04+1 \
+          postgresql-18-postgis-3-scripts=3.7.0+dfsg-3.pgdg26.04+1 \
+          postgresql-18-pgvector=1.0.0-1.pgdg26.04+1
+    - name: Test every compiled version and the native cluster pool
+      env:
+        PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
+      run: cargo llvm-cov --no-report --workspace --all-targets --all-features
+    - name: Test the container cluster pool
+      run: cargo llvm-cov --no-report --all-features --test test_support
+    - name: Measure coverage
+      run: cargo llvm-cov report --lcov --output-path target/lcov.info
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
