@@ -38,7 +38,7 @@ pub const DIR_VARIABLE: &str = "PG_DIESEL_TESTDB_DIR";
 pub const CLUSTERS_VARIABLE: &str = "PG_DIESEL_TESTDB_CLUSTERS";
 
 /// How long [`Pool::lease`] waits for a cluster unless told otherwise.
-const DEFAULT_LEASE_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_LEASE_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Where the clusters of a pool come from.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,7 +4,7 @@
 use diesel::connection::SimpleConnection;
 use diesel::dsl::exists;
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
+use diesel::sql_types::{BigInt, Integer, Nullable, Text};
 
 use super::{ADMIN_DATABASE, Endpoint, TestDbError, quote_identifier};
 use crate::v18::schema::pg_catalog::{
@@ -36,7 +36,10 @@ extern "SQL" {
 
     /// Terminates the backend `pid`, waiting up to `timeout` milliseconds for
     /// it to exit.
-    fn pg_terminate_backend(pid: Nullable<Integer>, timeout: BigInt) -> Nullable<Bool>;
+    fn pg_terminate_backend(
+        pid: Nullable<Integer>,
+        timeout: BigInt,
+    ) -> Nullable<diesel::sql_types::Bool>;
 }
 
 /// Drops every subscription, replication slot, database, role, role setting

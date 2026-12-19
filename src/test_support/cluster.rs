@@ -22,7 +22,7 @@ const INITDB_OPTIONS: [&str; 3] = [
 ];
 
 /// How long a starting cluster may take to accept connections.
-const READY_TIMEOUT: Duration = Duration::from_secs(120);
+const READY_TIMEOUT: Duration = Duration::from_mins(2);
 
 /// How many free ports a native start tries, since another process may bind
 /// a port between its probe and the server's bind.
