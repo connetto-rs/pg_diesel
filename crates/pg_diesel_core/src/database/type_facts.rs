@@ -39,6 +39,8 @@ struct PgDomainFacts {
 /// Owned identities and scalar conversion facts for one catalog row.
 #[derive(Debug)]
 struct PgTypeFacts {
+    /// The OID `pg_type` records the type under.
+    oid: u32,
     /// The qualified stored type name.
     identity: Arc<CatalogIdentity>,
     /// The catalog's type definition kind, when recognized.
@@ -73,6 +75,7 @@ impl PgTypeCatalog {
                 return Err(Error::DeserializationError("invalid type category".into()));
             };
             entries.push(PgTypeFacts {
+                oid: row.oid,
                 identity: objects.type_identity(row.oid).ok_or(Error::NotFound)?,
                 kind: match row.typtype.as_str() {
                     "b" => Some(TypeKind::Base),
@@ -110,6 +113,33 @@ impl PgTypeCatalog {
         database: &PgDieselDatabase,
         name: &TargetName<'_>,
     ) -> Option<TypeFacts<'_>> {
+        self.entry(name, || database.search_path())
+            .map(PgTypeFacts::borrowed)
+    }
+
+    /// Returns the OID of the type `name` names, qualified or along
+    /// `search_path`.
+    pub(super) fn oid_on_path<S: AsRef<str>>(
+        &self,
+        name: &TargetName<'_>,
+        search_path: &[(S, bool)],
+    ) -> Option<u32> {
+        self.entry(name, || {
+            search_path
+                .iter()
+                .map(|(schema, quoted)| (schema.as_ref(), *quoted))
+        })
+        .map(|entry| entry.oid)
+    }
+
+    /// Resolves `name` as `PostgreSQL` resolves a type name, searching the
+    /// session's temporary schema and `pg_catalog` ahead of `search_path`
+    /// unless the path lists them.
+    fn entry<'path, I: Iterator<Item = (&'path str, bool)>>(
+        &self,
+        name: &TargetName<'_>,
+        search_path: impl Fn() -> I,
+    ) -> Option<&PgTypeFacts> {
         let written = stored_identifier(name.name(), name.name_is_quoted());
         let qualified = |schema: &str, quoted| {
             let schema = stored_identifier(schema, quoted);
@@ -124,14 +154,14 @@ impl PgTypeCatalog {
                         .then_with(|| entry.identity.name.as_str().cmp(written.as_ref()))
                 })
                 .ok()?;
-            Some(self.entries[index].borrowed())
+            Some(&self.entries[index])
         };
         if let Some(schema) = name.schema() {
             return qualified(schema, name.schema_is_quoted());
         }
         let mut catalog_explicit = false;
         let mut temporary_explicit = false;
-        for (schema, quoted) in database.search_path() {
+        for (schema, quoted) in search_path() {
             let schema = stored_identifier(schema, quoted);
             catalog_explicit |= schema == "pg_catalog";
             temporary_explicit |= self.temporary_schema.as_deref() == Some(schema.as_ref());
@@ -147,9 +177,7 @@ impl PgTypeCatalog {
         if !catalog_explicit && let Some(facts) = qualified("pg_catalog", true) {
             return Some(facts);
         }
-        database
-            .search_path()
-            .find_map(|(schema, quoted)| qualified(schema, quoted))
+        search_path().find_map(|(schema, quoted)| qualified(schema, quoted))
     }
 }
 

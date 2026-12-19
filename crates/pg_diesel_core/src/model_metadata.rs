@@ -20,6 +20,7 @@ pub(crate) use pg_column::ColumnExpression;
 pub use pg_column::PgColumn;
 mod pg_data_type;
 pub use pg_data_type::PgDataType;
+pub(crate) use pg_data_type::vector_kind;
 mod trigger_metadata;
 pub use trigger_metadata::{
     TriggerConditionError, TriggerDefinitionError, TriggerMetadata, TriggerRow,
