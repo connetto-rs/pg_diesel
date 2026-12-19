@@ -43,6 +43,7 @@ pub enum CheckDefinitionError {
 /// A `pg_constraint` row of a check constraint, with the expression
 /// `pg_get_expr` prints for its `conbin`.
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct CheckRow {
     /// The name the constraint is recorded under.
     name: String,
@@ -76,24 +77,20 @@ pub struct PgCheckConstraint {
     no_inherit: bool,
 }
 
+/// A check constraint's table OID, name, the expression `pg_get_expr`
+/// prints, and whether it is validated, enforced and `NO INHERIT`.
+pub(crate) type CheckSourceRow = (u32, String, String, bool, bool, bool);
+
 impl PgCheckConstraint {
-    /// Loads the check constraints `pg_constraint` records for the tables
-    /// with the OIDs `table_oids` on a server of `version`, each with the
-    /// expression `pg_get_expr` prints for it, by the OID of the table, each
-    /// table's ordered by name.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `diesel::result::Error` if the query fails.
-    pub(crate) fn load_rows(
+    /// Fetches check constraint rows ordered by table and constraint name.
+    pub(crate) fn fetch_rows(
         table_oids: &[u32],
         version: ServerVersion,
         conn: &mut PgConnection,
-    ) -> Result<HashMap<u32, Vec<CheckRow>>, diesel::result::Error> {
+    ) -> Result<Vec<CheckSourceRow>, diesel::result::Error> {
         use crate::shared::schema::pg_catalog::pg_constraint;
 
-        let mut checks: HashMap<u32, Vec<CheckRow>> = HashMap::new();
-        for (table, name, printed, validated, enforced, no_inherit) in pg_constraint::table
+        pg_constraint::table
             .filter(pg_constraint::conrelid.eq_any(table_oids))
             .filter(pg_constraint::contype.eq("c"))
             .order_by((pg_constraint::conrelid, pg_constraint::conname))
@@ -105,8 +102,13 @@ impl PgCheckConstraint {
                 version.constraint_enforced(),
                 pg_constraint::connoinherit,
             ))
-            .load::<(u32, String, String, bool, bool, bool)>(conn)?
-        {
+            .load::<CheckSourceRow>(conn)
+    }
+
+    /// Groups check constraint rows by table OID.
+    pub(crate) fn group_rows(rows: Vec<CheckSourceRow>) -> HashMap<u32, Vec<CheckRow>> {
+        let mut checks: HashMap<u32, Vec<CheckRow>> = HashMap::new();
+        for (table, name, printed, validated, enforced, no_inherit) in rows {
             checks.entry(table).or_default().push(CheckRow {
                 name,
                 printed,
@@ -115,7 +117,7 @@ impl PgCheckConstraint {
                 no_inherit,
             });
         }
-        Ok(checks)
+        checks
     }
 
     /// Reads the check constraints `rows` of `table`.

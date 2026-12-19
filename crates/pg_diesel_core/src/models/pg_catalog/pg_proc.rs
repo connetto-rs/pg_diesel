@@ -4,6 +4,7 @@ use diesel::{PgConnection, Queryable, QueryableByName, Selectable};
 
 mod cached_queries;
 pub use cached_queries::ProcAclEntry;
+pub(crate) use cached_queries::aggregate_kind;
 
 /// Represents the `pg_proc` system catalog table in `PostgreSQL`.
 /// This table stores information about functions and procedures.
@@ -166,8 +167,9 @@ impl PgProc {
         cached_queries::load_descriptions(conn, functions)
     }
 
-    /// Loads `(function, kind)` pairs, one per aggregate among `functions`,
-    /// every one when `None`, `pg_aggregate` records.
+    /// Loads `(function, aggkind, aggnumdirectargs)` triples, one per
+    /// aggregate among `functions`, every one when `None`, `pg_aggregate`
+    /// records.
     ///
     /// # Errors
     ///
@@ -175,7 +177,7 @@ impl PgProc {
     pub fn load_aggregate_kinds(
         conn: &mut PgConnection,
         functions: Option<&[u32]>,
-    ) -> Result<Vec<(u32, sql_traits::structs::AggregateKind)>, diesel::result::Error> {
+    ) -> Result<Vec<(u32, String, i16)>, diesel::result::Error> {
         cached_queries::load_aggregate_kinds(conn, functions)
     }
 }

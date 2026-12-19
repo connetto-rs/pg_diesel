@@ -47,5 +47,28 @@ async fn written_json_follows_the_search_path_where_the_server_does() {
             server_shadows,
             "PostgreSQL {major}"
         );
+
+        #[cfg(feature = "serde")]
+        {
+            let rows = PgDieselDatabaseBuilder::default()
+                .connection(&mut connection)
+                .catalog(database_name)
+                .schema("app")
+                .tables(std::iter::empty::<(&str, &str)>())
+                .fetch()
+                .expect("the catalog reads");
+            let serialized = serde_json::to_string(&rows).expect("the rows serialize");
+            let reassembled: PgDieselDatabase =
+                serde_json::from_str::<pg_diesel::database::PgCatalogRows>(&serialized)
+                    .expect("the rows deserialize")
+                    .try_into()
+                    .expect("the rows assemble");
+            let written = reassembled.written_data_type(&json, &path);
+            assert_eq!(
+                written.base_type(&reassembled).is_some(),
+                server_shadows,
+                "PostgreSQL {major}, reassembled"
+            );
+        }
     }
 }

@@ -9,6 +9,7 @@ use crate::cached_sql::cached_sql;
 /// One privilege a relation's `pg_class.relacl` grants, as `aclexplode`
 /// lists it.
 #[derive(Debug, Clone, QueryableByName)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AclTableGrant {
     /// The role that granted the privilege, its OID when the role is gone.
     #[diesel(sql_type = diesel::sql_types::Text)]

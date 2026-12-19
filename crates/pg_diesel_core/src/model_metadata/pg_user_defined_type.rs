@@ -128,6 +128,19 @@ impl PgUserDefinedType {
         cache: &CatalogCache,
         conn: &mut PgConnection,
     ) -> Result<Vec<Self>, UserDefinedTypeError> {
+        Self::from_rows(Self::fetch_rows(schemas, conn)?, cache)
+    }
+
+    /// Reads the OID, name, schema and `typtype` of every user-defined type
+    /// of the schemas `schemas` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `diesel::result::Error` if the query fails.
+    pub(crate) fn fetch_rows(
+        schemas: &[String],
+        conn: &mut PgConnection,
+    ) -> Result<Vec<UserDefinedTypeRow>, diesel::result::Error> {
         // A composite type is one whose relation `pg_class` records as a
         // composite, so a table row type is not.
         let composite = pg_type::typtype.eq("c").and(
@@ -165,8 +178,23 @@ impl PgUserDefinedType {
                 pg_namespace::nspname,
                 pg_type::typtype,
             ))
-            .load::<(u32, String, String, String)>(conn)?
-            .into_iter()
+            .load::<UserDefinedTypeRow>(conn)
+    }
+
+    /// Builds the user-defined types of `rows`, with the labels of each enum
+    /// type and the attributes of each composite type as `cache` holds them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserDefinedTypeError::EnumLabelsMissing`] if `cache` holds
+    /// no labels for an enum type, and
+    /// [`UserDefinedTypeError::CompositeAttributesMissing`] if `cache` holds
+    /// no complete attributes for a composite type.
+    pub(crate) fn from_rows(
+        rows: Vec<UserDefinedTypeRow>,
+        cache: &CatalogCache,
+    ) -> Result<Vec<Self>, UserDefinedTypeError> {
+        rows.into_iter()
             .map(|(oid, name, schema, typtype)| {
                 let kind = match typtype.as_str() {
                     "c" => UserDefinedTypeKind::Composite,
@@ -209,3 +237,7 @@ impl PgUserDefinedType {
             .collect()
     }
 }
+
+/// The `pg_type` columns a user-defined type reads, its OID, name, schema
+/// and `typtype`.
+pub(crate) type UserDefinedTypeRow = (u32, String, String, String);

@@ -115,7 +115,8 @@ pub use sql_implementation_info::SqlImplementationInfo;
 pub use sql_parts::SqlParts;
 pub use sql_sizing::SqlSizing;
 pub(crate) use table::{
-    AttributeFacts, IndexRow, LoadedTable, TableFacts, TableRows, attributes, indices,
+    AttributeFacts, IndexRow, LoadedTable, RelationIndexRows, TableCatalogRows, TableFacts,
+    TableRows,
 };
 pub use table::{Table, TableMetadataError};
 pub use table_privileges::TablePrivileges;

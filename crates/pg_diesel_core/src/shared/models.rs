@@ -4,6 +4,7 @@ use diesel::{Queryable, Selectable};
 
 /// The columns of a `pg_index` row the catalog loaders read.
 #[derive(Clone, Queryable, Selectable, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[diesel(table_name = super::schema::pg_catalog::pg_index)]
 pub(crate) struct PgIndex {
     /// The OID of the index.

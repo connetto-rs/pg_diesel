@@ -50,22 +50,20 @@ impl PgOperatorEntry {
         self.oid
     }
 
-    /// Loads operator signatures and relations in catalog slice order.
+    /// Reads every `pg_operator` row, ordered by OID.
     ///
     /// # Errors
     ///
-    /// Returns an error if a catalog query fails or an operator kind is unsupported.
-    pub(crate) fn load(
+    /// Returns an error if the catalog query fails.
+    pub(crate) fn fetch_models(
         connection: &mut PgConnection,
-        objects: &mut CatalogObjects<'_>,
-    ) -> Result<Vec<Self>, diesel::result::Error> {
+    ) -> Result<Vec<PgOperator>, diesel::result::Error> {
         use crate::schema::pg_catalog::pg_operator::pg_operator;
 
-        let models = pg_operator::table
+        pg_operator::table
             .order(pg_operator::oid)
             .select(PgOperator::as_select())
-            .load::<PgOperator>(connection)?;
-        Self::from_models(models, objects)
+            .load::<PgOperator>(connection)
     }
 
     /// Builds operator signatures and relations from `models`, ordered by

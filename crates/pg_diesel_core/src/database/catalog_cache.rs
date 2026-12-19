@@ -22,6 +22,7 @@ pub const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
 
 /// A live composite attribute with its declared type and collation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, diesel::Queryable)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CompositeAttribute {
     /// The stored field name.
     pub name: String,
@@ -78,107 +79,108 @@ pub struct CatalogCache {
     enum_labels: HashMap<u32, Arc<[String]>>,
 }
 
-impl CatalogCache {
-    /// Reads every lookup table this cache answers from.
-    ///
-    /// # Errors
-    ///
-    /// * If one of the catalogs cannot be read.
-    pub fn load(conn: &mut PgConnection) -> Result<Self, diesel::result::Error> {
-        Self::load_reaching(conn, None)
-    }
+/// The composite relations a read covered beside their live attributes, each
+/// attribute beside its relation.
+type CompositeRows = (Vec<u32>, Vec<(u32, CompositeAttribute)>);
 
-    /// Reads every lookup table this cache answers from, the attributes of
-    /// only the composites `reach` reaches when given.
+/// The catalog rows a [`CatalogCache`] answers from, as the server returned
+/// them.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct CatalogCacheRows {
+    /// Every `pg_type` row.
+    types: Vec<PgType>,
+    /// Each type's OID beside the name `format_type` prints for it.
+    type_names: Vec<(u32, String)>,
+    /// Each `pg_roles` OID beside its name.
+    roles: Vec<(Option<u32>, Option<String>)>,
+    /// Each `pg_namespace` OID beside its name.
+    namespaces: Vec<(u32, String)>,
+    /// Each `pg_language` OID beside its name.
+    languages: Vec<(u32, String)>,
+    /// Each collation's namespace OID, name and determinism.
+    collations: Vec<(u32, String, bool)>,
+    /// Each `pg_range` row's range, subtype and multirange OIDs.
+    ranges: Vec<(u32, u32, u32)>,
+    /// The composite relations whose attributes were read, those without
+    /// live attributes included.
+    composite_relations: Vec<u32>,
+    /// The live attributes of the composite relations in `attnum` order,
+    /// each beside its relation.
+    composite_attributes: Vec<(u32, CompositeAttribute)>,
+    /// Each enum label beside its type, in type and sort order.
+    enum_labels: Vec<(u32, String)>,
+}
+
+impl CatalogCacheRows {
+    /// Reads the rows of every lookup table a cache answers from, the
+    /// attributes of only the composites `reach` reaches when given.
     ///
     /// # Errors
     ///
     /// * If one of the catalogs cannot be read.
-    pub(crate) fn load_reaching(
+    pub(crate) fn fetch(
         conn: &mut PgConnection,
         reach: Option<TypeReach<'_>>,
     ) -> Result<Self, diesel::result::Error> {
         use crate::{
             schema::pg_catalog::{
-                pg_language::pg_language, pg_namespace::pg_namespace, pg_range::pg_range,
-                pg_roles::pg_roles, pg_type::pg_type,
+                pg_enum::pg_enum, pg_language::pg_language, pg_namespace::pg_namespace,
+                pg_range::pg_range, pg_roles::pg_roles, pg_type::pg_type,
             },
             shared::schema::pg_catalog::pg_collation,
         };
 
-        let types: HashMap<u32, PgType> = pg_type::table
+        let types: Vec<PgType> = pg_type::table
             .select(PgType::as_select())
-            .load::<PgType>(conn)?
-            .into_iter()
-            .map(|pg_type| (pg_type.oid, pg_type))
-            .collect();
-
+            .load::<PgType>(conn)?;
         // The name a type reads as is the session's own print of it, no type
         // modifier.
         let type_names = pg_type::table
             .select((pg_type::oid, cached_sql::<Text>("format_type(oid, NULL)")))
-            .load::<(u32, String)>(conn)?
-            .into_iter()
-            .collect();
-
+            .load::<(u32, String)>(conn)?;
         let roles = pg_roles::table
             .select((pg_roles::oid, pg_roles::rolname))
-            .load::<(Option<u32>, Option<String>)>(conn)?
-            .into_iter()
-            .filter_map(|(oid, name)| Some((oid?, name?)))
-            .collect();
-
-        let namespaces: HashMap<u32, String> = pg_namespace::table
+            .load::<(Option<u32>, Option<String>)>(conn)?;
+        let namespaces = pg_namespace::table
             .select((pg_namespace::oid, pg_namespace::nspname))
-            .load::<(u32, String)>(conn)?
-            .into_iter()
-            .collect();
-
+            .load::<(u32, String)>(conn)?;
         let languages = pg_language::table
             .select((pg_language::oid, pg_language::lanname))
-            .load::<(u32, String)>(conn)?
-            .into_iter()
-            .collect();
-
+            .load::<(u32, String)>(conn)?;
         let collations = pg_collation::table
             .select((
                 pg_collation::collnamespace,
                 pg_collation::collname,
                 pg_collation::collisdeterministic,
             ))
-            .load::<(u32, String, bool)>(conn)?
-            .into_iter()
-            .filter_map(|(namespace, name, deterministic)| {
-                Some(((namespaces.get(&namespace)?.clone(), name), deterministic))
-            })
-            .collect();
-
-        // A range type and the multirange it brings both hold the subtype.
-        let range_subtypes: HashMap<u32, u32> = pg_range::table
+            .load::<(u32, String, bool)>(conn)?;
+        let ranges = pg_range::table
             .select((
                 pg_range::rngtypid,
                 pg_range::rngsubtype,
                 pg_range::rngmultitypid,
             ))
-            .load::<(u32, u32, u32)>(conn)?
-            .into_iter()
-            .flat_map(|(range, subtype, multirange)| [(range, subtype), (multirange, subtype)])
-            .collect();
+            .load::<(u32, u32, u32)>(conn)?;
 
-        let composite_attributes = match reach {
+        let (composite_relations, composite_attributes) = match reach {
             None => {
                 let relations: Vec<u32> = types
-                    .values()
+                    .iter()
                     .filter(|data_type| data_type.typtype == "c" && data_type.typrelid != 0)
                     .map(|data_type| data_type.typrelid)
                     .collect();
-                Self::load_composite_attributes(conn, &relations)?
+                let attributes = Self::fetch_composite_attributes(conn, &relations)?;
+                (relations, attributes)
             }
             Some(reach) => {
-                Self::load_reached_composites(conn, &types, &namespaces, &range_subtypes, reach)?
+                Self::fetch_reached_composites(conn, &types, &namespaces, &ranges, reach)?
             }
         };
-        let enum_labels = Self::load_enum_labels(conn, &types)?;
+        let enum_labels = pg_enum::table
+            .order((pg_enum::enumtypid.asc(), pg_enum::enumsortorder.asc()))
+            .select((pg_enum::enumtypid, pg_enum::enumlabel))
+            .load::<(u32, String)>(conn)?;
 
         Ok(Self {
             types,
@@ -187,48 +189,35 @@ impl CatalogCache {
             namespaces,
             languages,
             collations,
-            range_subtypes,
+            ranges,
+            composite_relations,
             composite_attributes,
             enum_labels,
         })
     }
 
-    /// Loads enum labels in sort order, retaining empty enum types.
-    fn load_enum_labels(
+    /// Reads the attributes of the composites the types of `reach` reach
+    /// through array elements, domain bases, range subtypes and attributes,
+    /// returning the relations read beside their attributes.
+    fn fetch_reached_composites(
         conn: &mut PgConnection,
-        types: &HashMap<u32, PgType>,
-    ) -> Result<HashMap<u32, Arc<[String]>>, diesel::result::Error> {
-        use crate::schema::pg_catalog::pg_enum::pg_enum;
-
-        let mut rows = pg_enum::table
-            .order((pg_enum::enumtypid.asc(), pg_enum::enumsortorder.asc()))
-            .select((pg_enum::enumtypid, pg_enum::enumlabel))
-            .load::<(u32, String)>(conn)?
-            .into_iter()
-            .peekable();
-        let mut enums = HashMap::new();
-        while let Some((oid, label)) = rows.next() {
-            let mut labels = vec![label];
-            while let Some((_, label)) = rows.next_if(|(next, _)| *next == oid) {
-                labels.push(label);
-            }
-            enums.insert(oid, Arc::from(labels));
-        }
-        for row in types.values().filter(|row| row.typtype == "e") {
-            enums.entry(row.oid).or_insert_with(|| Arc::from([]));
-        }
-        Ok(enums)
-    }
-
-    /// Loads the attributes of the composites the types of `reach` reach
-    /// through array elements, domain bases, range subtypes and attributes.
-    fn load_reached_composites(
-        conn: &mut PgConnection,
-        types: &HashMap<u32, PgType>,
-        namespaces: &HashMap<u32, String>,
-        range_subtypes: &HashMap<u32, u32>,
+        types: &[PgType],
+        namespaces: &[(u32, String)],
+        ranges: &[(u32, u32, u32)],
         reach: TypeReach<'_>,
-    ) -> Result<HashMap<u32, Vec<Arc<CompositeAttribute>>>, diesel::result::Error> {
+    ) -> Result<CompositeRows, diesel::result::Error> {
+        let types: HashMap<u32, &PgType> = types
+            .iter()
+            .map(|data_type| (data_type.oid, data_type))
+            .collect();
+        let namespaces: HashMap<u32, &str> = namespaces
+            .iter()
+            .map(|(oid, name)| (*oid, name.as_str()))
+            .collect();
+        let range_subtypes: HashMap<u32, u32> = ranges
+            .iter()
+            .flat_map(|(range, subtype, multirange)| [(*range, *subtype), (*multirange, *subtype)])
+            .collect();
         let mut pending: Vec<u32> = reach.types.to_vec();
         pending.extend(
             types
@@ -236,12 +225,13 @@ impl CatalogCache {
                 .filter(|data_type| {
                     namespaces
                         .get(&data_type.typnamespace)
-                        .is_some_and(|schema| reach.schemas.contains(schema))
+                        .is_some_and(|schema| reach.schemas.iter().any(|reached| reached == schema))
                 })
                 .map(|data_type| data_type.oid),
         );
         let mut seen: HashSet<u32> = HashSet::new();
-        let mut composite_attributes = HashMap::new();
+        let mut read_relations = Vec::new();
+        let mut composite_attributes = Vec::new();
         loop {
             let mut relations = Vec::new();
             while let Some(oid) = pending.pop() {
@@ -262,30 +252,27 @@ impl CatalogCache {
                 }
             }
             if relations.is_empty() {
-                return Ok(composite_attributes);
+                return Ok((read_relations, composite_attributes));
             }
-            let read = Self::load_composite_attributes(conn, &relations)?;
-            pending.extend(read.values().flatten().map(|attribute| attribute.type_oid));
+            let read = Self::fetch_composite_attributes(conn, &relations)?;
+            pending.extend(read.iter().map(|(_, attribute)| attribute.type_oid));
+            read_relations.extend(relations);
             composite_attributes.extend(read);
         }
     }
 
-    /// Loads the live attributes of the composite `relations`, retaining
-    /// empty relations.
-    fn load_composite_attributes(
+    /// Reads the live attributes of the composite `relations` in `attnum`
+    /// order, each beside its relation.
+    fn fetch_composite_attributes(
         conn: &mut PgConnection,
         relations: &[u32],
-    ) -> Result<HashMap<u32, Vec<Arc<CompositeAttribute>>>, diesel::result::Error> {
+    ) -> Result<Vec<(u32, CompositeAttribute)>, diesel::result::Error> {
         use crate::{
             schema::pg_catalog::{pg_namespace::pg_namespace, pg_type::pg_type},
             shared::schema::pg_catalog::{pg_attribute, pg_collation},
         };
 
-        let mut composite_attributes: HashMap<u32, Vec<Arc<CompositeAttribute>>> = relations
-            .iter()
-            .map(|relation| (*relation, Vec::new()))
-            .collect();
-        let attributes = pg_attribute::table
+        pg_attribute::table
             .left_join(pg_type::table.on(pg_type::oid.eq(pg_attribute::atttypid)))
             .left_join(
                 pg_collation::table.on(pg_collation::oid
@@ -314,14 +301,86 @@ impl CatalogCache {
                         .nullable(),
                 ),
             ))
-            .load::<(u32, CompositeAttribute)>(conn)?;
-        for (relation, attribute) in attributes {
+            .load::<(u32, CompositeAttribute)>(conn)
+    }
+}
+
+impl CatalogCache {
+    /// Reads every lookup table this cache answers from.
+    ///
+    /// # Errors
+    ///
+    /// * If one of the catalogs cannot be read.
+    pub fn load(conn: &mut PgConnection) -> Result<Self, diesel::result::Error> {
+        CatalogCacheRows::fetch(conn, None).map(Self::from_rows)
+    }
+
+    /// Indexes the fetched `rows` by OID.
+    pub(crate) fn from_rows(rows: CatalogCacheRows) -> Self {
+        let CatalogCacheRows {
+            types,
+            type_names,
+            roles,
+            namespaces,
+            languages,
+            collations,
+            ranges,
+            composite_relations,
+            composite_attributes: attribute_rows,
+            enum_labels: label_rows,
+        } = rows;
+        let namespaces: HashMap<u32, String> = namespaces.into_iter().collect();
+        let collations = collations
+            .into_iter()
+            .filter_map(|(namespace, name, deterministic)| {
+                Some(((namespaces.get(&namespace)?.clone(), name), deterministic))
+            })
+            .collect();
+        // A range type and the multirange it brings both hold the subtype.
+        let range_subtypes = ranges
+            .into_iter()
+            .flat_map(|(range, subtype, multirange)| [(range, subtype), (multirange, subtype)])
+            .collect();
+        let mut composite_attributes: HashMap<u32, Vec<Arc<CompositeAttribute>>> =
+            composite_relations
+                .into_iter()
+                .map(|relation| (relation, Vec::new()))
+                .collect();
+        for (relation, attribute) in attribute_rows {
             composite_attributes
                 .entry(relation)
                 .or_default()
                 .push(Arc::new(attribute));
         }
-        Ok(composite_attributes)
+        let mut label_rows = label_rows.into_iter().peekable();
+        let mut enum_labels: HashMap<u32, Arc<[String]>> = HashMap::new();
+        while let Some((oid, label)) = label_rows.next() {
+            let mut labels = vec![label];
+            while let Some((_, label)) = label_rows.next_if(|(next, _)| *next == oid) {
+                labels.push(label);
+            }
+            enum_labels.insert(oid, Arc::from(labels));
+        }
+        for row in types.iter().filter(|row| row.typtype == "e") {
+            enum_labels.entry(row.oid).or_insert_with(|| Arc::from([]));
+        }
+        Self {
+            types: types
+                .into_iter()
+                .map(|pg_type| (pg_type.oid, pg_type))
+                .collect(),
+            type_names: type_names.into_iter().collect(),
+            roles: roles
+                .into_iter()
+                .filter_map(|(oid, name)| Some((oid?, name?)))
+                .collect(),
+            namespaces,
+            languages: languages.into_iter().collect(),
+            collations,
+            range_subtypes,
+            composite_attributes,
+            enum_labels,
+        }
     }
 
     /// Returns the type recorded under `oid`.

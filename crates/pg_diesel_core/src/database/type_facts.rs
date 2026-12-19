@@ -57,18 +57,45 @@ struct PgTypeFacts {
     array_type: Option<Arc<CatalogIdentity>>,
 }
 
-impl PgTypeCatalog {
-    /// Loads all type facts using shared catalog identities.
-    pub(super) fn load(
-        connection: &mut PgConnection,
-        cache: &CatalogCache,
-        objects: &mut CatalogObjects<'_>,
-    ) -> Result<Self, Error> {
+/// The server facts type conversion reads beside the `pg_type` rows.
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(super) struct TypeFactsRows {
+    /// The OID of `array_subscript_handler`, the subscript handler of every
+    /// true array type.
+    array_handler: u32,
+    /// The OID of the reading session's temporary schema, zero when none is
+    /// allocated.
+    temporary_namespace: u32,
+}
+
+impl TypeFactsRows {
+    /// Reads the subscript handler and the session's temporary schema.
+    pub(super) fn fetch(connection: &mut PgConnection) -> Result<Self, Error> {
         let (array_handler, temporary_namespace): (u32, u32) = diesel::select((
             cached_sql::<Oid>("'pg_catalog.array_subscript_handler'::regproc::oid"),
             cached_sql::<Oid>("pg_my_temp_schema()"),
         ))
         .get_result(connection)?;
+        Ok(Self {
+            array_handler,
+            temporary_namespace,
+        })
+    }
+}
+
+impl PgTypeCatalog {
+    /// Builds the type facts of every type `cache` holds from `rows`, using
+    /// shared catalog identities.
+    pub(super) fn from_rows(
+        rows: TypeFactsRows,
+        cache: &CatalogCache,
+        objects: &mut CatalogObjects<'_>,
+    ) -> Result<Self, Error> {
+        let TypeFactsRows {
+            array_handler,
+            temporary_namespace,
+        } = rows;
         let mut entries = Vec::with_capacity(cache.types().len());
         for row in cache.types() {
             let [category] = row.typcategory.as_bytes() else {

@@ -62,6 +62,7 @@ pub struct TriggerMetadata {
 
 /// The catalog facts a trigger row loads beside its `pg_trigger` row.
 #[derive(Debug, diesel::Queryable)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TriggerRow {
     /// The `pg_trigger` row.
     trigger: PgTrigger,

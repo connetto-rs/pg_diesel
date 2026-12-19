@@ -6,6 +6,7 @@ use crate::schema::pg_catalog::{pg_extension::pg_extension, pg_namespace::pg_nam
 
 /// An extension read from `pg_extension`, beside the schema it landed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PgExtensionEntry {
     /// The stored name of the extension, in exact case.
     name: String,
