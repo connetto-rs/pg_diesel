@@ -1061,6 +1061,7 @@ impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDiesel
                 types,
                 stored: crate::model_metadata::StoredExpressions::load(connection, &cache)?,
                 cache,
+                server: Some(version),
             }))))
     }
 }
