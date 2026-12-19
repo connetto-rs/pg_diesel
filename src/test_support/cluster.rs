@@ -321,3 +321,93 @@ fn run(command: &mut Command) -> Result<String, TestDbError> {
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{TestDbError, close_on_exec_beyond_standard, running_port};
+    use std::path::Path;
+
+    /// A bin directory under `dir` whose `pg_ctl` is `program`, which a link
+    /// provides since a freshly written script can fail to execute while
+    /// another test's fork still holds it open for writing.
+    fn fake_bin(dir: &Path, program: &str) -> std::path::PathBuf {
+        let bin = dir.join("bin");
+        std::fs::create_dir(&bin).expect("the bin directory");
+        std::os::unix::fs::symlink(program, bin.join("pg_ctl")).expect("the fake pg_ctl");
+        bin
+    }
+
+    /// A data directory under `dir` whose `postmaster.pid` holds `contents`.
+    fn data_with_pid_file(dir: &Path, contents: &str) -> std::path::PathBuf {
+        let data = dir.join("data");
+        std::fs::create_dir(&data).expect("the data directory");
+        std::fs::write(data.join("postmaster.pid"), contents).expect("the pid file");
+        data
+    }
+
+    #[test]
+    fn a_pid_file_of_a_cluster_pg_ctl_reports_down_means_no_running_cluster() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let data = data_with_pid_file(dir.path(), "1\n/data\n0\n5432\n");
+        let found = running_port(&fake_bin(dir.path(), "/bin/false"), &data).expect("no error");
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn the_port_comes_from_the_fourth_line_of_the_pid_file() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let data = data_with_pid_file(dir.path(), "1\n/data\n0\n54321\n");
+        let found = running_port(&fake_bin(dir.path(), "/bin/true"), &data).expect("no error");
+        assert_eq!(found, Some(54321));
+    }
+
+    #[test]
+    fn a_pid_file_without_a_port_is_reported() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let data = data_with_pid_file(dir.path(), "1\n/data\n");
+        let found = running_port(&fake_bin(dir.path(), "/bin/true"), &data);
+        assert!(
+            matches!(&found, Err(TestDbError::Output { output, .. }) if output == "1\n/data\n"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_pid_file_is_reported() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("postmaster.pid")).expect("a directory as pid file");
+        let found = running_port(&fake_bin(dir.path(), "/bin/true"), &data);
+        assert!(
+            matches!(
+                found,
+                Err(TestDbError::Io {
+                    action: "reading",
+                    ..
+                })
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_pg_ctl_is_reported() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let data = data_with_pid_file(dir.path(), "1\n/data\n0\n5432\n");
+        let found = running_port(&dir.path().join("missing"), &data);
+        assert!(matches!(found, Err(TestDbError::Spawn { .. })), "{found:?}");
+    }
+
+    #[test]
+    fn descriptors_above_standard_error_are_marked_close_on_exec() {
+        // SAFETY: duplicating standard error yields a descriptor without close-on-exec.
+        let descriptor = unsafe { libc::dup(2) };
+        assert!(descriptor > 2, "the duplicate: {descriptor}");
+        close_on_exec_beyond_standard().expect("the marking");
+        // SAFETY: `descriptor` is open and owned by this test.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+        // SAFETY: as above, and closed exactly once.
+        unsafe { libc::close(descriptor) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    }
+}

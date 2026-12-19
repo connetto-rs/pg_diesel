@@ -4,8 +4,8 @@
 
 use core::num::NonZeroUsize;
 use core::time::Duration;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
@@ -75,7 +75,7 @@ fn leave_leftovers(lease: &Lease) {
              ALTER ROLE ALL SET search_path = \"$user\", public, postgis;
              ALTER ROLE postgres SET work_mem = '8MB';
              ALTER ROLE ALL IN DATABASE postgres SET work_mem = '7MB';
-             ALTER ROLE leftover_role IN DATABASE postgres SET work_mem = '6MB';
+             ALTER ROLE postgres IN DATABASE postgres SET work_mem = '6MB';
              CREATE TABLE leftover_table (id integer);",
         )
         .expect("the cluster-wide leftovers");
@@ -256,38 +256,48 @@ fn a_cluster_of_another_major_is_refused() {
     pool.stop_idle().expect("the clusters stop");
 }
 
-#[test]
-fn a_stopped_container_restarts_on_the_next_lease() {
-    let dir = pool_dir("a_stopped_container_restarts_on_the_next_lease");
-    let pool = Pool::new(
-        ClusterSource::Image {
-            reference: pg_diesel::test_support::DEFAULT_IMAGE.to_owned(),
-        },
-        &dir,
-        NonZeroUsize::MIN,
-    );
-    pool.lease()
-        .expect("the first lease")
-        .close()
-        .expect("the release");
-    let root = std::fs::read_dir(&dir)
+/// Stops the only cluster of the pool in `dir` behind the pool's back.
+fn stop_behind_the_pool(dir: &Path) {
+    let root = std::fs::read_dir(dir)
         .expect("the pool directory")
         .next()
         .expect("the pool root")
         .expect("the pool root entry")
         .path();
-    let container = Command::new("docker")
-        .args(["ps", "--quiet", "--filter"])
-        .arg(format!("label=pg_diesel.testdb={}", root.display()))
-        .output()
-        .expect("docker ps");
-    let container = String::from_utf8(container.stdout).expect("a container id");
-    let stopped = Command::new("docker")
-        .args(["stop", container.trim()])
-        .stdout(std::process::Stdio::null())
+    let mut command = match ClusterSource::from_env() {
+        ClusterSource::Native { bin } => {
+            let mut command = Command::new(bin.join("pg_ctl"));
+            command
+                .args(["stop", "-m", "fast", "-w", "-D"])
+                .arg(root.join("slot-0").join("data"));
+            command
+        }
+        ClusterSource::Image { .. } => {
+            let container = Command::new("docker")
+                .args(["ps", "--quiet", "--filter"])
+                .arg(format!("label=pg_diesel.testdb={}", root.display()))
+                .output()
+                .expect("docker ps");
+            let container = String::from_utf8(container.stdout).expect("a container id");
+            let mut command = Command::new("docker");
+            command.args(["stop", container.trim()]);
+            command
+        }
+    };
+    let stopped = command
+        .stdout(Stdio::null())
         .status()
-        .expect("docker stop");
-    assert!(stopped.success());
+        .expect("the stop command");
+    assert!(stopped.success(), "the stop: {stopped}");
+}
+
+#[test]
+fn a_cluster_stopped_under_a_lease_restarts_on_the_next_lease() {
+    let name = "a_cluster_stopped_under_a_lease_restarts_on_the_next_lease";
+    let pool = own_pool(name, 1);
+    let lease = pool.lease().expect("the first lease");
+    stop_behind_the_pool(&pool_dir(name));
+    drop(lease);
     let lease = pool.lease().expect("the lease after the stop");
     lease
         .create_database()

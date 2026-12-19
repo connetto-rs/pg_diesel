@@ -585,6 +585,7 @@ mod tests {
         BIN_VARIABLE, CLUSTERS_VARIABLE, ClusterSource, DEFAULT_IMAGE, DIR_VARIABLE,
         IMAGE_VARIABLE, Pool, TestDbError,
     };
+    use core::num::NonZeroUsize;
     use std::ffi::OsString;
     use std::path::Path;
 
@@ -641,6 +642,30 @@ mod tests {
             }
         );
         assert_eq!(pool.root.parent(), Some(Path::new("/target")));
+    }
+
+    #[test]
+    fn an_unopenable_lock_file_is_reported_before_any_cluster_starts() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let pool = Pool::new(
+            ClusterSource::Native {
+                bin: dir.path().join("missing"),
+            },
+            dir.path(),
+            NonZeroUsize::MIN,
+        );
+        std::fs::create_dir_all(pool.root.join("slot-0.lock")).expect("a directory as lock file");
+        let refused = pool.lease();
+        assert!(
+            matches!(
+                refused,
+                Err(TestDbError::Io {
+                    action: "opening",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]
