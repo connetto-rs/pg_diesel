@@ -49,6 +49,9 @@ pub struct PgCatalogMetadata {
     /// The catalog rows the read built its data types from, which types
     /// written in statement text are built from too.
     cache: CatalogCache,
+    /// The version of the server the catalog was read from, `None` for a
+    /// catalog read from none.
+    server: Option<ServerVersion>,
 }
 
 /// The kinds of schema object a database read through `pg_catalog` holds.
