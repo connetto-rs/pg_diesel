@@ -274,5 +274,6 @@ mod tests {
         assert_eq!((element, dimensions), (&written("varchar(3)"), 2));
         let scalar = written("text");
         assert_eq!(array_layers(&scalar), Some((&scalar, 0)));
+        assert_eq!(array_layers(&DataType::Array(ArrayElemTypeDef::None)), None);
     }
 }

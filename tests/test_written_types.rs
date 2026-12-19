@@ -47,13 +47,16 @@ async fn written_types_resolve_along_the_given_search_path() {
             "CREATE SCHEMA app;
              CREATE DOMAIN app.score AS numeric(5, 2);
              CREATE TYPE app.mood AS ENUM ('sad', 'happy');
-             CREATE DOMAIN app.text AS varchar(3);",
+             CREATE DOMAIN app.text AS varchar(3);
+             CREATE SCHEMA other;
+             CREATE TYPE other.pair AS (left_value integer);",
         )
         .expect("fixture");
     let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
         .connection(&mut connection)
         .catalog("postgres")
         .schema("app")
+        .tables(std::iter::empty::<(&str, &str)>())
         .try_into()
         .expect("catalog");
     let app = [("app", false)];
@@ -118,4 +121,19 @@ async fn written_types_resolve_along_the_given_search_path() {
     let modified_enum = resolve("app.mood(3)", &app);
     assert!(modified_enum.enumeration(&database).is_some());
     assert_eq!(modified_enum.typmod(&database), None);
+
+    let modified_array = resolve("app.mood(3)[]", &app);
+    assert_eq!(modified_array.typmod(&database), None);
+    let element = modified_array.array_element(&database).expect("an element");
+    assert!(element.enumeration(&database).is_some());
+    assert_eq!(element.typmod(&database), None);
+
+    // A table selection reads no attribute of a composite outside its schemas.
+    let unread = resolve("other.pair", &app);
+    assert_eq!(unread.name(&database), "other.pair");
+    assert!(unread.structured_fields(&database).is_none());
+
+    let catalog_qualified = resolve("postgres.app.score", &app);
+    assert_eq!(catalog_qualified.name(&database), "postgres.app.score");
+    assert!(catalog_qualified.base_type(&database).is_none());
 }
