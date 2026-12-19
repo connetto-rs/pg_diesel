@@ -38,24 +38,6 @@ pub enum RoleSettingError {
 }
 
 impl PgDbRoleSetting {
-    /// Loads the `ALTER ROLE ... SET` entries that reach the database
-    /// `catalog`, those for every database and those for `catalog` itself, one
-    /// [`RoleSetting`] per `name=value` entry in the order `setconfig` keeps.
-    ///
-    /// A setting for a role no longer in `cache` is left out.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`RoleSettingError`] when a query fails or sql-traits
-    /// refuses a setting.
-    pub fn load_settings(
-        catalog: &str,
-        cache: &CatalogCache,
-        conn: &mut PgConnection,
-    ) -> Result<Vec<RoleSetting>, RoleSettingError> {
-        Self::settings_from_rows(Self::fetch_rows(catalog, conn)?, catalog, cache)
-    }
-
     /// Reads the `pg_db_role_setting` rows that reach the database
     /// `catalog`, those for every database and those for `catalog` itself.
     ///

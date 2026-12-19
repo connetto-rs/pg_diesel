@@ -3582,6 +3582,33 @@ async fn fetched_rows_record_the_reading_session_and_refuse_another_format() {
         assert_eq!(header.search_path(), ["app", "public"]);
         assert_eq!(header.server_version().major(), major);
         assert_eq!(header.format_version(), CATALOG_ROWS_FORMAT_VERSION);
+        assert_eq!(rows.schemas(), ["app", "public"]);
+        assert_eq!(rows.table_selection(), None);
+        let built_from = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| {
+                String::from_utf8(output.stdout)
+                    .expect("git prints UTF-8")
+                    .trim()
+                    .to_owned()
+            });
+        assert_eq!(header.pg_diesel_revision(), built_from.as_deref());
+
+        let selected = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schemas(["app", "public"])
+            .tables([("app", "items")])
+            .fetch()
+            .expect("the selected table is fetched");
+        assert_eq!(
+            selected.table_selection(),
+            Some(&[("app".to_owned(), "items".to_owned())][..])
+        );
 
         #[cfg(feature = "serde")]
         {

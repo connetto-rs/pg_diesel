@@ -193,19 +193,6 @@ impl PgSequenceEntry {
         self.parameters
     }
 
-    /// Loads every sequence of the schemas `schemas` names, with the owner
-    /// and origin each one resolves to.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `diesel::result::Error` if a query fails.
-    pub fn load_all(
-        schemas: &[String],
-        conn: &mut PgConnection,
-    ) -> Result<Vec<Self>, diesel::result::Error> {
-        SequenceRows::fetch(schemas, conn).map(Self::from_rows)
-    }
-
     /// Builds every sequence `rows` holds, with the owner and origin each
     /// one resolves to.
     pub(crate) fn from_rows(rows: SequenceRows) -> Vec<Self> {

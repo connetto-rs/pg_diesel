@@ -147,23 +147,6 @@ impl PgDomainEntry {
         &self.checks
     }
 
-    /// Loads every domain of the schemas `schemas` names, with the default
-    /// and checks `pg_get_expr` prints under the reading session's search
-    /// path.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `diesel::result::Error` if a query fails, and
-    /// [`DomainDefinitionError`] if a domain's base type cannot be read from
-    /// the cache or one of its expressions does not parse.
-    pub fn load_all(
-        schemas: &[String],
-        cache: &CatalogCache,
-        conn: &mut PgConnection,
-    ) -> Result<Vec<Self>, DomainDefinitionError> {
-        Self::from_rows(DomainRows::fetch(schemas, conn)?, cache)
-    }
-
     /// Builds every domain `rows` holds, reading base types from `cache`.
     ///
     /// # Errors
