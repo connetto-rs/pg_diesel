@@ -149,7 +149,7 @@ const KEY_ROWS: &str = "SELECT ss.roid AS table_oid, \
 /// key order, as the `information_schema` views show them to the reader.
 type Keys = (HashMap<u32, Vec<KeyUsage>>, HashMap<u32, Vec<String>>);
 
-/// Fetches the raw `keys` catalog rows.
+/// Fetches the `key_column_usage` rows of the tables `table_oids` names.
 fn fetch_keys(
     table_oids: &[u32],
     conn: &mut PgConnection,
@@ -252,7 +252,8 @@ fn nulls_not_distinct(version: ServerVersion) -> CachedSql<'static, Bool> {
 /// enforces.
 const INDEX_BACKED_CONSTRAINT_TYPES: [&str; 3] = ["p", "u", "x"];
 
-/// Fetches the raw `indices` catalog rows.
+/// Fetches the index rows of the relations `relation_oids` names from a
+/// server of `version`.
 fn fetch_indices(
     relation_oids: &[u32],
     version: ServerVersion,
@@ -308,7 +309,7 @@ fn fetch_index_constraints(
 /// A not-null constraint's table OID, `conkey` and name.
 type NotNullConstraintRow = (u32, Option<Vec<i16>>, String);
 
-/// Fetches the raw `not_null_constraint_names` catalog rows.
+/// Fetches the not-null constraints of the tables `table_oids` names.
 fn fetch_not_null_constraint_names(
     table_oids: &[u32],
     conn: &mut PgConnection,
@@ -440,7 +441,8 @@ fn referential_rule(action: &str) -> String {
     )
 }
 
-/// Fetches the raw `foreign_key_constraints` catalog rows.
+/// Fetches the foreign key rows of the tables `table_oids` names from a
+/// server of `version`.
 fn fetch_foreign_key_constraints(
     table_oids: &[u32],
     version: ServerVersion,
@@ -553,7 +555,7 @@ pub(crate) struct PolicyRow {
     pub(crate) check: Option<String>,
 }
 
-/// Fetches the raw `policies` catalog rows.
+/// Fetches the `pg_policy` rows of the tables `table_oids` names.
 fn fetch_policies(
     table_oids: &[u32],
     conn: &mut PgConnection,
@@ -666,7 +668,7 @@ const ATTRIBUTE_ROWS: &str = "SELECT a.attrelid AS relation, a.attname::text AS 
      WHERE a.attrelid = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped \
      ORDER BY a.attrelid, a.attnum";
 
-/// The raw row `table_facts` reads, named like its `SELECT` aliases.
+/// The raw `pg_class` row of one table, named like its `SELECT` aliases.
 #[derive(diesel::QueryableByName, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct TableFactsRow {
@@ -760,7 +762,8 @@ pub(crate) struct TableFacts {
     pub(crate) partition_strategy: Option<String>,
 }
 
-/// Fetches the raw `table_facts` catalog rows.
+/// Fetches the `pg_class` rows whose schema is in `table_schemas` and whose
+/// name is in `table_names`.
 fn fetch_table_facts(
     table_schemas: &[&str],
     table_names: &[&str],
@@ -855,7 +858,7 @@ pub(crate) struct TableAclEntry {
     pub(crate) privilege_type: String,
 }
 
-/// Fetches the raw `table_acl_entries` catalog rows.
+/// Fetches the access privilege entries of the tables `table_oids` names.
 fn fetch_table_acl_entries(
     table_oids: &[u32],
     conn: &mut PgConnection,
@@ -880,7 +883,8 @@ fn fetch_table_acl_entries(
     .load::<TableAclEntry>(conn)
 }
 
-/// Fetches the raw `attributes` catalog rows.
+/// Fetches the live `pg_attribute` rows of the relations `relation_oids`
+/// names.
 fn fetch_attributes(
     relation_oids: &[u32],
     conn: &mut PgConnection,
@@ -934,7 +938,7 @@ fn fetch_serial_defaulted(
         .load::<(u32, i16, u32)>(conn)
 }
 
-/// Fetches the raw `descriptions` catalog rows.
+/// Fetches the `pg_description` rows of the tables `table_oids` names.
 fn fetch_descriptions(
     table_oids: &[u32],
     conn: &mut PgConnection,
@@ -951,7 +955,8 @@ fn fetch_descriptions(
         .load::<PgDescription>(conn)
 }
 
-/// Fetches the raw `parents` catalog rows.
+/// Fetches the OID of each table `table_oids` names beside the schema and
+/// name of each of its parents, in inheritance order.
 fn fetch_parents(
     table_oids: &[u32],
     conn: &mut PgConnection,
