@@ -23,7 +23,7 @@ use crate::database::{PgDatabaseBuildError, PgDieselDatabase, PgDieselDatabaseBu
 use pg_diesel_core::database::ServerVersion;
 
 /// The image [`ClusterSource::from_env`] runs when no variable names another.
-pub const DEFAULT_IMAGE: &str = "ghcr.io/connetto-rs/pg_diesel-testdb:pg18";
+pub const DEFAULT_IMAGE: &str = "ghcr.io/connetto-rs/pg_diesel-testdb:pg18-db9965e1524a@sha256:8edd8e2491728bab50a87b73c04bcc103b5a814caf04a1e87e110671fa65fc8d";
 
 /// The `PostgreSQL` major version every pooled cluster must run.
 pub const MAJOR: u32 = 18;
