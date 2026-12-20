@@ -18,7 +18,7 @@ use crate::cached_sql::{CachedSql, cached_sql};
 use crate::{
     database::ServerVersion,
     model_metadata::{CheckRow, IndexConstraint, PgCheckConstraint, decode_deferral},
-    models::{KeyColumnUsage, PgDescription, PgPolicyTable, ReferentialConstraint, Table},
+    models::{KeyColumnUsage, PgDescription, ReferentialConstraint, Table},
     shared::models::PgIndex,
 };
 
@@ -115,6 +115,11 @@ struct KeyRow {
 /// The `key_column_usage` rows of the tables with the OIDs `$1`, computed
 /// as the view computes them on `PostgreSQL` 14 to 18, privilege filter
 /// included, with the `table_constraints` privilege filter of a primary key.
+///
+/// The position in the referenced unique index is read from its `indkey`
+/// in place of the per-row `_pg_index_position` call the view makes, and
+/// the rows come ordered by table OID, each table's keys by constraint name
+/// and column position.
 const KEY_ROWS: &str = "SELECT ss.roid AS table_oid, \
      current_database()::text AS constraint_catalog, \
      ss.nc_nspname::text AS constraint_schema, \
@@ -125,7 +130,10 @@ const KEY_ROWS: &str = "SELECT ss.roid AS table_oid, \
      a.attname::text AS column_name, \
      (ss.x).n AS ordinal_position, \
      CASE WHEN ss.contype = 'f' \
-         THEN information_schema._pg_index_position(ss.conindid, ss.confkey[(ss.x).n]) \
+         THEN (SELECT array_position(unique_index.indkey::int2[], ss.confkey[(ss.x).n]) \
+             + 1 - array_lower(unique_index.indkey::int2[], 1) \
+             FROM pg_catalog.pg_index AS unique_index \
+             WHERE unique_index.indexrelid = ss.conindid) \
      END AS position_in_unique_constraint, \
      ss.contype = 'p' AND (pg_has_role(ss.relowner, 'USAGE') \
          OR has_table_privilege(ss.roid, 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
@@ -142,7 +150,7 @@ const KEY_ROWS: &str = "SELECT ss.roid AS table_oid, \
      WHERE ss.roid = a.attrelid AND a.attnum = (ss.x).x AND NOT a.attisdropped \
          AND (pg_has_role(ss.relowner, 'USAGE') \
          OR has_column_privilege(ss.roid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES')) \
-     ORDER BY ss.nr_nspname, ss.relname, ss.nc_nspname, ss.conname, (ss.x).n";
+     ORDER BY ss.roid, ss.conname, (ss.x).n";
 
 /// The primary, unique and foreign keys of each table, each table's ordered
 /// by constraint name, and the names of each table's primary key columns in
@@ -374,70 +382,125 @@ pub(crate) struct ForeignKeyConstraint {
 
 /// A foreign key row of `pg_constraint` with what
 /// `information_schema.referential_constraints` derives from it.
-#[derive(Debug, Queryable)]
+#[derive(Debug, QueryableByName)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct ForeignKeyRow {
     /// The OID of the referencing table.
-    table: u32,
+    #[diesel(sql_type = Oid)]
+    table_oid: u32,
     /// The name of the constraint.
+    #[diesel(sql_type = Text)]
     name: String,
     /// The schema of the referenced relation.
+    #[diesel(sql_type = Text)]
     referenced_schema: String,
     /// The name of the referenced relation.
+    #[diesel(sql_type = Text)]
     referenced_name: String,
     /// The `attname` of each referenced column, in the order of `confkey`.
+    #[diesel(sql_type = Array<Text>)]
     referenced_attnames: Vec<String>,
     /// Whether the key has been validated.
+    #[diesel(sql_type = Bool)]
     validated: bool,
     /// Whether the key is enforced.
+    #[diesel(sql_type = Bool)]
     enforced: bool,
     /// Whether the key is deferrable.
+    #[diesel(sql_type = Bool)]
     deferrable: bool,
     /// Whether the key is initially deferred.
+    #[diesel(sql_type = Bool)]
     initially_deferred: bool,
     /// The current database.
+    #[diesel(sql_type = Text)]
     constraint_catalog: String,
     /// The schema of the constraint.
+    #[diesel(sql_type = Text)]
     constraint_schema: String,
     /// The schema of the unique constraint the key references.
+    #[diesel(sql_type = Nullable<Text>)]
     unique_constraint_schema: Option<String>,
     /// The name of the unique constraint the key references.
+    #[diesel(sql_type = Nullable<Text>)]
     unique_constraint_name: Option<String>,
     /// The match option, as `referential_constraints` spells it.
+    #[diesel(sql_type = Text)]
     match_option: String,
     /// The update rule, as `referential_constraints` spells it.
+    #[diesel(sql_type = Text)]
     update_rule: String,
     /// The delete rule, as `referential_constraints` spells it.
+    #[diesel(sql_type = Text)]
     delete_rule: String,
 }
 
-/// The OID of the unique constraint `information_schema.referential_constraints`
-/// pairs with the foreign key `pg_constraint` stands for, through the index the
-/// key depends on.
-const UNIQUE_CONSTRAINT: &str = "(SELECT min(unique_constraint.oid) \
-     FROM pg_catalog.pg_depend AS key_dependency \
-     INNER JOIN pg_catalog.pg_depend AS index_dependency \
-     ON index_dependency.refclassid = 'pg_catalog.pg_constraint'::regclass \
-     AND index_dependency.classid = 'pg_catalog.pg_class'::regclass \
-     AND index_dependency.objid = key_dependency.refobjid \
-     AND index_dependency.objsubid = 0 \
-     AND index_dependency.deptype = 'i' \
-     INNER JOIN pg_catalog.pg_constraint AS unique_constraint \
-     ON unique_constraint.oid = index_dependency.refobjid \
-     AND unique_constraint.contype IN ('p', 'u') \
-     AND unique_constraint.conrelid = pg_constraint.confrelid \
-     WHERE key_dependency.objid = pg_constraint.oid \
-     AND key_dependency.classid = 'pg_catalog.pg_constraint'::regclass \
-     AND key_dependency.refclassid = 'pg_catalog.pg_class'::regclass \
-     AND key_dependency.refobjsubid = 0)";
-
 /// The words `information_schema.referential_constraints` spells the
-/// referential action `action` with.
+/// referential action in the `pg_constraint` column `action` with.
 fn referential_rule(action: &str) -> String {
     format!(
-        "CASE pg_constraint.{action} \
+        "CASE foreign_key.{action} \
          WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
          WHEN 'r' THEN 'RESTRICT' WHEN 'a' THEN 'NO ACTION' END"
+    )
+}
+
+/// The foreign keys of the tables with the OIDs `$1` from a server of
+/// `version`, each with what `information_schema.referential_constraints`
+/// derives from it.
+///
+/// The unique constraint the view pairs with a key, through the index the
+/// key depends on, is looked up once per key and joined.
+fn foreign_key_rows(version: ServerVersion) -> String {
+    format!(
+        "SELECT foreign_key.conrelid AS table_oid, foreign_key.conname::text AS name, \
+         referenced_namespace.nspname::text AS referenced_schema, \
+         referenced.relname::text AS referenced_name, \
+         ARRAY(SELECT referenced_column.attname::text \
+             FROM unnest(foreign_key.confkey) WITH ORDINALITY AS key (attnum, position) \
+             INNER JOIN pg_catalog.pg_attribute AS referenced_column \
+             ON referenced_column.attrelid = foreign_key.confrelid \
+             AND referenced_column.attnum = key.attnum \
+             ORDER BY key.position) AS referenced_attnames, \
+         foreign_key.convalidated AS validated, {enforced} AS enforced, \
+         foreign_key.condeferrable AS deferrable, foreign_key.condeferred AS initially_deferred, \
+         current_database()::text AS constraint_catalog, \
+         constraint_namespace.nspname::text AS constraint_schema, \
+         paired.schema AS unique_constraint_schema, paired.name AS unique_constraint_name, \
+         CASE foreign_key.confmatchtype \
+             WHEN 'f' THEN 'FULL' WHEN 'p' THEN 'PARTIAL' WHEN 's' THEN 'NONE' END AS match_option, \
+         {update_rule} AS update_rule, {delete_rule} AS delete_rule \
+         FROM pg_catalog.pg_constraint AS foreign_key \
+         INNER JOIN pg_catalog.pg_class AS referenced ON referenced.oid = foreign_key.confrelid \
+         INNER JOIN pg_catalog.pg_namespace AS referenced_namespace \
+         ON referenced_namespace.oid = referenced.relnamespace \
+         INNER JOIN pg_catalog.pg_namespace AS constraint_namespace \
+         ON constraint_namespace.oid = foreign_key.connamespace \
+         LEFT JOIN LATERAL (SELECT unique_namespace.nspname::text AS schema, \
+             unique_constraint.conname::text AS name \
+             FROM pg_catalog.pg_constraint AS unique_constraint \
+             INNER JOIN pg_catalog.pg_namespace AS unique_namespace \
+             ON unique_namespace.oid = unique_constraint.connamespace \
+             WHERE unique_constraint.oid = (SELECT min(candidate.oid) \
+                 FROM pg_catalog.pg_depend AS key_dependency \
+                 INNER JOIN pg_catalog.pg_depend AS index_dependency \
+                 ON index_dependency.refclassid = 'pg_catalog.pg_constraint'::regclass \
+                 AND index_dependency.classid = 'pg_catalog.pg_class'::regclass \
+                 AND index_dependency.objid = key_dependency.refobjid \
+                 AND index_dependency.objsubid = 0 \
+                 AND index_dependency.deptype = 'i' \
+                 INNER JOIN pg_catalog.pg_constraint AS candidate \
+                 ON candidate.oid = index_dependency.refobjid \
+                 AND candidate.contype IN ('p', 'u') \
+                 AND candidate.conrelid = foreign_key.confrelid \
+                 WHERE key_dependency.objid = foreign_key.oid \
+                 AND key_dependency.classid = 'pg_catalog.pg_constraint'::regclass \
+                 AND key_dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+                 AND key_dependency.refobjsubid = 0)) AS paired ON true \
+         WHERE foreign_key.conrelid = ANY($1) AND foreign_key.contype = 'f'",
+        enforced = version.constraint_enforced_sql(),
+        update_rule = referential_rule("confupdtype"),
+        delete_rule = referential_rule("confdeltype"),
     )
 }
 
@@ -448,61 +511,8 @@ fn fetch_foreign_key_constraints(
     version: ServerVersion,
     conn: &mut PgConnection,
 ) -> Result<Vec<ForeignKeyRow>, diesel::result::Error> {
-    use crate::shared::schema::pg_catalog::pg_constraint;
-
-    pg_constraint::table
-        .filter(pg_constraint::conrelid.eq_any(table_oids))
-        .filter(pg_constraint::contype.eq("f"))
-        .select((
-            pg_constraint::conrelid,
-            pg_constraint::conname,
-            cached_sql::<Text>(
-                "(SELECT referenced_namespace.nspname \
-                 FROM pg_catalog.pg_class AS referenced \
-                 INNER JOIN pg_catalog.pg_namespace AS referenced_namespace \
-                 ON referenced_namespace.oid = referenced.relnamespace \
-                 WHERE referenced.oid = pg_constraint.confrelid)",
-            ),
-            cached_sql::<Text>(
-                "(SELECT referenced.relname FROM pg_catalog.pg_class AS referenced \
-                 WHERE referenced.oid = pg_constraint.confrelid)",
-            ),
-            cached_sql::<Array<Text>>(
-                "ARRAY(SELECT referenced_column.attname::text \
-                 FROM unnest(pg_constraint.confkey) WITH ORDINALITY AS key (attnum, position) \
-                 INNER JOIN pg_catalog.pg_attribute AS referenced_column \
-                 ON referenced_column.attrelid = pg_constraint.confrelid \
-                 AND referenced_column.attnum = key.attnum \
-                 ORDER BY key.position)",
-            ),
-            pg_constraint::convalidated,
-            version.constraint_enforced(),
-            pg_constraint::condeferrable,
-            pg_constraint::condeferred,
-            cached_sql::<Text>("current_database()::text"),
-            cached_sql::<Text>(
-                "(SELECT constraint_namespace.nspname::text \
-                 FROM pg_catalog.pg_namespace AS constraint_namespace \
-                 WHERE constraint_namespace.oid = pg_constraint.connamespace)",
-            ),
-            cached_sql::<Nullable<Text>>(format!(
-                "(SELECT unique_namespace.nspname::text \
-                 FROM pg_catalog.pg_constraint AS paired \
-                 INNER JOIN pg_catalog.pg_namespace AS unique_namespace \
-                 ON unique_namespace.oid = paired.connamespace \
-                 WHERE paired.oid = {UNIQUE_CONSTRAINT})"
-            )),
-            cached_sql::<Nullable<Text>>(format!(
-                "(SELECT paired.conname::text FROM pg_catalog.pg_constraint AS paired \
-                 WHERE paired.oid = {UNIQUE_CONSTRAINT})"
-            )),
-            cached_sql::<Text>(
-                "CASE pg_constraint.confmatchtype \
-                 WHEN 'f' THEN 'FULL' WHEN 'p' THEN 'PARTIAL' WHEN 's' THEN 'NONE' END",
-            ),
-            cached_sql::<Text>(referential_rule("confupdtype")),
-            cached_sql::<Text>(referential_rule("confdeltype")),
-        ))
+    cached_sql::<Untyped>(foreign_key_rows(version))
+        .bind::<Array<Oid>, _>(table_oids)
         .load::<ForeignKeyRow>(conn)
 }
 
@@ -526,7 +536,7 @@ fn group_foreign_keys(
             update_rule: row.update_rule,
             delete_rule: row.delete_rule,
         };
-        constraints.entry(row.table).or_default().insert(
+        constraints.entry(row.table_oid).or_default().insert(
             row.name,
             ForeignKeyConstraint {
                 referential_constraint,
@@ -542,13 +552,23 @@ fn group_foreign_keys(
     constraints
 }
 
-/// A `pg_policy` row with the `USING` and `WITH CHECK` expressions
-/// `pg_get_expr` prints for it.
+/// The `pg_policy` columns of a policy with the `USING` and `WITH CHECK`
+/// expressions `pg_get_expr` prints for it.
 #[derive(Debug, Queryable)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct PolicyRow {
-    /// The `pg_policy` row.
-    pub(crate) policy: PgPolicyTable,
+    /// `pg_policy.oid`.
+    pub(crate) oid: u32,
+    /// `pg_policy.polname`.
+    pub(crate) name: String,
+    /// `pg_policy.polrelid`.
+    pub(crate) table_oid: u32,
+    /// `pg_policy.polcmd`.
+    pub(crate) command: String,
+    /// `pg_policy.polpermissive`.
+    pub(crate) permissive: bool,
+    /// `pg_policy.polroles`.
+    pub(crate) roles: Vec<u32>,
     /// The `USING` expression, as SQL.
     pub(crate) using: Option<String>,
     /// The `WITH CHECK` expression, as SQL.
@@ -566,7 +586,12 @@ fn fetch_policies(
         .filter(pg_policy::polrelid.eq_any(table_oids))
         .order((pg_policy::polrelid, pg_policy::polname))
         .select((
-            PgPolicyTable::as_select(),
+            pg_policy::oid,
+            pg_policy::polname,
+            pg_policy::polrelid,
+            pg_policy::polcmd,
+            pg_policy::polpermissive,
+            pg_policy::polroles,
             cached_sql::<Nullable<Text>>("pg_get_expr(polqual, polrelid)"),
             cached_sql::<Nullable<Text>>("pg_get_expr(polwithcheck, polrelid)"),
         ))
@@ -1240,11 +1265,7 @@ impl TableRows {
                     .map(|row| (row.index.indrelid, row)),
             ),
             primary_key_columns,
-            policies: grouped(
-                rows.policies
-                    .into_iter()
-                    .map(|row| (row.policy.polrelid, row)),
-            ),
+            policies: grouped(rows.policies.into_iter().map(|row| (row.table_oid, row))),
             parents: grouped(
                 rows.parents
                     .into_iter()

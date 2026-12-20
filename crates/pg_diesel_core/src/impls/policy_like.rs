@@ -25,7 +25,7 @@ fn metadata<'db>(
         .policy_metadata(policy)
         .ok_or_else(|| LookupError::ObjectNotInDatabase {
             object_kind: ObjectKind::Policy,
-            object: policy.model().polname.clone(),
+            object: policy.name.clone(),
         })
 }
 
@@ -33,7 +33,7 @@ impl PolicyLike for PgPolicy {
     type DB = PgDieselDatabase;
 
     fn name(&self) -> &str {
-        &self.model().polname
+        &self.name
     }
 
     fn table<'db>(
@@ -53,26 +53,15 @@ impl PolicyLike for PgPolicy {
     }
 
     fn command(&self) -> CreatePolicyCommand {
-        match self.model().polcmd.as_str() {
-            "r" => CreatePolicyCommand::Select,
-            "a" => CreatePolicyCommand::Insert,
-            "w" => CreatePolicyCommand::Update,
-            "d" => CreatePolicyCommand::Delete,
-            _ => CreatePolicyCommand::All,
-        }
+        self.command
     }
 
     fn policy_type(&self) -> CreatePolicyType {
-        if self.model().polpermissive {
-            CreatePolicyType::Permissive
-        } else {
-            CreatePolicyType::Restrictive
-        }
+        self.policy_type
     }
 
     fn applies_to_public(&self) -> bool {
-        // `polroles` holds OID zero for `TO PUBLIC`, and for an absent clause.
-        self.model().polroles.contains(&0)
+        self.applies_to_public
     }
 
     fn roles<'db>(&'db self, database: &'db Self::DB) -> impl Iterator<Item = &'db Owner>

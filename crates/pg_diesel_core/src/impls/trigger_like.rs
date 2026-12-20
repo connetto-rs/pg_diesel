@@ -7,10 +7,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{Expr, Statement, TriggerEvent, TriggerObjectKind, TriggerPeriod};
 
-use crate::{
-    PgDieselDatabase,
-    model_metadata::{TriggerMetadata, decode_deferral},
-};
+use crate::{PgDieselDatabase, model_metadata::TriggerMetadata};
 
 /// The `COMMENT ON TRIGGER` text is what the database keeps for a trigger.
 impl Metadata for TriggerMetadata {
@@ -21,7 +18,7 @@ impl TriggerLike for TriggerMetadata {
     type DB = PgDieselDatabase;
 
     fn name(&self) -> &str {
-        &self.model.tgname
+        &self.name
     }
 
     fn name_is_quoted(&self) -> bool {
@@ -64,8 +61,8 @@ impl TriggerLike for TriggerMetadata {
     /// `pg_get_triggerdef` prints it, each name the stored one.
     fn transition_tables(&self) -> impl Iterator<Item = TransitionTable<'_>> {
         [
-            (TriggerRow::Old, &self.model.tgoldtable),
-            (TriggerRow::New, &self.model.tgnewtable),
+            (TriggerRow::Old, &self.old_table),
+            (TriggerRow::New, &self.new_table),
         ]
         .into_iter()
         .filter_map(|(rows, name)| Some(TransitionTable::new(rows, name.as_deref()?, true)))
@@ -80,9 +77,9 @@ impl TriggerLike for TriggerMetadata {
     where
         Self: 'db,
     {
-        if self.model.tgparentid == 0 {
+        let Some(parent) = self.parent else {
             return Ok(None);
-        }
+        };
         let (Relation::Table(table) | Relation::ForeignTable(table)) = self.relation(database)?
         else {
             return Ok(None);
@@ -90,7 +87,7 @@ impl TriggerLike for TriggerMetadata {
         TableLike::partition_root(table, database)?
             .map(|parent_table| TableLike::triggers(parent_table, database))
             .transpose()
-            .map(|triggers| triggers?.find(|trigger| trigger.model.oid == self.model.tgparentid))
+            .map(|triggers| triggers?.find(|trigger| trigger.oid == parent))
     }
 
     fn enablement(&self, _database: &Self::DB) -> Result<TriggerEnablement, LookupError> {
@@ -104,11 +101,8 @@ impl TriggerLike for TriggerMetadata {
             .ok_or_else(|| ObjectKind::Trigger.not_in_database(self.name()))
     }
 
-    /// A partition's copy of a constraint trigger carries the deferral flags
-    /// of the trigger it copies.
     fn deferral(&self) -> Option<ConstraintDeferral> {
-        (self.model.tgconstraint != 0)
-            .then(|| decode_deferral(self.model.tgdeferrable, self.model.tginitdeferred))
+        self.deferral
     }
 
     fn function<'db>(
@@ -137,32 +131,17 @@ impl TriggerLike for TriggerMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dialect::PostgresDialect, model_metadata::TargetRelation, models::PgTrigger};
+    use crate::{dialect::PostgresDialect, model_metadata::TargetRelation};
 
     #[test]
     fn a_trigger_the_database_does_not_hold_reports_it_missing() {
         let trigger = TriggerMetadata {
-            model: PgTrigger {
-                oid: 1,
-                tgrelid: 2,
-                tgparentid: 0,
-                tgname: "audit".to_string(),
-                tgfoid: 3,
-                tgtype: 0,
-                tgenabled: "O".to_string(),
-                tgisinternal: false,
-                tgconstrrelid: 0,
-                tgconstrindid: 0,
-                tgconstraint: 0,
-                tgdeferrable: false,
-                tginitdeferred: false,
-                tgnargs: 0,
-                tgattr: Vec::new(),
-                tgargs: Vec::new(),
-                tgoldtable: None,
-                tgnewtable: None,
-                tgqual: None,
-            },
+            oid: 1,
+            name: "audit".to_string(),
+            parent: None,
+            deferral: None,
+            old_table: None,
+            new_table: None,
             target: TargetRelation::new("app".to_string(), "notes".to_string(), "r"),
             events: vec![TriggerEvent::Insert],
             timing: Some(TriggerPeriod::After),

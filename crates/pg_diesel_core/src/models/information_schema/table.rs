@@ -430,26 +430,28 @@ impl Table {
 
         let mut policies = Vec::new();
         let mut policy_definitions = Vec::new();
-        for PolicyRow {
-            policy,
-            using,
-            check,
-        } in rows.policies.remove(&oid).unwrap_or_default()
-        {
+        for row in rows.policies.remove(&oid).unwrap_or_default() {
             // `PUBLIC`, OID zero, names no role.
-            let roles = policy
-                .polroles
+            let roles = row
+                .roles
                 .iter()
                 .filter_map(|oid| cache.role(*oid))
                 .map(ToOwned::to_owned)
                 .collect();
-            let policy = Arc::new(PgPolicy::new(policy, Arc::clone(table)));
+            let policy = Arc::new(PgPolicy::new(
+                row.oid,
+                row.name,
+                &row.command,
+                row.permissive,
+                &row.roles,
+                Arc::clone(table),
+            ));
             policies.push(Arc::clone(&policy));
             policy_definitions.push((
                 policy,
                 PolicyDefinition {
-                    using,
-                    check,
+                    using: row.using,
+                    check: row.check,
                     roles,
                 },
             ));

@@ -1,11 +1,10 @@
-//! Submodule providing the `TriggerMetadata` struct for a [`PgTrigger`] model.
+//! Submodule providing the `TriggerMetadata` struct for a `pg_trigger` row.
 
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
-    SelectableHelper,
     sql_types::{Array, Bool, Nullable, Text},
 };
-use sql_traits::structs::TriggerEnablement;
+use sql_traits::structs::{ConstraintDeferral, TriggerEnablement};
 use sqlparser::{
     ast::{Expr, Ident, Statement, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod},
     dialect::PostgreSqlDialect,
@@ -14,8 +13,7 @@ use sqlparser::{
 
 use crate::cached_sql::cached_sql;
 use crate::{
-    model_metadata::TargetRelation,
-    models::PgTrigger,
+    model_metadata::{TargetRelation, decode_deferral},
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_proc::pg_proc, pg_trigger::pg_trigger},
     shared::schema::pg_catalog::pg_class,
 };
@@ -38,8 +36,18 @@ const TYPE_INSTEAD: i16 = 64;
 #[derive(Clone, Debug)]
 /// A `pg_trigger` row with the facts its `tgtype` mask and `tgattr` record.
 pub struct TriggerMetadata {
-    /// The underlying trigger model.
-    pub model: PgTrigger,
+    /// The OID of the trigger.
+    pub oid: u32,
+    /// The stored name of the trigger.
+    pub name: String,
+    /// The OID of the trigger a partition's copy copies.
+    pub parent: Option<u32>,
+    /// When a constraint trigger is checked within a transaction.
+    pub deferral: Option<ConstraintDeferral>,
+    /// The stored name of the `OLD` transition table.
+    pub old_table: Option<String>,
+    /// The stored name of the `NEW` transition table.
+    pub new_table: Option<String>,
     /// The table or view the trigger is defined on.
     pub target: TargetRelation,
     /// The events that fire the trigger.
@@ -60,12 +68,33 @@ pub struct TriggerMetadata {
     pub enablement: TriggerEnablement,
 }
 
-/// The catalog facts a trigger row loads beside its `pg_trigger` row.
+/// The `pg_trigger` columns a trigger row loads beside the catalog facts its
+/// relation, function and comment record.
 #[derive(Debug, diesel::Queryable)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TriggerRow {
-    /// The `pg_trigger` row.
-    trigger: PgTrigger,
+    /// `pg_trigger.oid`.
+    oid: u32,
+    /// `pg_trigger.tgname`.
+    name: String,
+    /// `pg_trigger.tgparentid`.
+    parent: u32,
+    /// `pg_trigger.tgfoid`.
+    function_oid: u32,
+    /// `pg_trigger.tgtype`.
+    tgtype: i16,
+    /// `pg_trigger.tgenabled`.
+    tgenabled: String,
+    /// `pg_trigger.tgconstraint`.
+    constraint: u32,
+    /// `pg_trigger.tgdeferrable`.
+    deferrable: bool,
+    /// `pg_trigger.tginitdeferred`.
+    initially_deferred: bool,
+    /// `pg_trigger.tgoldtable`.
+    old_table: Option<String>,
+    /// `pg_trigger.tgnewtable`.
+    new_table: Option<String>,
     /// The name the engine records the function the trigger executes under.
     function_name: String,
     /// The `CREATE TRIGGER` statement `pg_get_triggerdef` prints, read only
@@ -197,7 +226,17 @@ impl TriggerMetadata {
             )))
             .order_by((pg_namespace::nspname, pg_class::relname, pg_trigger::oid))
             .select((
-                PgTrigger::as_select(),
+                pg_trigger::oid,
+                pg_trigger::tgname,
+                pg_trigger::tgparentid,
+                pg_trigger::tgfoid,
+                pg_trigger::tgtype,
+                pg_trigger::tgenabled,
+                pg_trigger::tgconstraint,
+                pg_trigger::tgdeferrable,
+                pg_trigger::tginitdeferred,
+                pg_trigger::tgoldtable,
+                pg_trigger::tgnewtable,
                 pg_proc::proname,
                 cached_sql::<Nullable<Text>>(
                     "CASE WHEN pg_trigger.tgqual IS NULL THEN NULL \
@@ -213,7 +252,12 @@ impl TriggerMetadata {
                      ON attribute.attrelid = pg_trigger.tgrelid AND attribute.attnum = fired.number \
                      ORDER BY fired.position)",
                 ),
-                cached_sql::<Nullable<Text>>("obj_description(pg_trigger.oid, 'pg_trigger')"),
+                cached_sql::<Nullable<Text>>(
+                    "(SELECT pg_description.description FROM pg_catalog.pg_description \
+                     WHERE pg_description.objoid = pg_trigger.oid \
+                     AND pg_description.classoid = 'pg_catalog.pg_trigger'::pg_catalog.regclass \
+                     AND pg_description.objsubid = 0)",
+                ),
             ))
             .into_boxed();
         if let Some(oids) = table_oids {
@@ -234,7 +278,17 @@ impl TriggerMetadata {
     /// value `PostgreSQL` does not document.
     pub fn new(row: TriggerRow) -> Result<Self, TriggerDefinitionError> {
         let TriggerRow {
-            trigger: model,
+            oid,
+            name,
+            parent,
+            function_oid,
+            tgtype,
+            tgenabled,
+            constraint,
+            deferrable,
+            initially_deferred,
+            old_table,
+            new_table,
             function_name,
             definition,
             nspname,
@@ -250,7 +304,7 @@ impl TriggerMetadata {
                     return Err(TriggerDefinitionError::UnreadableCondition {
                         schema: nspname,
                         relation: relname,
-                        trigger: model.tgname,
+                        trigger: name,
                         definition,
                         source: Box::new(source),
                     });
@@ -258,24 +312,31 @@ impl TriggerMetadata {
             },
             None => None,
         };
-        let Some(enablement) = decode_enablement(&model.tgenabled) else {
+        let Some(enablement) = decode_enablement(&tgenabled) else {
             return Err(TriggerDefinitionError::UnknownEnablement {
                 schema: nspname,
                 relation: relname,
-                trigger: model.tgname,
-                tgenabled: model.tgenabled,
+                trigger: name,
+                tgenabled,
             });
         };
         Ok(Self {
-            events: decode_events(model.tgtype, update_columns),
-            timing: Some(decode_timing(model.tgtype)),
-            orientation: Some(decode_orientation(model.tgtype)),
-            function_oid: model.tgfoid,
+            oid,
+            name,
+            parent: (parent != 0).then_some(parent),
+            // A partition's copy of a constraint trigger carries the deferral
+            // flags of the trigger it copies.
+            deferral: (constraint != 0).then(|| decode_deferral(deferrable, initially_deferred)),
+            old_table,
+            new_table,
+            events: decode_events(tgtype, update_columns),
+            timing: Some(decode_timing(tgtype)),
+            orientation: Some(decode_orientation(tgtype)),
+            function_oid,
             function_name,
             condition,
             enablement,
             target: TargetRelation::new(nspname, relname, &relkind),
-            model,
         })
     }
 }
@@ -365,27 +426,17 @@ mod tests {
     #[test]
     fn a_row_whose_definition_yields_no_condition_is_refused_on_its_relation() {
         let row = TriggerRow {
-            trigger: PgTrigger {
-                oid: 1,
-                tgrelid: 2,
-                tgparentid: 0,
-                tgname: "audit".to_string(),
-                tgfoid: 3,
-                tgtype: TYPE_ROW | TYPE_INSTEAD | TYPE_INSERT,
-                tgenabled: "O".to_string(),
-                tgisinternal: false,
-                tgconstrrelid: 0,
-                tgconstrindid: 0,
-                tgconstraint: 0,
-                tgdeferrable: false,
-                tginitdeferred: false,
-                tgnargs: 0,
-                tgattr: Vec::new(),
-                tgargs: Vec::new(),
-                tgoldtable: None,
-                tgnewtable: None,
-                tgqual: Some("{OPEXPR}".to_string()),
-            },
+            oid: 1,
+            name: "audit".to_string(),
+            parent: 0,
+            function_oid: 3,
+            tgtype: TYPE_ROW | TYPE_INSTEAD | TYPE_INSERT,
+            tgenabled: "O".to_string(),
+            constraint: 0,
+            deferrable: false,
+            initially_deferred: false,
+            old_table: None,
+            new_table: None,
             function_name: "touch".to_string(),
             definition: Some("not a statement".to_string()),
             nspname: "app".to_string(),
