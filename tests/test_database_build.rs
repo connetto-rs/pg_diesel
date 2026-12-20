@@ -1948,6 +1948,109 @@ async fn foreign_key_referenced_column_names() {
     }
 }
 
+/// Every foreign key carries the first `key_column_usage` row, the columns
+/// and the `referential_constraints` row the `information_schema` views show
+/// for it, across schemas, for a referenced unique constraint whose columns
+/// the key lists in another order, for a referenced unique index that backs
+/// no constraint, and for a unique key with included columns.
+#[tokio::test]
+async fn foreign_keys_match_the_information_schema_views() {
+    use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper};
+    use pg_diesel::models::{KeyColumnUsage, ReferentialConstraint};
+    use pg_diesel::schema::information_schema::{
+        key_column_usage::key_column_usage, referential_constraints::referential_constraints,
+    };
+
+    for &major in COMPILED_MAJORS {
+        let database_name = "foreign_keys_match_the_views";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE SCHEMA app;
+            CREATE SCHEMA other;
+            CREATE TABLE other.targets (
+                a INTEGER,
+                b INTEGER,
+                c INTEGER PRIMARY KEY,
+                CONSTRAINT targets_pair UNIQUE (b, a) INCLUDE (c)
+            );
+            CREATE TABLE other.indexed (k INTEGER NOT NULL, l INTEGER NOT NULL);
+            CREATE UNIQUE INDEX indexed_lk ON other.indexed (l, k);
+            CREATE TABLE app.sources (
+                id INTEGER PRIMARY KEY,
+                x INTEGER,
+                y INTEGER,
+                t INTEGER REFERENCES other.targets (c) ON DELETE CASCADE,
+                k INTEGER,
+                l INTEGER,
+                UNIQUE (y, x),
+                CONSTRAINT sources_pair FOREIGN KEY (x, y) REFERENCES other.targets (a, b)
+                    MATCH FULL ON UPDATE SET NULL,
+                CONSTRAINT sources_indexed FOREIGN KEY (k, l) REFERENCES other.indexed (k, l)
+            );
+            CREATE TABLE app.nodes (
+                id INTEGER PRIMARY KEY,
+                parent INTEGER REFERENCES app.nodes (id) DEFERRABLE INITIALLY DEFERRED
+            );
+            ",
+        )
+        .expect("the key fixture applies");
+
+        let usages: Vec<KeyColumnUsage> = key_column_usage::table
+            .filter(key_column_usage::table_schema.eq_any(["app", "other"]))
+            .select(KeyColumnUsage::as_select())
+            .load(&mut conn)
+            .expect("the key_column_usage view reads");
+        let mut references: Vec<ReferentialConstraint> = referential_constraints::table
+            .filter(referential_constraints::constraint_schema.eq_any(["app", "other"]))
+            .select(ReferentialConstraint::as_select())
+            .load(&mut conn)
+            .expect("the referential_constraints view reads");
+        references.sort_by(|left, right| left.constraint_name.cmp(&right.constraint_name));
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schemas(["app", "other"])
+            .try_into()
+            .expect("the schemas load");
+        let mut read_references = Vec::new();
+        for loaded in database.tables() {
+            for key in loaded.foreign_keys(&database).expect("in database") {
+                let mut viewed: Vec<&KeyColumnUsage> = usages
+                    .iter()
+                    .filter(|usage| {
+                        usage.constraint_schema == key.model().constraint_schema
+                            && usage.constraint_name == key.model().constraint_name
+                    })
+                    .collect();
+                viewed.sort_by_key(|usage| usage.ordinal_position);
+                assert_eq!(key.model(), viewed[0], "PostgreSQL {major}");
+                let metadata = database
+                    .foreign_key_metadata(key)
+                    .expect("the key carries its metadata");
+                let viewed_columns: Vec<&str> = viewed
+                    .iter()
+                    .map(|usage| usage.column_name.as_str())
+                    .collect();
+                assert_eq!(
+                    metadata.host_columns(),
+                    viewed_columns,
+                    "PostgreSQL {major}"
+                );
+                read_references.push(metadata.referential_constraint().clone());
+            }
+        }
+        read_references.sort_by(|left, right| left.constraint_name.cmp(&right.constraint_name));
+        assert_eq!(read_references.len(), 4, "PostgreSQL {major}");
+        assert_eq!(read_references, references, "PostgreSQL {major}");
+    }
+}
+
 #[tokio::test]
 async fn foreign_keys_sharing_a_name_keep_their_own_rules() {
     for &major in COMPILED_MAJORS {

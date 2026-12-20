@@ -78,11 +78,17 @@ impl ServerVersion {
     /// its `conenforced` on a server that records `NOT ENFORCED`, and `true`
     /// before `PostgreSQL` 18, where every constraint is enforced.
     pub(crate) fn constraint_enforced(self) -> CachedSql<'static, Bool> {
-        cached_sql::<Bool>(if self.major() >= 18 {
+        cached_sql::<Bool>(self.constraint_enforced_sql())
+    }
+
+    /// Returns the text of [`Self::constraint_enforced`], an unqualified
+    /// `conenforced` or `true`.
+    pub(crate) fn constraint_enforced_sql(self) -> &'static str {
+        if self.major() >= 18 {
             "conenforced"
         } else {
             "true"
-        })
+        }
     }
 }
 
