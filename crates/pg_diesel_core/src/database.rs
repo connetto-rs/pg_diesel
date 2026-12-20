@@ -24,6 +24,7 @@ mod acl_table_grant;
 pub use acl_table_grant::AclTableGrant;
 mod catalog_cache;
 mod catalog_reach;
+pub(crate) use catalog_cache::catalog_origin;
 pub use catalog_cache::{CatalogCache, CompositeAttribute, FIRST_NORMAL_OBJECT_ID};
 mod server_version;
 mod type_facts;

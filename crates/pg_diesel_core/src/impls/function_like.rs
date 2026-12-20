@@ -15,7 +15,7 @@ use sqlparser::ast::{
 
 use crate::{
     PgDieselDatabase,
-    database::{ExecuteHolder, PgProcMetadata},
+    database::{ExecuteHolder, PgProcMetadata, catalog_origin},
     model_metadata::{PgDataType, PgExtensionEntry, PgFunction},
 };
 
@@ -37,11 +37,7 @@ impl FunctionLike for PgFunction {
     type DB = PgDieselDatabase;
 
     fn origin(&self, _database: &Self::DB) -> CatalogOrigin {
-        if (1..16384).contains(&self.oid()) && self.schema() == "pg_catalog" {
-            CatalogOrigin::Builtin
-        } else {
-            CatalogOrigin::Declared
-        }
+        catalog_origin(self.oid())
     }
 
     fn name(&self) -> &str {

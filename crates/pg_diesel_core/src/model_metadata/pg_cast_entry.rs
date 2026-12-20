@@ -8,7 +8,7 @@ use sql_traits::{
     traits::{CastContext, CastLike, CastMethod, CatalogOrigin, Metadata},
 };
 
-use crate::{PgDieselDatabase, models::PgCast};
+use crate::{PgDieselDatabase, database::catalog_origin, models::PgCast};
 
 use super::{
     PgFunction,
@@ -20,8 +20,6 @@ use super::{
 pub struct PgCastEntry {
     /// The cast's catalog OID.
     oid: u32,
-    /// Whether both type OIDs belong to the system catalog.
-    system_types: bool,
     /// The qualified source type stored in `pg_type`.
     source: Arc<CatalogIdentity>,
     /// The qualified target type stored in `pg_type`.
@@ -92,8 +90,6 @@ impl PgCastEntry {
                 };
                 Ok(Self {
                     oid: model.oid,
-                    system_types: (1..16384).contains(&model.castsource)
-                        && (1..16384).contains(&model.casttarget),
                     source: objects
                         .type_identity(model.castsource)
                         .ok_or(diesel::result::Error::NotFound)?,
@@ -121,15 +117,7 @@ impl CastLike for PgCastEntry {
     type DB = PgDieselDatabase;
 
     fn origin(&self, _database: &Self::DB) -> CatalogOrigin {
-        if (1..16384).contains(&self.oid)
-            && self.system_types
-            && self.source.schema.as_ref() == "pg_catalog"
-            && self.target.schema.as_ref() == "pg_catalog"
-        {
-            CatalogOrigin::Builtin
-        } else {
-            CatalogOrigin::Declared
-        }
+        catalog_origin(self.oid)
     }
 
     fn source_type<'db>(&'db self, _database: &'db Self::DB) -> TargetName<'db> {
