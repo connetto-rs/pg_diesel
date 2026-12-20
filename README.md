@@ -9,6 +9,53 @@ Diesel schemas and models for 216 `PostgreSQL` metadata relations across `pg_cat
 
 Not published on `crates.io` yet, so the registry and docs.rs badges are still missing.
 
+## Reading a schema
+
+The example leases a `PostgreSQL` 18 cluster from the `test-support` pool, and a program reading its own server passes its own connection to the same builder.
+
+```rust
+#[cfg(feature = "test-support")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use pg_diesel::sql_traits::traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike};
+    use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder, test_support::Pool};
+
+    let pool = Pool::from_env(std::env::temp_dir())?;
+    let lease = pool.lease()?;
+    let database = lease.create_database()?;
+    database.apply(
+        "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES authors (id));",
+    )?;
+
+    let mut connection = database.connect()?;
+    let catalog = connection
+        .build_transaction()
+        .repeatable_read()
+        .read_only()
+        .run(|connection| {
+            PgDieselDatabase::try_from(
+                PgDieselDatabaseBuilder::default()
+                    .connection(connection)
+                    .catalog(database.name())
+                    .schema("public"),
+            )
+        })?;
+
+    let books = catalog
+        .tables()
+        .find(|table| table.table_name() == "books")
+        .expect("the read holds books");
+    let columns: Vec<&str> = books.columns(&catalog)?.map(ColumnLike::column_name).collect();
+    assert_eq!(columns, ["id", "author_id"]);
+    let reference = books.foreign_keys(&catalog)?.next().expect("books references authors");
+    assert_eq!(reference.referenced_table(&catalog)?.table_name(), "authors");
+    Ok(())
+}
+
+#[cfg(not(feature = "test-support"))]
+fn main() {}
+```
+
 ## Features
 
 `serde` derives `Serialize`/`Deserialize` on the models. `routines` adds the 88-column `routines` table, which needs Diesel's `128-column-tables` and roughly triples compile time. Each of `postgres-14` to `postgres-18` compiles the catalog of that server version, and all five are on by default. `PgDieselDatabaseBuilder` reads the server's version when it connects and loads it through the matching catalog, so one build reads servers of different versions and refuses a version no feature compiled in. `pg_diesel::v14` to `pg_diesel::v18` hold the full catalog of each version, while `pg_diesel::schema` and `pg_diesel::models` hold the tables and models every version shares. A build that only meets some versions can leave the others out.
