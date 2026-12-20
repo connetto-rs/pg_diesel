@@ -46,21 +46,80 @@ pub(crate) struct StoredExpressions {
     types: BTreeMap<u32, StoredType>,
 }
 
-impl StoredExpressions {
-    /// Loads stored nodes without resolving their printed names.
-    pub(crate) fn load(
-        connection: &mut PgConnection,
-        cache: &CatalogCache,
-    ) -> Result<Self, diesel::result::Error> {
+/// The `pg_type` columns a stored expression's type identity reads, the
+/// OID, namespace, name, element, domain base, base modifier and the
+/// domain default's node tree.
+type StoredTypeRow = (u32, u32, String, u32, u32, i32, Option<String>);
+
+/// The catalog rows [`StoredExpressions`] index, as the server returned them.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct StoredExpressionRows {
+    /// Each relation's OID, namespace OID and name.
+    relations: Vec<(u32, u32, String)>,
+    /// Each type's identity row.
+    types: Vec<StoredTypeRow>,
+    /// Each check constraint's relation, domain, name and node tree, in OID
+    /// order.
+    checks: Vec<(u32, u32, String, Option<String>)>,
+    /// Each column default's relation, column name and node tree.
+    column_defaults: Vec<(u32, String, String)>,
+}
+
+impl StoredExpressionRows {
+    /// Reads the stored nodes and the identities they name.
+    pub(crate) fn fetch(connection: &mut PgConnection) -> Result<Self, diesel::result::Error> {
         use crate::{
             schema::pg_catalog::{pg_attrdef::pg_attrdef, pg_type::pg_type},
             shared::schema::pg_catalog::{pg_attribute, pg_class, pg_constraint},
         };
+        Ok(Self {
+            relations: pg_class::table
+                .select((pg_class::oid, pg_class::relnamespace, pg_class::relname))
+                .load::<(u32, u32, String)>(connection)?,
+            types: pg_type::table
+                .select((
+                    pg_type::oid,
+                    pg_type::typnamespace,
+                    pg_type::typname,
+                    pg_type::typelem,
+                    pg_type::typbasetype,
+                    pg_type::typtypmod,
+                    cached_sql::<Nullable<Text>>("typdefaultbin::text"),
+                ))
+                .load::<StoredTypeRow>(connection)?,
+            checks: pg_constraint::table
+                .filter(pg_constraint::contype.eq("c"))
+                .order(pg_constraint::oid)
+                .select((
+                    pg_constraint::conrelid,
+                    pg_constraint::contypid,
+                    pg_constraint::conname,
+                    pg_constraint::conbin,
+                ))
+                .load::<(u32, u32, String, Option<String>)>(connection)?,
+            column_defaults: pg_attrdef::table
+                .inner_join(
+                    pg_attribute::table.on(pg_attribute::attrelid
+                        .eq(pg_attrdef::adrelid)
+                        .and(pg_attribute::attnum.eq(pg_attrdef::adnum))),
+                )
+                .select((
+                    pg_attrdef::adrelid,
+                    pg_attribute::attname,
+                    pg_attrdef::adbin,
+                ))
+                .load::<(u32, String, String)>(connection)?,
+        })
+    }
+}
+
+impl StoredExpressions {
+    /// Indexes the stored nodes of `rows` without resolving their printed
+    /// names, naming namespaces as `cache` holds them.
+    pub(crate) fn from_rows(rows: StoredExpressionRows, cache: &CatalogCache) -> Self {
         let mut stored = Self::default();
-        for (oid, namespace, name) in pg_class::table
-            .select((pg_class::oid, pg_class::relnamespace, pg_class::relname))
-            .load::<(u32, u32, String)>(connection)?
-        {
+        for (oid, namespace, name) in rows.relations {
             if let Some(schema) = cache.namespace(namespace) {
                 stored
                     .objects
@@ -69,18 +128,7 @@ impl StoredExpressions {
                     .insert(name, oid);
             }
         }
-        for (oid, namespace, name, element, base, modifier, default) in pg_type::table
-            .select((
-                pg_type::oid,
-                pg_type::typnamespace,
-                pg_type::typname,
-                pg_type::typelem,
-                pg_type::typbasetype,
-                pg_type::typtypmod,
-                cached_sql::<Nullable<Text>>("typdefaultbin::text"),
-            ))
-            .load::<(u32, u32, String, u32, u32, i32, Option<String>)>(connection)?
-        {
+        for (oid, namespace, name, element, base, modifier, default) in rows.types {
             if let Some(schema) = cache.namespace(namespace) {
                 stored
                     .objects
@@ -103,17 +151,7 @@ impl StoredExpressions {
                 }
             }
         }
-        for (relation, domain, name, tree) in pg_constraint::table
-            .filter(pg_constraint::contype.eq("c"))
-            .order(pg_constraint::oid)
-            .select((
-                pg_constraint::conrelid,
-                pg_constraint::contypid,
-                pg_constraint::conname,
-                pg_constraint::conbin,
-            ))
-            .load::<(u32, u32, String, Option<String>)>(connection)?
-        {
+        for (relation, domain, name, tree) in rows.checks {
             if let Some(tree) = tree {
                 if domain == 0 {
                     stored
@@ -126,26 +164,14 @@ impl StoredExpressions {
                 }
             }
         }
-        for (relation, name, tree) in pg_attrdef::table
-            .inner_join(
-                pg_attribute::table.on(pg_attribute::attrelid
-                    .eq(pg_attrdef::adrelid)
-                    .and(pg_attribute::attnum.eq(pg_attrdef::adnum))),
-            )
-            .select((
-                pg_attrdef::adrelid,
-                pg_attribute::attname,
-                pg_attrdef::adbin,
-            ))
-            .load::<(u32, String, String)>(connection)?
-        {
+        for (relation, name, tree) in rows.column_defaults {
             stored
                 .columns
                 .entry(relation)
                 .or_default()
                 .insert(name, tree);
         }
-        Ok(stored)
+        stored
     }
 
     /// Finds a table check's stored node tree.

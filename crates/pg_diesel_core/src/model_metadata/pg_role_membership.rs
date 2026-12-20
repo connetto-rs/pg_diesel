@@ -21,6 +21,7 @@ use crate::{
 /// One grantor's grant of a role to a member, as `pg_auth_members` records
 /// it, with the options that grant carries.
 #[derive(Debug, Clone, PartialEq, Eq, diesel::Queryable)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MembershipGrant {
     /// The OID of the granted role.
     pub roleid: u32,

@@ -29,6 +29,7 @@ const NULLS_NOT_DISTINCT_SINCE: u32 = 15;
 
 /// The version a `PostgreSQL` server reports as `server_version_num`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerVersion(u32);
 
 impl ServerVersion {

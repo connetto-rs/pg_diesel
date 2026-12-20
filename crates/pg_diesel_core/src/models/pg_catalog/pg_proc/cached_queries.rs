@@ -14,6 +14,7 @@ use crate::models::PgProc;
 /// One row of a function's `pg_proc.proacl` as `aclexplode` reads it, or a
 /// row without grantee for an ACL that grants nothing.
 #[derive(diesel::QueryableByName, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProcAclEntry {
     /// The OID of the function the ACL belongs to.
     #[diesel(sql_type = diesel::sql_types::Oid)]
@@ -192,13 +193,13 @@ pub(super) fn load_descriptions(
     query.load(conn)
 }
 
-/// Loads the kind of every aggregate `pg_aggregate` records among
-/// `functions`, or every one when `None`, beside the OID of its `pg_proc`
-/// row.
+/// Loads the `aggkind` and `aggnumdirectargs` of every aggregate
+/// `pg_aggregate` records among `functions`, or every one when `None`,
+/// beside the OID of its `pg_proc` row.
 pub(super) fn load_aggregate_kinds(
     conn: &mut PgConnection,
     functions: Option<&[u32]>,
-) -> Result<Vec<(u32, AggregateKind)>, diesel::result::Error> {
+) -> Result<Vec<(u32, String, i16)>, diesel::result::Error> {
     use crate::schema::pg_catalog::pg_aggregate::pg_aggregate;
     let mut query = pg_aggregate::table
         .select((
@@ -210,17 +211,16 @@ pub(super) fn load_aggregate_kinds(
     if let Some(functions) = functions {
         query = query.filter(pg_aggregate::aggfnoid.eq_any(functions));
     }
-    let rows: Vec<(u32, String, i16)> = query.load(conn)?;
-    Ok(rows
-        .into_iter()
-        .map(|(function, kind, direct_arguments)| {
-            let direct_arguments = usize::try_from(direct_arguments).unwrap_or_default();
-            let kind = match kind.as_str() {
-                "o" => AggregateKind::OrderedSet { direct_arguments },
-                "h" => AggregateKind::HypotheticalSet { direct_arguments },
-                _ => AggregateKind::Normal,
-            };
-            (function, kind)
-        })
-        .collect())
+    query.load(conn)
+}
+
+/// Returns the kind an aggregate whose `pg_aggregate` row holds `aggkind`
+/// and `aggnumdirectargs` has.
+pub(crate) fn aggregate_kind(aggkind: &str, aggnumdirectargs: i16) -> AggregateKind {
+    let direct_arguments = usize::try_from(aggnumdirectargs).unwrap_or_default();
+    match aggkind {
+        "o" => AggregateKind::OrderedSet { direct_arguments },
+        "h" => AggregateKind::HypotheticalSet { direct_arguments },
+        _ => AggregateKind::Normal,
+    }
 }

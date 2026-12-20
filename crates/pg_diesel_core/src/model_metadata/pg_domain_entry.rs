@@ -147,50 +147,22 @@ impl PgDomainEntry {
         &self.checks
     }
 
-    /// Loads every domain of the schemas `schemas` names, with the default
-    /// and checks `pg_get_expr` prints under the reading session's search
-    /// path.
+    /// Builds every domain `rows` holds, reading base types from `cache`.
     ///
     /// # Errors
     ///
-    /// Returns a `diesel::result::Error` if a query fails, and
-    /// [`DomainDefinitionError`] if a domain's base type cannot be read from
-    /// the cache or one of its expressions does not parse.
-    pub fn load_all(
-        schemas: &[String],
+    /// Returns [`DomainDefinitionError`] if a domain's base type cannot be
+    /// read from the cache or one of its expressions does not parse.
+    pub(crate) fn from_rows(
+        rows: DomainRows,
         cache: &CatalogCache,
-        conn: &mut PgConnection,
     ) -> Result<Vec<Self>, DomainDefinitionError> {
-        let rows = pg_type::table
-            .inner_join(pg_namespace::table.on(pg_type::typnamespace.eq(pg_namespace::oid)))
-            .filter(pg_type::typtype.eq("d"))
-            .filter(pg_namespace::nspname.eq_any(schemas))
-            .select((
-                pg_type::oid,
-                pg_type::typname,
-                pg_namespace::nspname,
-                pg_type::typbasetype,
-                pg_type::typtypmod,
-                pg_type::typndims,
-                cached_sql::<Nullable<Text>>("pg_get_expr(typdefaultbin, 0)"),
-            ))
-            .load::<(u32, String, String, u32, i32, i32, Option<String>)>(conn)?;
         let mut checks: HashMap<u32, Vec<(u32, String, String)>> = HashMap::new();
-        for (domain, oid, name, printed) in pg_constraint::table
-            .filter(pg_constraint::contypid.eq_any(rows.iter().map(|row| row.0)))
-            .filter(pg_constraint::contype.eq("c"))
-            .order_by(pg_constraint::oid)
-            .select((
-                pg_constraint::contypid,
-                pg_constraint::oid,
-                pg_constraint::conname,
-                cached_sql::<Text>("pg_get_expr(conbin, 0)"),
-            ))
-            .load::<(u32, u32, String, String)>(conn)?
-        {
+        for (domain, oid, name, printed) in rows.checks {
             checks.entry(domain).or_default().push((oid, name, printed));
         }
-        rows.into_iter()
+        rows.domains
+            .into_iter()
             .map(|(oid, name, schema, base, typmod, ndims, default)| {
                 let base_type =
                     cache
@@ -239,5 +211,62 @@ impl PgDomainEntry {
                 })
             })
             .collect()
+    }
+}
+
+/// The `pg_type` columns a domain reads, the OID, name, schema, base type,
+/// type modifier, array dimensions and the default `pg_get_expr` prints.
+type DomainRow = (u32, String, String, u32, i32, i32, Option<String>);
+
+/// The catalog rows the domains of a set of schemas are built from, as the
+/// server returned them.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct DomainRows {
+    /// Each domain's `pg_type` row.
+    domains: Vec<DomainRow>,
+    /// Each domain check's domain, OID, name and the expression
+    /// `pg_get_expr` prints, in OID order.
+    checks: Vec<(u32, u32, String, String)>,
+}
+
+impl DomainRows {
+    /// Reads every domain of the schemas `schemas` names, with the default
+    /// and checks `pg_get_expr` prints under the reading session's search
+    /// path.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `diesel::result::Error` if a query fails.
+    pub(crate) fn fetch(
+        schemas: &[String],
+        conn: &mut PgConnection,
+    ) -> Result<Self, diesel::result::Error> {
+        let domains = pg_type::table
+            .inner_join(pg_namespace::table.on(pg_type::typnamespace.eq(pg_namespace::oid)))
+            .filter(pg_type::typtype.eq("d"))
+            .filter(pg_namespace::nspname.eq_any(schemas))
+            .select((
+                pg_type::oid,
+                pg_type::typname,
+                pg_namespace::nspname,
+                pg_type::typbasetype,
+                pg_type::typtypmod,
+                pg_type::typndims,
+                cached_sql::<Nullable<Text>>("pg_get_expr(typdefaultbin, 0)"),
+            ))
+            .load::<DomainRow>(conn)?;
+        let checks = pg_constraint::table
+            .filter(pg_constraint::contypid.eq_any(domains.iter().map(|row| row.0)))
+            .filter(pg_constraint::contype.eq("c"))
+            .order_by(pg_constraint::oid)
+            .select((
+                pg_constraint::contypid,
+                pg_constraint::oid,
+                pg_constraint::conname,
+                cached_sql::<Text>("pg_get_expr(conbin, 0)"),
+            ))
+            .load::<(u32, u32, String, String)>(conn)?;
+        Ok(Self { domains, checks })
     }
 }

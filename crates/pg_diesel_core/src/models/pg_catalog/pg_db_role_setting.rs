@@ -38,30 +38,40 @@ pub enum RoleSettingError {
 }
 
 impl PgDbRoleSetting {
-    /// Loads the `ALTER ROLE ... SET` entries that reach the database
-    /// `catalog`, those for every database and those for `catalog` itself, one
-    /// [`RoleSetting`] per `name=value` entry in the order `setconfig` keeps.
-    ///
-    /// A setting for a role no longer in `cache` is left out.
+    /// Reads the `pg_db_role_setting` rows that reach the database
+    /// `catalog`, those for every database and those for `catalog` itself.
     ///
     /// # Errors
     ///
-    /// Returns a [`RoleSettingError`] when a query fails or sql-traits
-    /// refuses a setting.
-    pub fn load_settings(
+    /// Returns a `diesel::result::Error` when a query fails or no database
+    /// is named `catalog`.
+    pub(crate) fn fetch_rows(
         catalog: &str,
-        cache: &CatalogCache,
         conn: &mut PgConnection,
-    ) -> Result<Vec<RoleSetting>, RoleSettingError> {
+    ) -> Result<Vec<Self>, diesel::result::Error> {
         let database: u32 = pg_database::table
             .filter(pg_database::datname.eq(catalog))
             .select(pg_database::oid)
             .first(conn)?;
-        let rows: Vec<Self> = pg_db_role_setting::table
+        pg_db_role_setting::table
             .filter(pg_db_role_setting::setdatabase.eq_any([0, database]))
             .order((pg_db_role_setting::setdatabase, pg_db_role_setting::setrole))
             .select(Self::as_select())
-            .load(conn)?;
+            .load(conn)
+    }
+
+    /// Splits `rows`, read for the database `catalog`, into one
+    /// [`RoleSetting`] per `name=value` entry in the order `setconfig`
+    /// keeps, leaving out a setting for a role no longer in `cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RoleSettingError`] when sql-traits refuses a setting.
+    pub(crate) fn settings_from_rows(
+        rows: Vec<Self>,
+        catalog: &str,
+        cache: &CatalogCache,
+    ) -> Result<Vec<RoleSetting>, RoleSettingError> {
         let mut settings = Vec::new();
         for row in rows {
             let role = match row.setrole {

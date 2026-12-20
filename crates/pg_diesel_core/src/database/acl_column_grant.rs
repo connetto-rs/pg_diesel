@@ -9,6 +9,7 @@ use crate::cached_sql::cached_sql;
 /// One privilege a column's `pg_attribute.attacl` grants, as `aclexplode`
 /// lists it.
 #[derive(Debug, Clone, QueryableByName)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AclColumnGrant {
     /// The role that granted the privilege, its OID when the role is gone.
     #[diesel(sql_type = diesel::sql_types::Text)]

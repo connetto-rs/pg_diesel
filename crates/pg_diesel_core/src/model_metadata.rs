@@ -3,7 +3,7 @@
 pub(crate) mod catalog_identity;
 mod stored_expression;
 mod stored_operations;
-pub(crate) use stored_expression::StoredExpressions;
+pub(crate) use stored_expression::{StoredExpressionRows, StoredExpressions};
 mod constraint_deferral;
 pub(crate) use constraint_deferral::decode_deferral;
 mod pg_cast_entry;
@@ -13,8 +13,8 @@ pub use table_metadata::{ReplicaIdentitySetting, TableMetadata, TableMetadataDet
 mod column_metadata;
 pub use column_metadata::ColumnMetadata;
 mod pg_check_constraint;
-pub(crate) use pg_check_constraint::CheckRow;
 pub use pg_check_constraint::{CheckDefinitionError, PgCheckConstraint};
+pub(crate) use pg_check_constraint::{CheckRow, CheckSourceRow};
 mod pg_column;
 pub(crate) use pg_column::ColumnExpression;
 pub use pg_column::PgColumn;
@@ -57,17 +57,21 @@ mod view_definition;
 pub use view_definition::{PgViewDefinition, ViewDefinitionError, ViewFacts};
 mod pg_sequence_entry;
 pub use pg_sequence_entry::PgSequenceEntry;
+pub(crate) use pg_sequence_entry::SequenceRows;
 mod pg_rule_entry;
+pub(crate) use pg_rule_entry::RuleRow;
 pub use pg_rule_entry::{PgRuleEntry, RuleDefinitionError};
 mod pg_extension_entry;
 pub use pg_extension_entry::PgExtensionEntry;
 mod pg_domain_entry;
+pub(crate) use pg_domain_entry::DomainRows;
 pub use pg_domain_entry::{DomainDefinitionError, PgDomainCheck, PgDomainEntry};
 mod domain_metadata;
 pub use domain_metadata::DomainMetadata;
 mod pg_role_membership;
 pub use pg_role_membership::{MembershipGrant, PgRoleMembership};
 mod pg_user_defined_type;
+pub(crate) use pg_user_defined_type::UserDefinedTypeRow;
 pub use pg_user_defined_type::{PgUserDefinedType, UserDefinedTypeError};
 
 /// Parses the whole of an expression `PostgreSQL` printed, such as

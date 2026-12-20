@@ -41,21 +41,33 @@ impl PgCastEntry {
         self.oid
     }
 
-    /// Loads casts with their stored type identities and exact loaded functions.
+    /// Reads every `pg_cast` row.
     ///
     /// # Errors
     ///
-    /// Returns an error if a query fails, a type is unavailable or a cast code is unsupported.
-    pub(crate) fn load(
+    /// Returns an error if the query fails.
+    pub(crate) fn fetch_models(
         connection: &mut PgConnection,
-        objects: &mut CatalogObjects<'_>,
-    ) -> Result<Vec<Self>, diesel::result::Error> {
+    ) -> Result<Vec<PgCast>, diesel::result::Error> {
         use crate::schema::pg_catalog::pg_cast::pg_cast;
         use diesel::QueryDsl;
 
         pg_cast::table
             .select(PgCast::as_select())
-            .load::<PgCast>(connection)?
+            .load::<PgCast>(connection)
+    }
+
+    /// Builds casts from `models` with their stored type identities and
+    /// exact loaded functions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a type is unavailable or a cast code is unsupported.
+    pub(crate) fn from_models(
+        models: Vec<PgCast>,
+        objects: &mut CatalogObjects<'_>,
+    ) -> Result<Vec<Self>, diesel::result::Error> {
+        models
             .into_iter()
             .map(|model| {
                 let context = match model.castcontext.as_str() {

@@ -34,6 +34,8 @@ pub use version_catalog::VersionCatalog;
 
 mod builder;
 pub use builder::{PgDatabaseBuildError, PgDieselDatabaseBuilder};
+mod catalog_rows;
+pub use catalog_rows::{CATALOG_ROWS_FORMAT_VERSION, PgCatalogRows, PgCatalogRowsHeader};
 
 /// Loaded operator, cast and type catalogs, including an explicitly loaded empty catalog.
 #[derive(Debug, Default)]

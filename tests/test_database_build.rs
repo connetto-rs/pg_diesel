@@ -28,7 +28,7 @@ use pg_diesel::sqlparser::{
 };
 use pg_diesel::{
     PgDieselDatabase,
-    database::{PgDatabaseBuildError, PgDieselDatabaseBuilder},
+    database::{CATALOG_ROWS_FORMAT_VERSION, PgDatabaseBuildError, PgDieselDatabaseBuilder},
     model_metadata::{PgDataType, PgFunction, PgTable, TriggerDefinitionError},
     models::PgRole,
     sql_traits::{
@@ -3546,5 +3546,87 @@ async fn reader_without_superuser_loads_memberships_and_policy_roles() {
             .expect("the policy is read");
         let roles: Vec<String> = policy.roles(&database).map(ToString::to_string).collect();
         assert_eq!(roles, ["\"plain_editors\""], "PostgreSQL {major}");
+    }
+}
+
+#[tokio::test]
+async fn fetched_rows_record_the_reading_session_and_refuse_another_format() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "fetched_rows_header";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE SCHEMA app;
+            CREATE TABLE app.items (id INTEGER PRIMARY KEY);
+            CREATE ROLE reader;
+            GRANT USAGE ON SCHEMA app TO reader;
+            SET search_path TO app, public;
+            SET ROLE reader;
+            ",
+        )
+        .expect("the session fixture applies");
+
+        let rows = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schemas(["app", "public"])
+            .fetch()
+            .expect("the schemas are fetched");
+        let header = rows.header();
+        assert_eq!(header.database(), database_name);
+        assert_eq!(header.role(), "reader");
+        assert_eq!(header.search_path(), ["app", "public"]);
+        assert_eq!(header.server_version().major(), major);
+        assert_eq!(header.format_version(), CATALOG_ROWS_FORMAT_VERSION);
+        assert_eq!(rows.schemas(), ["app", "public"]);
+        assert_eq!(rows.table_selection(), None);
+        let built_from = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| {
+                String::from_utf8(output.stdout)
+                    .expect("git prints UTF-8")
+                    .trim()
+                    .to_owned()
+            });
+        assert_eq!(header.pg_diesel_revision(), built_from.as_deref());
+
+        let selected = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schemas(["app", "public"])
+            .tables([("app", "items")])
+            .fetch()
+            .expect("the selected table is fetched");
+        assert_eq!(
+            selected.table_selection(),
+            Some(&[("app".to_owned(), "items".to_owned())][..])
+        );
+
+        #[cfg(feature = "serde")]
+        {
+            let mut serialized = serde_json::to_value(&rows).expect("the rows serialize");
+            serialized["header"]["format_version"] = (CATALOG_ROWS_FORMAT_VERSION + 1).into();
+            let other_format: pg_diesel::database::PgCatalogRows =
+                serde_json::from_value(serialized).expect("the rows deserialize");
+            let error = PgDieselDatabase::try_from(other_format)
+                .expect_err("rows of another format are refused");
+            assert!(
+                matches!(
+                    error,
+                    PgDatabaseBuildError::RowFormatVersion { found, expected }
+                        if found == CATALOG_ROWS_FORMAT_VERSION + 1
+                            && expected == CATALOG_ROWS_FORMAT_VERSION
+                ),
+                "unexpected error: {error:?}"
+            );
+        }
     }
 }

@@ -345,6 +345,10 @@ fn compare_document(port: u16, database: &str, ddl: &str, server_major: u32) -> 
         Ok(facts) => facts,
         Err(error) => return Outcome::Failed(format!("describing the live model failed: {error}")),
     };
+    #[cfg(feature = "serde")]
+    if let Some(failure) = reassembly_failure(&mut connection, database, &scope, &live_facts) {
+        return Outcome::Failed(failure);
+    }
     let source_facts = match describe(&source, &scope, &mut ThroughPostgres::new(&mut connection)) {
         Ok(facts) => facts,
         Err(error) => {
@@ -379,6 +383,48 @@ fn compare_document(port: u16, database: &str, ddl: &str, server_major: u32) -> 
             .map(|difference| difference.labelled("PostgreSQL", "live").to_string()),
     );
     Outcome::Compared(found)
+}
+
+/// Fetches the rows of `database`, passes them through JSON and assembles
+/// them, returning why the assembled model's facts differ from `live_facts`
+/// or `None` when they agree.
+#[cfg(feature = "serde")]
+fn reassembly_failure(
+    connection: &mut PgConnection,
+    database: &str,
+    scope: &Scope,
+    live_facts: &Facts,
+) -> Option<String> {
+    let rows = match PgDieselDatabaseBuilder::default()
+        .connection(connection)
+        .catalog(database)
+        .schemas(&scope.schemas)
+        .fetch()
+    {
+        Ok(rows) => rows,
+        Err(error) => return Some(format!("pg_diesel could not fetch the rows: {error}")),
+    };
+    let json = serde_json::to_string(&rows).expect("the rows serialize");
+    let rows: pg_diesel::database::PgCatalogRows =
+        serde_json::from_str(&json).expect("the serialized rows deserialize");
+    let reassembled = match PgDieselDatabase::try_from(rows) {
+        Ok(reassembled) => reassembled,
+        Err(error) => return Some(format!("the serialized rows do not assemble: {error}")),
+    };
+    let reassembled_facts = match describe(&reassembled, scope, &mut AlreadyStored) {
+        Ok(facts) => facts,
+        Err(error) => return Some(format!("describing the reassembled model failed: {error}")),
+    };
+    let mismatches: Vec<String> = differences(live_facts, &reassembled_facts)
+        .iter()
+        .map(|difference| difference.labelled("live", "reassembled").to_string())
+        .collect();
+    (!mismatches.is_empty()).then(|| {
+        format!(
+            "the serialized rows assemble into another model:\n    {}",
+            mismatches.join("\n    ")
+        )
+    })
 }
 
 /// Returns the oldest `PostgreSQL` major version a document's DDL needs, from

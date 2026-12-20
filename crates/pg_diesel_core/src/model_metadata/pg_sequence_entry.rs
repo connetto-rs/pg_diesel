@@ -39,7 +39,8 @@ use crate::{
 };
 
 /// The sequence rows a read of `pg_sequence` answers.
-#[derive(Debug, diesel::Queryable)]
+#[derive(Debug, Clone, diesel::Queryable)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct SequenceRow {
     /// The OID of the sequence.
     seqrelid: u32,
@@ -69,8 +70,10 @@ struct SequenceRow {
     regclass: String,
 }
 
-/// The owning-column rows a read of `pg_depend` answers, one per sequence.
-#[derive(Debug, diesel::Queryable)]
+/// The owning-column rows a read of `pg_depend` answers, the first row of
+/// each sequence being the one its origin reads.
+#[derive(Debug, Clone, diesel::Queryable)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct OwnerRow {
     /// The OID of the sequence the dependency ties to a column.
     objid: u32,
@@ -190,21 +193,20 @@ impl PgSequenceEntry {
         self.parameters
     }
 
-    /// Loads every sequence of the schemas `schemas` names, with the owner
-    /// and origin each one resolves to.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `diesel::result::Error` if a query fails.
-    pub fn load_all(
-        schemas: &[String],
-        conn: &mut PgConnection,
-    ) -> Result<Vec<Self>, diesel::result::Error> {
-        let rows = Self::sequence_rows(schemas, conn)?;
-        let oids: Vec<u32> = rows.iter().map(|row| row.seqrelid).collect();
-        let mut owners = Self::owner_rows(&oids, conn)?;
-        let default_draws = Self::default_draws(&oids, conn)?;
-        Ok(rows
+    /// Builds every sequence `rows` holds, with the owner and origin each
+    /// one resolves to.
+    pub(crate) fn from_rows(rows: SequenceRows) -> Vec<Self> {
+        let SequenceRows {
+            sequences,
+            owners: owner_rows,
+            default_draws,
+        } = rows;
+        let mut owners: HashMap<u32, OwnerRow> = HashMap::new();
+        for row in owner_rows {
+            owners.entry(row.objid).or_insert(row);
+        }
+        let default_draws: HashSet<(u32, u32)> = default_draws.into_iter().collect();
+        sequences
             .into_iter()
             .map(|row| {
                 let owner = owners.remove(&row.seqrelid).map(|owner| OwnedColumn {
@@ -248,7 +250,7 @@ impl PgSequenceEntry {
                     .expect("pg_sequence holds consistent sequence parameters"),
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// The type the sequence `seqtypid` counts in.
@@ -312,8 +314,8 @@ impl PgSequenceEntry {
     fn owner_rows(
         oids: &[u32],
         conn: &mut PgConnection,
-    ) -> Result<HashMap<u32, OwnerRow>, diesel::result::Error> {
-        let rows = pg_depend::table
+    ) -> Result<Vec<OwnerRow>, diesel::result::Error> {
+        pg_depend::table
             .inner_join(pg_class::table.on(pg_depend::refobjid.eq(pg_class::oid)))
             .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
             // `refobjsubid` is an int4 and `attnum`, `adnum` are int2, a
@@ -345,14 +347,7 @@ impl PgSequenceEntry {
                 pg_attribute::attname.nullable(),
                 pg_attrdef::oid.nullable(),
             ))
-            .load::<OwnerRow>(conn)?;
-        Ok(rows.into_iter().map(|row| (row.objid, row)).fold(
-            HashMap::new(),
-            |mut first, (oid, row)| {
-                first.entry(oid).or_insert(row);
-                first
-            },
-        ))
+            .load::<OwnerRow>(conn)
     }
 
     /// The origin a sequence whose owner is `owned` has, given whether the
@@ -376,7 +371,7 @@ impl PgSequenceEntry {
     fn default_draws(
         oids: &[u32],
         conn: &mut PgConnection,
-    ) -> Result<HashSet<(u32, u32)>, diesel::result::Error> {
+    ) -> Result<Vec<(u32, u32)>, diesel::result::Error> {
         pg_depend::table
             .filter(pg_depend::classid.eq(cached_sql::<Oid>("'pg_attrdef'::regclass")))
             .filter(pg_depend::deptype.eq("n"))
@@ -384,7 +379,6 @@ impl PgSequenceEntry {
             .filter(pg_depend::refobjid.eq_any(oids))
             .select((pg_depend::objid, pg_depend::refobjid))
             .load::<(u32, u32)>(conn)
-            .map(|rows| rows.into_iter().collect())
     }
 
     /// Returns the sequences among `sequences` that `default` calls
@@ -455,6 +449,42 @@ impl PgSequenceEntry {
             }) => Some(text.as_str()),
             _ => None,
         }
+    }
+}
+
+/// The catalog rows the sequences of a set of schemas are built from, as
+/// the server returned them.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct SequenceRows {
+    /// Each sequence's own row.
+    sequences: Vec<SequenceRow>,
+    /// The owning-column rows of the sequences, the first row of each
+    /// sequence being the one its origin reads.
+    owners: Vec<OwnerRow>,
+    /// The pairs of `pg_attrdef` row and sequence whose default draws from
+    /// the sequence.
+    default_draws: Vec<(u32, u32)>,
+}
+
+impl SequenceRows {
+    /// Reads every sequence of the schemas `schemas` names, with the rows
+    /// its owner and origin resolve from.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `diesel::result::Error` if a query fails.
+    pub(crate) fn fetch(
+        schemas: &[String],
+        conn: &mut PgConnection,
+    ) -> Result<Self, diesel::result::Error> {
+        let sequences = PgSequenceEntry::sequence_rows(schemas, conn)?;
+        let oids: Vec<u32> = sequences.iter().map(|row| row.seqrelid).collect();
+        Ok(Self {
+            owners: PgSequenceEntry::owner_rows(&oids, conn)?,
+            default_draws: PgSequenceEntry::default_draws(&oids, conn)?,
+            sequences,
+        })
     }
 }
 

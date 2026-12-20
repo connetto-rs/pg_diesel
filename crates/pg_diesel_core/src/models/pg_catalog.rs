@@ -139,6 +139,7 @@ pub use pg_partitioned_table::PgPartitionedTable;
 pub use pg_policy::PgPolicy;
 pub use pg_policy_table::PgPolicyTable;
 pub use pg_prepared_xact::PgPreparedXact;
+pub(crate) use pg_proc::aggregate_kind;
 pub use pg_proc::{PgProc, ProcAclEntry};
 pub use pg_publication_namespace::PgPublicationNamespace;
 pub use pg_range::PgRange;

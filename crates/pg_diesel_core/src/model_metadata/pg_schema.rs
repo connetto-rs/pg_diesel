@@ -49,6 +49,7 @@ struct SchemaRow {
 /// An `information_schema.schemata` row with the `USAGE` facts
 /// `pg_namespace.nspacl` records for it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PgSchema {
     /// The `information_schema.schemata` row describing the schema.
     model: Schemata,

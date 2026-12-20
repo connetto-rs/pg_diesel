@@ -27,6 +27,7 @@ use crate::{
 /// The catalog facts a rule row loads, the definition rendered by
 /// `pg_get_ruledef`.
 #[derive(Debug, diesel::Queryable)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RuleRow {
     /// The OID of the rule.
     oid: u32,
