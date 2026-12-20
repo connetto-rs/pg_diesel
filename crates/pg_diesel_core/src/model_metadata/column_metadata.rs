@@ -27,6 +27,8 @@ pub struct ColumnMetadata {
     /// The sequences the default expression calls `nextval` on, each once,
     /// in the order the default first calls them.
     drawn_sequences: Vec<Arc<PgSequenceEntry>>,
+    /// The sequence the column's identity owns.
+    identity_sequence: Option<Arc<PgSequenceEntry>>,
 }
 
 impl ColumnMetadata {
@@ -45,6 +47,7 @@ impl ColumnMetadata {
             default_calls: ExpressionCalls::default(),
             generation_calls: ExpressionCalls::default(),
             drawn_sequences: Vec::new(),
+            identity_sequence: None,
         }
     }
 
@@ -74,6 +77,22 @@ impl ColumnMetadata {
     /// once, in the order the default first calls them.
     pub fn drawn_sequences(&self) -> impl Iterator<Item = &PgSequenceEntry> {
         self.drawn_sequences.iter().map(AsRef::as_ref)
+    }
+
+    /// Sets the sequence the column's identity owns.
+    #[must_use]
+    pub fn with_identity_sequence(
+        mut self,
+        identity_sequence: Option<Arc<PgSequenceEntry>>,
+    ) -> Self {
+        self.identity_sequence = identity_sequence;
+        self
+    }
+
+    /// Returns the sequence the column's identity owns.
+    #[must_use]
+    pub fn identity_sequence(&self) -> Option<&PgSequenceEntry> {
+        self.identity_sequence.as_deref()
     }
 
     /// Returns the call record of the default expression.

@@ -45,7 +45,7 @@ use crate::{
 
 /// The version of the shape of [`PgCatalogRows`], which a row set carries in
 /// its header and assembly requires to match.
-pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 2;
+pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 3;
 
 /// Where a row set was read from and in which shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,6 +590,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
             .into_iter()
             .map(Arc::new)
             .collect();
+        let identity_sequences = PgSequenceEntry::identity_sequences(&sequences);
         let mut relation_descriptions: HashMap<u32, String> =
             relation_descriptions.into_iter().collect();
         let mut type_descriptions: HashMap<u32, String> = type_descriptions.into_iter().collect();
@@ -641,7 +642,16 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                     .with_drawn_sequences(PgSequenceEntry::drawn_by(
                         column.default_expression(),
                         &sequences,
-                    ));
+                    ))
+                    .with_identity_sequence(
+                        identity_sequences
+                            .get(&(
+                                column.table_schema(),
+                                column.table_name(),
+                                column.column_name(),
+                            ))
+                            .map(|sequence| Arc::clone(sequence)),
+                    );
                 generic_builder = generic_builder.add_column(Arc::clone(column), metadata);
             }
 

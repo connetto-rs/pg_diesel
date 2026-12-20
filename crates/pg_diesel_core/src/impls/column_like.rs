@@ -180,6 +180,16 @@ impl ColumnLike for PgColumn {
             .drawn_sequences()
     }
 
+    fn identity_sequence<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Option<&'db <Self::DB as DatabaseLike>::Sequence> {
+        database
+            .column_metadata(self)
+            .expect("Column must exist in database")
+            .identity_sequence()
+    }
+
     fn generation_expression(&self) -> Option<&Expr> {
         PgColumn::generation_expression(self)
     }
