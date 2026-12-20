@@ -157,3 +157,10 @@ jobs:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: target/lcov.info
         fail_ci_if_error: false
+    # The doctests link the libraries the coverage runs built. Instrumenting the doctests themselves needs nightly.
+    - name: Run the documentation examples on the native cluster pool
+      env:
+        PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
+      run: |
+        source <(cargo llvm-cov show-env --sh)
+        CARGO_TARGET_DIR=target/llvm-cov-target cargo test --doc --workspace --all-features
