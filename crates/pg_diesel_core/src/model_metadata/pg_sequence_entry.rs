@@ -3,11 +3,11 @@
 //! A sequence has no column recording why it exists, so the origin is read
 //! from the column it owns. The catalog ties a sequence to its owning column
 //! with a `pg_depend` row of type `a` (a column-owned or `OWNED BY` sequence)
-//! or `i` (an identity sequence), and an identity column is told by
-//! `pg_attribute.attidentity`. A serial column is told by the normal
+//! or `i` (an identity sequence). A serial column is told by the normal
 //! `pg_depend` row from its `pg_attrdef` row on the sequence. The sequence an
 //! identity column owns is the one its row of type `i` names, which a
-//! partition's or an inheritance child's column has none of.
+//! partition's or an inheritance child's column has none of, and an
+//! `OWNED BY` sequence on an identity column is tied by a row of type `a`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -89,8 +89,6 @@ struct OwnerRow {
     owner_nspname: String,
     /// The kind of the owning relation.
     owner_relkind: String,
-    /// The identity marker of the owned column, if it is one.
-    attidentity: Option<String>,
     /// The stored name of the owned column.
     attname: Option<String>,
     /// The OID of the `pg_attrdef` row of the owned column, if it has a
@@ -107,8 +105,6 @@ pub struct OwnedColumn {
     pub name: String,
     /// Whether the owning relation is a plain view.
     pub is_view: bool,
-    /// Whether the owned column is an identity column.
-    pub is_identity: bool,
     /// Whether `pg_depend` ties the sequence to the column with
     /// `deptype = 'i'`, which makes it the sequence the column's identity
     /// owns.
@@ -219,7 +215,6 @@ impl PgSequenceEntry {
             .map(|row| {
                 let owner = owners.remove(&row.seqrelid).map(|owner| OwnedColumn {
                     is_view: owner.owner_relkind == "v",
-                    is_identity: matches!(owner.attidentity.as_deref(), Some("a" | "d")),
                     is_identity_sequence: owner.deptype == "i",
                     attnum: owner.refobjsubid,
                     column: owner.attname,
@@ -353,7 +348,6 @@ impl PgSequenceEntry {
                 pg_class::relname,
                 pg_namespace::nspname,
                 pg_class::relkind,
-                pg_attribute::attidentity.nullable(),
                 pg_attribute::attname.nullable(),
                 pg_attrdef::oid.nullable(),
             ))
@@ -363,7 +357,7 @@ impl PgSequenceEntry {
     /// The origin a sequence whose owner is `owned` has, given whether the
     /// owner's default draws from the sequence.
     fn origin_for(owned: &OwnedColumn, draws: bool) -> SequenceOrigin {
-        if owned.is_identity {
+        if owned.is_identity_sequence {
             return SequenceOrigin::Identity;
         }
         if draws {
@@ -532,7 +526,6 @@ mod tests {
             schema: "app".to_string(),
             name: "tickets".to_string(),
             is_view: false,
-            is_identity: true,
             is_identity_sequence: true,
             attnum: 1,
             column: Some("id".to_string()),
@@ -550,7 +543,6 @@ mod tests {
             schema: "app".to_string(),
             name: "tickets".to_string(),
             is_view: false,
-            is_identity: false,
             is_identity_sequence: false,
             attnum: 2,
             column: Some("n".to_string()),
@@ -568,7 +560,6 @@ mod tests {
             schema: "app".to_string(),
             name: "tickets".to_string(),
             is_view: false,
-            is_identity: false,
             is_identity_sequence: false,
             attnum: 3,
             column: Some("t".to_string()),
