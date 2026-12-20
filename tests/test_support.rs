@@ -256,14 +256,13 @@ fn a_cluster_of_another_major_is_refused() {
     pool.stop_idle().expect("the clusters stop");
 }
 
-/// Stops the only cluster of the pool in `dir` behind the pool's back.
+/// Stops the cluster of the pool in `dir` whose only slot a lease holds, behind the pool's back.
 fn stop_behind_the_pool(dir: &Path) {
     let root = std::fs::read_dir(dir)
         .expect("the pool directory")
-        .next()
-        .expect("the pool root")
-        .expect("the pool root entry")
-        .path();
+        .map(|entry| entry.expect("a pool root entry").path())
+        .find(|root| is_locked(&root.join("slot-0.lock")))
+        .expect("the pool root whose slot the lease holds");
     let mut command = match ClusterSource::from_env() {
         ClusterSource::Native { bin } => {
             let mut command = Command::new(bin.join("pg_ctl"));
@@ -289,6 +288,14 @@ fn stop_behind_the_pool(dir: &Path) {
         .status()
         .expect("the stop command");
     assert!(stopped.success(), "the stop: {stopped}");
+}
+
+/// Whether another open file holds the lock on `path`.
+fn is_locked(path: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
 #[test]
