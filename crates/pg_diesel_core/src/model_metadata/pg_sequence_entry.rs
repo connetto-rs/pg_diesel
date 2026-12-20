@@ -5,7 +5,9 @@
 //! with a `pg_depend` row of type `a` (a column-owned or `OWNED BY` sequence)
 //! or `i` (an identity sequence), and an identity column is told by
 //! `pg_attribute.attidentity`. A serial column is told by the normal
-//! `pg_depend` row from its `pg_attrdef` row on the sequence.
+//! `pg_depend` row from its `pg_attrdef` row on the sequence. The sequence an
+//! identity column owns is the one its row of type `i` names, which a
+//! partition's or an inheritance child's column has none of.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -79,6 +81,8 @@ struct OwnerRow {
     objid: u32,
     /// The position of the owned column in its relation, one-based.
     refobjsubid: i32,
+    /// The kind of the dependency, `a` or `i`.
+    deptype: String,
     /// The stored name of the owning relation.
     owner_relname: String,
     /// The stored name of the schema the owning relation lives in.
@@ -105,6 +109,10 @@ pub struct OwnedColumn {
     pub is_view: bool,
     /// Whether the owned column is an identity column.
     pub is_identity: bool,
+    /// Whether `pg_depend` ties the sequence to the column with
+    /// `deptype = 'i'`, which makes it the sequence the column's identity
+    /// owns.
+    pub is_identity_sequence: bool,
     /// The position of the owned column in its relation, one-based.
     pub attnum: i32,
     /// The stored name of the owned column.
@@ -212,6 +220,7 @@ impl PgSequenceEntry {
                 let owner = owners.remove(&row.seqrelid).map(|owner| OwnedColumn {
                     is_view: owner.owner_relkind == "v",
                     is_identity: matches!(owner.attidentity.as_deref(), Some("a" | "d")),
+                    is_identity_sequence: owner.deptype == "i",
                     attnum: owner.refobjsubid,
                     column: owner.attname,
                     schema: owner.owner_nspname,
@@ -340,6 +349,7 @@ impl PgSequenceEntry {
             .select((
                 pg_depend::objid,
                 pg_depend::refobjsubid,
+                pg_depend::deptype,
                 pg_class::relname,
                 pg_namespace::nspname,
                 pg_class::relkind,
@@ -404,6 +414,30 @@ impl PgSequenceEntry {
             });
         }
         drawn
+    }
+
+    /// Returns the identity sequences among `sequences`, keyed by the
+    /// schema, table and column whose identity owns each.
+    pub(crate) fn identity_sequences(
+        sequences: &[Arc<Self>],
+    ) -> HashMap<(&str, &str, &str), &Arc<Self>> {
+        sequences
+            .iter()
+            .filter_map(|sequence| {
+                let owner = sequence.owner.as_ref()?;
+                if !owner.is_identity_sequence {
+                    return None;
+                }
+                Some((
+                    (
+                        owner.schema.as_str(),
+                        owner.name.as_str(),
+                        owner.column.as_deref()?,
+                    ),
+                    sequence,
+                ))
+            })
+            .collect()
     }
 
     /// Returns the text of the `regclass` constant `expression` calls
@@ -499,6 +533,7 @@ mod tests {
             name: "tickets".to_string(),
             is_view: false,
             is_identity: true,
+            is_identity_sequence: true,
             attnum: 1,
             column: Some("id".to_string()),
             attrdef_oid: Some(16401),
@@ -516,6 +551,7 @@ mod tests {
             name: "tickets".to_string(),
             is_view: false,
             is_identity: false,
+            is_identity_sequence: false,
             attnum: 2,
             column: Some("n".to_string()),
             attrdef_oid: Some(16402),
@@ -533,6 +569,7 @@ mod tests {
             name: "tickets".to_string(),
             is_view: false,
             is_identity: false,
+            is_identity_sequence: false,
             attnum: 3,
             column: Some("t".to_string()),
             attrdef_oid: Some(16403),
