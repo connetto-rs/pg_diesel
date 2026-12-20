@@ -85,13 +85,44 @@ async fn catalog_identity_survives_renaming_and_rejects_builtin_names() {
         .expect("operators are loaded")
         .find(|operator| operator.oid() == 551)
         .expect("integer addition is loaded");
-    assert_eq!(operator.origin(&relocated), CatalogOrigin::Declared);
-    assert_eq!(operator.builtin_name(), None);
+    assert_eq!(operator.origin(&relocated), CatalogOrigin::Builtin);
+    assert_eq!(operator.builtin_name(), Some("+"));
     let function = relocated
         .functions()
         .find(|function| function.name() == "renamed_abs")
         .expect("the relocated function is loaded");
-    assert_eq!(function.origin(&relocated), CatalogOrigin::Declared);
+    assert_eq!(function.origin(&relocated), CatalogOrigin::Builtin);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn initdb_functions_outside_pg_catalog_are_builtin() {
+    let pool = pg_diesel::test_support::Pool::from_env(env!("CARGO_TARGET_TMPDIR"))
+        .expect("the pool configuration is valid");
+    let lease = pool.lease().expect("a cluster is leased");
+    let database = lease.create_database().expect("the database is created");
+    database
+        .apply("CREATE TABLE marker (id integer);")
+        .expect("the fixture applies");
+    let read = database.read(["public"]).expect("the catalog loads");
+    let information_schema: Vec<_> = read
+        .functions()
+        .filter(|function| function.target_name().schema() == Some("information_schema"))
+        .collect();
+    assert!(
+        information_schema
+            .iter()
+            .any(|function| function.name() == "_pg_expandarray"),
+        "the initdb information_schema functions are loaded"
+    );
+    for function in information_schema {
+        assert_eq!(
+            function.origin(&read),
+            CatalogOrigin::Builtin,
+            "information_schema.{}",
+            function.name()
+        );
+    }
 }
 
 /// Checks original catalog identities and declared lookalikes.

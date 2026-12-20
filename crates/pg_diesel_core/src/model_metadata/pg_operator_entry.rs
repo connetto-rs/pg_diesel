@@ -8,7 +8,9 @@ use sql_traits::{
     traits::{CatalogOrigin, DatabaseLike, Metadata, OperatorKind, OperatorLike},
 };
 
-use crate::{PgDieselDatabase, model_metadata::PgFunction, models::PgOperator};
+use crate::{
+    PgDieselDatabase, database::catalog_origin, model_metadata::PgFunction, models::PgOperator,
+};
 
 use super::catalog_identity::{CatalogIdentity, CatalogObjects};
 
@@ -132,11 +134,7 @@ impl OperatorLike for PgOperatorEntry {
     type DB = PgDieselDatabase;
 
     fn origin(&self, _database: &Self::DB) -> CatalogOrigin {
-        if (1..16384).contains(&self.oid) && self.target.schema.as_ref() == "pg_catalog" {
-            CatalogOrigin::Builtin
-        } else {
-            CatalogOrigin::Declared
-        }
+        catalog_origin(self.oid)
     }
 
     #[expect(
@@ -144,9 +142,6 @@ impl OperatorLike for PgOperatorEntry {
         reason = "Catalog OIDs map directly to their original symbols"
     )]
     fn builtin_name(&self) -> Option<&str> {
-        if self.target.schema.as_ref() != "pg_catalog" {
-            return None;
-        }
         // PostgreSQL 14–18 pg_operator.dat assigns these stable OIDs.
         Some(match self.oid {
             15 | 91 | 92 | 93 | 94 | 96 | 98 | 254 | 260 | 352 | 353 | 385 | 387 | 410 | 416

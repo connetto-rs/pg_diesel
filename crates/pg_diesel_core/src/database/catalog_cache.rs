@@ -5,6 +5,8 @@ use std::{
     sync::Arc,
 };
 
+use sql_traits::traits::CatalogOrigin;
+
 use diesel::sql_types::{Integer, Text};
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection,
@@ -19,6 +21,15 @@ use crate::models::PgType;
 /// Objects below it are built in and pinned, so the server records no
 /// `pg_depend` row on one and no user-defined type lives under it.
 pub const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
+
+/// The origin of the catalog object with OID `oid`.
+pub(crate) const fn catalog_origin(oid: u32) -> CatalogOrigin {
+    if oid < FIRST_NORMAL_OBJECT_ID {
+        CatalogOrigin::Builtin
+    } else {
+        CatalogOrigin::Declared
+    }
+}
 
 /// A live composite attribute with its declared type and collation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, diesel::Queryable)]
