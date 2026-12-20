@@ -117,6 +117,11 @@ jobs:
   coverage:
     name: Test and coverage (PostgreSQL 14 to 18)
     runs-on: ubuntu-26.04
+    # Four jobs peak at about 13.2 GiB of the runner's 16 GB, all of it diesel's release build with 64-column tables, which runs alone.
+    env:
+      CARGO_BUILD_JOBS: 4
+      CARGO_PROFILE_RELEASE_DEBUG: false
+      CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
@@ -146,11 +151,11 @@ jobs:
     - name: Test every compiled version and the native cluster pool
       env:
         PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
-      run: cargo llvm-cov --no-report --workspace --all-targets --all-features
+      run: cargo llvm-cov --no-report --release --workspace --all-targets --all-features
     - name: Test the container cluster pool
-      run: cargo llvm-cov --no-report --all-features --test test_support
+      run: cargo llvm-cov --no-report --release --all-features --test test_support
     - name: Measure coverage
-      run: cargo llvm-cov report --lcov --output-path target/lcov.info
+      run: cargo llvm-cov report --release --lcov --output-path target/lcov.info
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
@@ -163,4 +168,4 @@ jobs:
         PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
       run: |
         source <(cargo llvm-cov show-env --sh)
-        CARGO_TARGET_DIR=target/llvm-cov-target cargo test --doc --workspace --all-features
+        CARGO_TARGET_DIR=target/llvm-cov-target cargo test --doc --release --all-features --workspace
