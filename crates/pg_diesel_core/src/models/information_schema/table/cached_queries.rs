@@ -1265,11 +1265,7 @@ impl TableRows {
                     .map(|row| (row.index.indrelid, row)),
             ),
             primary_key_columns,
-            policies: grouped(
-                rows.policies
-                    .into_iter()
-                    .map(|row| (row.table_oid, row)),
-            ),
+            policies: grouped(rows.policies.into_iter().map(|row| (row.table_oid, row))),
             parents: grouped(
                 rows.parents
                     .into_iter()
