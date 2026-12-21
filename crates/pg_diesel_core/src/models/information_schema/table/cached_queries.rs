@@ -14,7 +14,7 @@ use diesel::{
 };
 use sql_traits::structs::ConstraintDeferral;
 
-use crate::cached_sql::{CachedSql, cached_sql};
+use crate::cached_sql::{CachedSql, cached_sql, namespace_name};
 use crate::{
     database::ServerVersion,
     model_metadata::{CheckRow, IndexConstraint, PgCheckConstraint, decode_deferral},
@@ -46,13 +46,16 @@ impl RelationOids {
 /// catalog `$1` and schemas `$2`, named in `$3` when it is not `NULL`,
 /// computed from `pg_class` as the view computes them, privilege filter
 /// included.
-const TABLE_ROWS: &str = "SELECT current_database()::text AS table_catalog, \
-     nc.nspname::text AS table_schema, c.relname::text AS table_name, \
+const TABLE_ROWS: &str = concat!(
+    "SELECT current_database()::text AS table_catalog, ",
+    namespace_name!("nc"),
+    "::text AS table_schema, c.relname::text AS table_name, \
      CASE WHEN c.relkind = 'f' THEN 'FOREIGN' ELSE 'BASE TABLE' END AS table_type, \
      NULL::text AS self_referencing_column_name, NULL::text AS reference_generation, \
      CASE WHEN t.typname IS NOT NULL THEN current_database()::text END \
-         AS user_defined_type_catalog, \
-     nt.nspname::text AS user_defined_type_schema, \
+         AS user_defined_type_catalog, ",
+    namespace_name!("nt"),
+    "::text AS user_defined_type_schema, \
      t.typname::text AS user_defined_type_name, \
      CASE WHEN c.relkind IN ('r', 'p') OR (pg_relation_is_updatable(c.oid, false) & 8) = 8 \
          THEN 'YES' ELSE 'NO' END AS is_insertable_into, \
@@ -62,14 +65,19 @@ const TABLE_ROWS: &str = "SELECT current_database()::text AS table_catalog, \
      JOIN pg_catalog.pg_class AS c ON nc.oid = c.relnamespace \
      LEFT JOIN (pg_catalog.pg_type AS t \
          JOIN pg_catalog.pg_namespace AS nt ON t.typnamespace = nt.oid) ON c.reloftype = t.oid \
-     WHERE current_database() = $1 AND nc.nspname = ANY($2) \
+     WHERE current_database() = $1 AND ",
+    namespace_name!("nc"),
+    " = ANY($2) \
          AND ($3::text[] IS NULL OR c.relname = ANY($3)) \
          AND c.relkind IN ('r', 'p', 'f') AND c.relname <> '__diesel_schema_migrations' \
-         AND nc.oid <> pg_my_temp_schema() AND NOT pg_is_other_temp_schema(nc.oid) \
+         AND NOT pg_is_other_temp_schema(nc.oid) \
          AND (pg_has_role(c.relowner, 'USAGE') \
          OR has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
          OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')) \
-     ORDER BY nc.nspname, c.relname";
+     ORDER BY ",
+    namespace_name!("nc"),
+    ", c.relname"
+);
 
 /// Loads the base and foreign tables of `table_schemas`, ordered by schema
 /// and name, optionally restricted to the names `table_names`.
@@ -120,7 +128,8 @@ struct KeyRow {
 /// in place of the per-row `_pg_index_position` call the view makes, and
 /// the rows come ordered by table OID, each table's keys by constraint name
 /// and column position.
-const KEY_ROWS: &str = "SELECT ss.roid AS table_oid, \
+const KEY_ROWS: &str = concat!(
+    "SELECT ss.roid AS table_oid, \
      current_database()::text AS constraint_catalog, \
      ss.nc_nspname::text AS constraint_schema, \
      ss.conname::text AS constraint_name, \
@@ -139,8 +148,11 @@ const KEY_ROWS: &str = "SELECT ss.roid AS table_oid, \
          OR has_table_privilege(ss.roid, 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
          OR has_any_column_privilege(ss.roid, 'INSERT, UPDATE, REFERENCES')) AS listed_primary_key \
      FROM pg_catalog.pg_attribute AS a, \
-     (SELECT r.oid AS roid, r.relname, r.relowner, nc.nspname AS nc_nspname, \
-         nr.nspname AS nr_nspname, c.conname, c.contype, c.conindid, c.confkey, \
+     (SELECT r.oid AS roid, r.relname, r.relowner, ",
+    namespace_name!("nc"),
+    " AS nc_nspname, ",
+    namespace_name!("nr"),
+    " AS nr_nspname, c.conname, c.contype, c.conindid, c.confkey, \
          information_schema._pg_expandarray(c.conkey) AS x \
       FROM pg_catalog.pg_namespace AS nr, pg_catalog.pg_class AS r, \
          pg_catalog.pg_namespace AS nc, pg_catalog.pg_constraint AS c \
@@ -150,7 +162,8 @@ const KEY_ROWS: &str = "SELECT ss.roid AS table_oid, \
      WHERE ss.roid = a.attrelid AND a.attnum = (ss.x).x AND NOT a.attisdropped \
          AND (pg_has_role(ss.relowner, 'USAGE') \
          OR has_column_privilege(ss.roid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES')) \
-     ORDER BY ss.roid, ss.conname, (ss.x).n";
+     ORDER BY ss.roid, ss.conname, (ss.x).n"
+);
 
 /// The primary, unique and foreign keys of each table, each table's ordered
 /// by constraint name, and the names of each table's primary key columns in
@@ -454,7 +467,7 @@ fn referential_rule(action: &str) -> String {
 fn foreign_key_rows(version: ServerVersion) -> String {
     format!(
         "SELECT foreign_key.conrelid AS table_oid, foreign_key.conname::text AS name, \
-         referenced_namespace.nspname::text AS referenced_schema, \
+         {referenced_schema}::text AS referenced_schema, \
          referenced.relname::text AS referenced_name, \
          ARRAY(SELECT referenced_column.attname::text \
              FROM unnest(foreign_key.confkey) WITH ORDINALITY AS key (attnum, position) \
@@ -465,7 +478,7 @@ fn foreign_key_rows(version: ServerVersion) -> String {
          foreign_key.convalidated AS validated, {enforced} AS enforced, \
          foreign_key.condeferrable AS deferrable, foreign_key.condeferred AS initially_deferred, \
          current_database()::text AS constraint_catalog, \
-         constraint_namespace.nspname::text AS constraint_schema, \
+         {constraint_schema}::text AS constraint_schema, \
          paired.schema AS unique_constraint_schema, paired.name AS unique_constraint_name, \
          CASE foreign_key.confmatchtype \
              WHEN 'f' THEN 'FULL' WHEN 'p' THEN 'PARTIAL' WHEN 's' THEN 'NONE' END AS match_option, \
@@ -476,7 +489,7 @@ fn foreign_key_rows(version: ServerVersion) -> String {
          ON referenced_namespace.oid = referenced.relnamespace \
          INNER JOIN pg_catalog.pg_namespace AS constraint_namespace \
          ON constraint_namespace.oid = foreign_key.connamespace \
-         LEFT JOIN LATERAL (SELECT unique_namespace.nspname::text AS schema, \
+         LEFT JOIN LATERAL (SELECT {unique_schema}::text AS schema, \
              unique_constraint.conname::text AS name \
              FROM pg_catalog.pg_constraint AS unique_constraint \
              INNER JOIN pg_catalog.pg_namespace AS unique_namespace \
@@ -498,6 +511,9 @@ fn foreign_key_rows(version: ServerVersion) -> String {
                  AND key_dependency.refclassid = 'pg_catalog.pg_class'::regclass \
                  AND key_dependency.refobjsubid = 0)) AS paired ON true \
          WHERE foreign_key.conrelid = ANY($1) AND foreign_key.contype = 'f'",
+        referenced_schema = namespace_name!("referenced_namespace"),
+        constraint_schema = namespace_name!("constraint_namespace"),
+        unique_schema = namespace_name!("unique_namespace"),
         enforced = version.constraint_enforced_sql(),
         update_rule = referential_rule("confupdtype"),
         delete_rule = referential_rule("confdeltype"),
@@ -671,13 +687,16 @@ struct AttributeRow {
 /// it on, so the cast reads both widths alike. A collation is named only
 /// when it is not the database default, as `information_schema.columns`
 /// names it.
-const ATTRIBUTE_ROWS: &str = "SELECT a.attrelid AS relation, a.attname::text AS name, \
+const ATTRIBUTE_ROWS: &str = concat!(
+    "SELECT a.attrelid AS relation, a.attname::text AS name, \
      a.attnum AS number, a.atttypid AS type_oid, a.atttypmod AS typmod, \
      a.attndims::integer AS ndims, a.attfdwoptions AS fdw_options, \
      NOT a.attislocal AS inherited, a.attgenerated::text AS generation, \
      pg_get_expr(ad.adbin, ad.adrelid) AS expression, \
      a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS not_null, \
-     nco.nspname::text AS collation_schema, co.collname::text AS collation_name, \
+     ",
+    namespace_name!("nco"),
+    "::text AS collation_schema, co.collname::text AS collation_name, \
      a.attidentity::text AS identity, \
      pg_has_role(c.relowner, 'USAGE') \
          OR has_column_privilege(c.oid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES') \
@@ -691,7 +710,8 @@ const ATTRIBUTE_ROWS: &str = "SELECT a.attrelid AS relation, a.attname::text AS 
          ON co.oid = a.attcollation \
          AND (nco.nspname <> 'pg_catalog' OR co.collname <> 'default') \
      WHERE a.attrelid = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped \
-     ORDER BY a.attrelid, a.attnum";
+     ORDER BY a.attrelid, a.attnum"
+);
 
 /// The raw `pg_class` row of one table, named like its `SELECT` aliases.
 #[derive(diesel::QueryableByName, Debug)]
@@ -797,10 +817,12 @@ fn fetch_table_facts(
     // Raw query: `diesel` refuses to join plain tables once an `Alias` of
     // `pg_class` is in the from clause, and the TOAST row needs exactly that
     // self-join next to `pg_get_expr` on the node-tree bound.
-    cached_sql::<Untyped>(
-        r"
+    cached_sql::<Untyped>(concat!(
+        "
         SELECT
-            nsp.nspname AS schema,
+            ",
+        namespace_name!("nsp"),
+        " AS schema,
             cls.relname AS name,
             cls.oid AS oid,
             cls.relrowsecurity AS row_security,
@@ -827,10 +849,12 @@ fn fetch_table_facts(
             ON toast.oid = cls.reltoastrelid
         LEFT JOIN pg_catalog.pg_partitioned_table AS part
             ON part.partrelid = cls.oid
-        WHERE nsp.nspname = ANY($1)
+        WHERE ",
+        namespace_name!("nsp"),
+        " = ANY($1)
           AND cls.relname = ANY($2)
         ",
-    )
+    ))
     .bind::<Array<Text>, _>(table_schemas)
     .bind::<Array<Text>, _>(table_names)
     .load::<TableFactsRow>(conn)
@@ -993,13 +1017,14 @@ fn fetch_parents(
         .order_by((pg_inherits::inhrelid, pg_inherits::inhseqno))
         .select((
             pg_inherits::inhrelid,
-            cached_sql::<Text>(
-                "(SELECT parent_namespace.nspname \
-                 FROM pg_catalog.pg_class AS parent \
+            cached_sql::<Text>(concat!(
+                "(SELECT ",
+                namespace_name!("parent_namespace"),
+                " FROM pg_catalog.pg_class AS parent \
                  INNER JOIN pg_catalog.pg_namespace AS parent_namespace \
                  ON parent_namespace.oid = parent.relnamespace \
                  WHERE parent.oid = pg_inherits.inhparent)",
-            ),
+            )),
             cached_sql::<Text>(
                 "(SELECT parent.relname FROM pg_catalog.pg_class AS parent \
                  WHERE parent.oid = pg_inherits.inhparent)",

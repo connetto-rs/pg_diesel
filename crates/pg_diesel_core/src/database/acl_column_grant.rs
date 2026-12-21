@@ -4,7 +4,7 @@
 use diesel::sql_types::Untyped;
 use diesel::{PgConnection, QueryableByName};
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 
 /// One privilege a column's `pg_attribute.attacl` grants, as `aclexplode`
 /// lists it.
@@ -58,11 +58,12 @@ impl AclColumnGrant {
     ) -> Result<Vec<Self>, diesel::result::Error> {
         use diesel::RunQueryDsl;
 
-        cached_sql::<Untyped>(
+        cached_sql::<Untyped>(concat!(
             "SELECT coalesce(grantor.rolname, entry.grantor::text) AS grantor, \
              CASE WHEN entry.grantee <> 0 \
-                  THEN coalesce(grantee.rolname, entry.grantee::text) END AS grantee, \
-             namespace.nspname AS table_schema, class.relname AS table_name, \
+                  THEN coalesce(grantee.rolname, entry.grantee::text) END AS grantee, ",
+            namespace_name!("namespace"),
+            " AS table_schema, class.relname AS table_name, \
              attribute.attname AS column_name, \
              entry.privilege_type AS privilege_type, entry.is_grantable AS is_grantable \
              FROM pg_catalog.pg_attribute AS attribute \
@@ -73,11 +74,15 @@ impl AclColumnGrant {
              LEFT JOIN pg_catalog.pg_roles AS grantee ON grantee.oid = entry.grantee \
              WHERE class.relkind IN ('r', 'p', 'v', 'm', 'f') \
                AND attribute.attnum > 0 AND NOT attribute.attisdropped \
-               AND namespace.nspname = ANY($1) \
+               AND ",
+            namespace_name!("namespace"),
+            " = ANY($1) \
                AND ($2::oid[] IS NULL OR class.relkind NOT IN ('r', 'p', 'f') \
                     OR class.oid = ANY($2)) \
-             ORDER BY namespace.nspname, class.relname, attribute.attnum, grantee, privilege_type",
-        )
+             ORDER BY ",
+            namespace_name!("namespace"),
+            ", class.relname, attribute.attnum, grantee, privilege_type",
+        ))
         .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(table_schemas)
         .bind::<diesel::sql_types::Nullable<diesel::sql_types::Array<diesel::sql_types::Oid>>, _>(
             table_oids,

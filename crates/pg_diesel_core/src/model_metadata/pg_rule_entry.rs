@@ -17,7 +17,7 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
     model_metadata::TargetRelation,
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_rewrite::pg_rewrite},
@@ -133,17 +133,18 @@ impl PgRuleEntry {
         table_oids: Option<&[u32]>,
         conn: &mut PgConnection,
     ) -> Result<Vec<RuleRow>, diesel::result::Error> {
+        let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
         let query = pg_rewrite::table
             .inner_join(pg_class::table.on(pg_rewrite::ev_class.eq(pg_class::oid)))
             .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
             .filter(pg_rewrite::rulename.ne("_RETURN"))
             .filter(pg_class::relkind.eq_any(&["r", "v", "f", "p"]))
-            .filter(pg_namespace::nspname.eq_any(schemas))
+            .filter(schema().eq_any(schemas))
             .select((
                 pg_rewrite::oid,
                 pg_rewrite::rulename,
                 pg_class::relname,
-                pg_namespace::nspname,
+                schema(),
                 pg_class::relkind,
                 cached_sql::<Text>("pg_get_ruledef(pg_rewrite.oid)"),
             ));

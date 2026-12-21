@@ -8,7 +8,7 @@ use diesel::{
 };
 use sql_traits::errors::LookupError;
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
     PgDieselDatabase,
     database::{
@@ -75,13 +75,14 @@ fn view_facts(
          FROM aclexplode(coalesce(pg_class.relacl, acldefault('r', pg_class.relowner))) AS entry \
          WHERE entry.grantee = pg_class.relowner)",
     );
+    let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
     pg_class::table
         .inner_join(pg_namespace::table.on(pg_namespace::oid.eq(pg_class::relnamespace)))
-        .filter(pg_namespace::nspname.eq_any(schemas))
+        .filter(schema().eq_any(schemas))
         .filter(pg_class::relkind.eq_any(&["v", "m"]))
         .select((
             pg_class::oid,
-            pg_namespace::nspname,
+            schema(),
             pg_class::relname,
             pg_class::reloptions,
             owner_entry,
@@ -205,13 +206,17 @@ impl<'conn, C> PgDieselDatabaseBuilder<'conn, C> {
     }
 
     /// Adds a schema name to include.
+    ///
+    /// `pg_temp` names the reading session's own temporary schema, whose
+    /// objects the database records under `pg_temp`.
     #[must_use]
     pub fn schema<S: AsRef<str>>(mut self, schema: S) -> Self {
         self.schemas.push(schema.as_ref().to_string());
         self
     }
 
-    /// Sets the schema names to include.
+    /// Sets the schema names to include, `pg_temp` naming the reading
+    /// session's own temporary schema as in [`Self::schema`].
     #[must_use]
     pub fn schemas<I, S>(mut self, schemas: I) -> Self
     where

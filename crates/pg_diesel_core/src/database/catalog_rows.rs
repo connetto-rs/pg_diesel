@@ -18,7 +18,7 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
     PgDieselDatabase,
     database::{
@@ -78,9 +78,14 @@ impl PgCatalogRowsHeader {
         connection: &mut PgConnection,
         server_version: ServerVersion,
     ) -> Result<Self, diesel::result::Error> {
-        let search_path: Vec<String> =
-            diesel::select(cached_sql::<Array<Text>>("current_schemas(false)::text[]"))
-                .get_result(connection)?;
+        let search_path: Vec<String> = diesel::select(cached_sql::<Array<Text>>(concat!(
+            "ARRAY(SELECT ",
+            namespace_name!("namespace"),
+            "::text FROM unnest(current_schemas(false)) WITH ORDINALITY AS path (schema, ordinal) \
+             INNER JOIN pg_catalog.pg_namespace AS namespace ON namespace.nspname = path.schema \
+             ORDER BY path.ordinal)"
+        )))
+        .get_result(connection)?;
         let (database, role): (String, String) = diesel::select((
             cached_sql::<Text>("current_database()::text"),
             cached_sql::<Text>("current_user::text"),

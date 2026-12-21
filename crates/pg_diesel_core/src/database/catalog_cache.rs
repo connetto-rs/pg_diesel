@@ -15,7 +15,7 @@ use diesel::{
     QueryDsl, RunQueryDsl, SelectableHelper,
 };
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::models::PgType;
 
 /// The first OID `PostgreSQL` hands to an object created after `initdb`.
@@ -157,7 +157,10 @@ impl CatalogCacheRows {
             .select((pg_roles::oid, pg_roles::rolname))
             .load::<(Option<u32>, Option<String>)>(conn)?;
         let namespaces = pg_namespace::table
-            .select((pg_namespace::oid, pg_namespace::nspname))
+            .select((
+                pg_namespace::oid,
+                cached_sql::<Text>(namespace_name!("pg_namespace")),
+            ))
             .load::<(u32, String)>(conn)?;
         let languages = pg_language::table
             .select((pg_language::oid, pg_language::lanname))
@@ -308,7 +311,7 @@ impl CatalogCacheRows {
                     pg_attribute::attnotnull,
                     pg_attribute::attcollation,
                     (
-                        pg_namespace::nspname,
+                        cached_sql::<Text>(namespace_name!("pg_namespace")),
                         pg_collation::collname,
                         pg_collation::collisdeterministic,
                     )

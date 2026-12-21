@@ -34,8 +34,8 @@ use pg_diesel::{
     sql_traits::{
         errors::{LookupError, ObjectKind},
         structs::{
-            AggregateKind, ConstraintDeferral, FunctionKind, PrivilegeHolder, SequenceType,
-            TransitionTable, TriggerRow, WrittenCall,
+            AggregateKind, ConstraintDeferral, FunctionKind, IdentifierCase, PrivilegeHolder,
+            SequenceType, TargetName, TransitionTable, TriggerRow, WrittenCall,
         },
         traits::{
             CheckConstraintLike, ColumnCollation, ColumnGrantLike, ColumnLike, DataTypeLike,
@@ -1607,6 +1607,94 @@ async fn stored_names_keep_their_case() {
         assert_eq!(trigger.stored_name(), "Retitled", "PostgreSQL {major}");
         let events: Vec<String> = trigger.events().iter().map(ToString::to_string).collect();
         assert_eq!(events, ["UPDATE OF \"Title\""], "PostgreSQL {major}");
+    }
+}
+
+#[tokio::test]
+async fn session_temporary_relations_load_under_pg_temp() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "session_temporary";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut other: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        other
+            .batch_execute("CREATE TEMP TABLE scratch (elsewhere TEXT);")
+            .expect("the other session's fixture applies");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "CREATE TABLE public.scratch (shadowed TEXT);
+            CREATE TEMP TABLE scratch (id SERIAL PRIMARY KEY, note TEXT);
+            CREATE INDEX scratch_by_note ON scratch (note);
+            CREATE TEMP VIEW recent AS SELECT id FROM scratch;",
+        )
+        .expect("the fixture applies");
+        let case = IdentifierCase::AsWritten;
+        let temporary = |name| TargetName::new(name, false).with_schema("pg_temp", false);
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schemas(["public", "pg_temp"])
+            .try_into()
+            .expect("the schemas load");
+        let scratch = database
+            .table_by_target(temporary("scratch"), case)
+            .expect("one table")
+            .expect("the session's temporary table loads");
+        assert!(scratch.is_temporary(), "PostgreSQL {major}");
+        let columns: Vec<&str> = scratch
+            .columns(&database)
+            .expect("in database")
+            .map(ColumnLike::column_name)
+            .collect();
+        assert_eq!(columns, ["id", "note"], "PostgreSQL {major}");
+        let key: Vec<&str> = scratch
+            .primary_key_columns(&database)
+            .expect("in database")
+            .map(ColumnLike::column_name)
+            .collect();
+        assert_eq!(key, ["id"], "PostgreSQL {major}");
+        assert_eq!(
+            scratch.indices(&database).expect("in database").count(),
+            1,
+            "PostgreSQL {major}"
+        );
+        let sequence = database
+            .sequence_by_target(temporary("scratch_id_seq"), case)
+            .expect("one sequence")
+            .expect("the serial's temporary sequence loads");
+        assert!(sequence.is_temporary(), "PostgreSQL {major}");
+        let recent = database
+            .view_by_target(temporary("recent"), case)
+            .expect("one view")
+            .expect("the session's temporary view loads");
+        assert!(recent.is_temporary(), "PostgreSQL {major}");
+        let unqualified = database
+            .resolve_target_relation(TargetName::new("scratch", false), case)
+            .expect("one relation");
+        assert!(
+            matches!(unqualified, Some(Relation::Table(table)) if std::ptr::eq(table, scratch)),
+            "PostgreSQL {major}: pg_temp precedes the path"
+        );
+
+        conn.batch_execute("SET search_path = public, pg_temp")
+            .expect("the path is set");
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schemas(["public", "pg_temp"])
+            .try_into()
+            .expect("the schemas load");
+        let unqualified = database
+            .resolve_target_relation(TargetName::new("scratch", false), case)
+            .expect("one relation");
+        assert!(
+            matches!(unqualified, Some(Relation::Table(table)) if !table.is_temporary()),
+            "PostgreSQL {major}: a path naming pg_temp places it"
+        );
     }
 }
 
