@@ -17,9 +17,11 @@ use std::sync::Arc;
 
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
+    sql_types::Text,
 };
 use sql_traits::traits::UserDefinedTypeKind;
 
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::database::{CatalogCache, FIRST_NORMAL_OBJECT_ID};
 use crate::{
     model_metadata::PgDataType,
@@ -159,9 +161,10 @@ impl PgUserDefinedType {
             .eq("p")
             .and(pg_type::typisdefined.eq(false));
 
+        let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
         pg_type::table
             .inner_join(pg_namespace::table.on(pg_type::typnamespace.eq(pg_namespace::oid)))
-            .filter(pg_namespace::nspname.eq_any(schemas))
+            .filter(schema().eq_any(schemas))
             .filter(
                 pg_type::oid.ge(FIRST_NORMAL_OBJECT_ID).and(
                     pg_type::typtype
@@ -172,12 +175,7 @@ impl PgUserDefinedType {
                         .or(shell),
                 ),
             )
-            .select((
-                pg_type::oid,
-                pg_type::typname,
-                pg_namespace::nspname,
-                pg_type::typtype,
-            ))
+            .select((pg_type::oid, pg_type::typname, schema(), pg_type::typtype))
             .load::<UserDefinedTypeRow>(conn)
     }
 

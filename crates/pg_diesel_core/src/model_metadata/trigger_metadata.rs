@@ -11,7 +11,7 @@ use sqlparser::{
     parser::{Parser, ParserError},
 };
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
     model_metadata::{TargetRelation, decode_deferral},
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_proc::pg_proc, pg_trigger::pg_trigger},
@@ -212,19 +212,20 @@ impl TriggerMetadata {
         table_oids: Option<&[u32]>,
         conn: &mut PgConnection,
     ) -> Result<Vec<TriggerRow>, diesel::result::Error> {
+        let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
         let mut query = pg_trigger::table
             .inner_join(pg_proc::table.on(pg_trigger::tgfoid.eq(pg_proc::oid)))
             .inner_join(pg_class::table.on(pg_trigger::tgrelid.eq(pg_class::oid)))
             .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
             .filter(pg_class::relkind.eq_any(&["r", "p", "f", "v"]))
-            .filter(pg_namespace::nspname.eq_any(schemas))
+            .filter(schema().eq_any(schemas))
             .filter(pg_trigger::tgisinternal.eq(false).or(cached_sql::<Bool>(
                 "EXISTS (SELECT 1 FROM pg_catalog.pg_depend \
                  WHERE pg_depend.objid = pg_trigger.oid \
                  AND pg_depend.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass \
                  AND pg_depend.refclassid = 'pg_catalog.pg_trigger'::pg_catalog.regclass)",
             )))
-            .order_by((pg_namespace::nspname, pg_class::relname, pg_trigger::oid))
+            .order_by((schema(), pg_class::relname, pg_trigger::oid))
             .select((
                 pg_trigger::oid,
                 pg_trigger::tgname,
@@ -242,7 +243,7 @@ impl TriggerMetadata {
                     "CASE WHEN pg_trigger.tgqual IS NULL THEN NULL \
                      ELSE pg_get_triggerdef(pg_trigger.oid) END",
                 ),
-                pg_namespace::nspname,
+                schema(),
                 pg_class::relname,
                 pg_class::relkind,
                 cached_sql::<Array<Text>>(

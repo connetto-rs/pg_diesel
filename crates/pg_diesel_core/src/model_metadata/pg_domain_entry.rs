@@ -14,7 +14,7 @@ use diesel::{
 };
 use sqlparser::{ast::Expr, parser::ParserError};
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
     database::CatalogCache,
     model_metadata::{PgDataType, parse_printed_expression},
@@ -242,14 +242,15 @@ impl DomainRows {
         schemas: &[String],
         conn: &mut PgConnection,
     ) -> Result<Self, diesel::result::Error> {
+        let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
         let domains = pg_type::table
             .inner_join(pg_namespace::table.on(pg_type::typnamespace.eq(pg_namespace::oid)))
             .filter(pg_type::typtype.eq("d"))
-            .filter(pg_namespace::nspname.eq_any(schemas))
+            .filter(schema().eq_any(schemas))
             .select((
                 pg_type::oid,
                 pg_type::typname,
-                pg_namespace::nspname,
+                schema(),
                 pg_type::typbasetype,
                 pg_type::typtypmod,
                 pg_type::typndims,

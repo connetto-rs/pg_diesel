@@ -1,7 +1,8 @@
 //! The extension a `pg_extension` row becomes.
 
-use diesel::{ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl};
+use diesel::{ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl, sql_types::Text};
 
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::schema::pg_catalog::{pg_extension::pg_extension, pg_namespace::pg_namespace};
 
 /// An extension read from `pg_extension`, beside the schema it landed in.
@@ -48,7 +49,7 @@ impl PgExtensionEntry {
             .inner_join(pg_namespace::table.on(pg_extension::extnamespace.eq(pg_namespace::oid)))
             .select((
                 pg_extension::extname,
-                pg_namespace::nspname,
+                cached_sql::<Text>(namespace_name!("pg_namespace")),
                 pg_extension::extversion,
             ))
             .load::<(String, String, String)>(conn)

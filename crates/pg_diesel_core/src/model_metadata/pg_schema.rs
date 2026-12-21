@@ -6,13 +6,15 @@ use diesel::{
     sql_types::{Array, Bool, Text},
 };
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::models::Schemata;
 
 /// The `information_schema.schemata` row of a schema, computed from
 /// `pg_namespace` as the view computes it, privilege filter included.
-const SCHEMA_ROWS: &str = "SELECT current_database()::text AS catalog_name, \
-     n.nspname::text AS schema_name, u.rolname::text AS schema_owner, \
+const SCHEMA_ROWS: &str = concat!(
+    "SELECT current_database()::text AS catalog_name, ",
+    namespace_name!("n"),
+    "::text AS schema_name, u.rolname::text AS schema_owner, \
      NULL::text AS default_character_set_catalog, \
      NULL::text AS default_character_set_schema, \
      NULL::text AS default_character_set_name, NULL::text AS sql_path, \
@@ -26,10 +28,14 @@ const SCHEMA_ROWS: &str = "SELECT current_database()::text AS catalog_name, \
      )) AS owner_usage \
      FROM pg_catalog.pg_namespace AS n \
      JOIN pg_catalog.pg_roles AS u ON u.oid = n.nspowner \
-     WHERE current_database() = $1 AND n.nspname = ANY($2) \
+     WHERE current_database() = $1 AND ",
+    namespace_name!("n"),
+    " = ANY($2) \
          AND (pg_has_role(n.nspowner, 'USAGE') \
          OR has_schema_privilege(n.oid, 'CREATE, USAGE')) \
-     ORDER BY n.nspname";
+     ORDER BY ",
+    namespace_name!("n")
+);
 
 /// The `information_schema.schemata` row of a schema beside the `USAGE` its
 /// `pg_namespace.nspacl` records for `PUBLIC` and for the owner.

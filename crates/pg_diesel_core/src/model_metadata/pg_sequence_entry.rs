@@ -30,7 +30,7 @@ use sqlparser::ast::{
 };
 use sqlparser_walk::walk_expressions;
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
     impls::string_to_action,
     schema::pg_catalog::{
@@ -287,14 +287,15 @@ impl PgSequenceEntry {
              FROM aclexplode(coalesce(pg_class.relacl, acldefault('s', pg_class.relowner))) AS entry \
              WHERE entry.grantee = pg_class.relowner)",
         );
+        let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
         pg_sequence::table
             .inner_join(pg_class::table.on(pg_sequence::seqrelid.eq(pg_class::oid)))
             .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
-            .filter(pg_namespace::nspname.eq_any(schemas))
+            .filter(schema().eq_any(schemas))
             .select((
                 pg_sequence::seqrelid,
                 pg_class::relname,
-                pg_namespace::nspname,
+                schema(),
                 pg_sequence::seqtypid,
                 pg_sequence::seqstart,
                 pg_sequence::seqincrement,
@@ -346,7 +347,7 @@ impl PgSequenceEntry {
                 pg_depend::refobjsubid,
                 pg_depend::deptype,
                 pg_class::relname,
-                pg_namespace::nspname,
+                cached_sql::<Text>(namespace_name!("pg_namespace")),
                 pg_class::relkind,
                 pg_attribute::attname.nullable(),
                 pg_attrdef::oid.nullable(),

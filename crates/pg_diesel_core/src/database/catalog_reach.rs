@@ -8,7 +8,7 @@ use diesel::{
     sql_types::{Array, Bool, Nullable, Oid, Text},
 };
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, namespace_name};
 use crate::models::{PgOperator, PgProc};
 
 /// The operators sql-traits reaches through syntax naming none, such as
@@ -243,7 +243,7 @@ fn seeds(
     let no_oid = || None::<u32>.into_sql::<Nullable<Oid>>();
     let schema_oids = || {
         pg_namespace::table
-            .filter(pg_namespace::nspname.eq_any(schemas))
+            .filter(cached_sql::<Text>(namespace_name!("pg_namespace")).eq_any(schemas))
             .select(pg_namespace::oid)
     };
     pg_attrdef::table

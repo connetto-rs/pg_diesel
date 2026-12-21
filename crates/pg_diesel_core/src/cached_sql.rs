@@ -14,6 +14,23 @@ use diesel::{
     sql_types::SqlType,
 };
 
+/// SQL text naming the schema of the `pg_namespace` row aliased `$alias`,
+/// `pg_temp` for the reading session's own temporary schema as `PostgreSQL`
+/// prints it in definitions, and its stored name for every other schema,
+/// typed `name` so it compares and sorts as `nspname` does.
+macro_rules! namespace_name {
+    ($alias:literal) => {
+        concat!(
+            "(CASE WHEN ",
+            $alias,
+            ".oid = pg_catalog.pg_my_temp_schema() THEN 'pg_temp'::name ELSE ",
+            $alias,
+            ".nspname END)"
+        )
+    };
+}
+pub(crate) use namespace_name;
+
 /// Raw SQL of type `ST` whose `$N` placeholders take its `N`th bound value,
 /// which diesel prepares once per connection, unlike `sql_query` and `sql`.
 ///
