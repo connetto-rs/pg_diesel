@@ -18,7 +18,8 @@ use std::process::ExitStatus;
 use std::sync::{Arc, mpsc};
 
 use diesel::connection::SimpleConnection;
-use diesel::{Connection, ConnectionError, PgConnection};
+use diesel::sql_types::{Bool, Integer};
+use diesel::{Connection, ConnectionError, PgConnection, RunQueryDsl};
 
 use crate::database::{PgDatabaseBuildError, PgDieselDatabase, PgDieselDatabaseBuilder};
 use pg_diesel_core::database::ServerVersion;
@@ -40,6 +41,16 @@ pub const CLUSTERS_VARIABLE: &str = "PG_DIESEL_TESTDB_CLUSTERS";
 
 /// How long [`Pool::lease`] waits for a cluster unless told otherwise.
 const DEFAULT_LEASE_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// How long [`Lease::promoted_clone`] waits for the copy to finish promoting.
+const PROMOTION_WAIT_SECONDS: i32 = 120;
+
+#[diesel::declare_sql_function]
+extern "SQL" {
+    /// Promotes the standby, waiting up to `wait_seconds` for the promotion
+    /// to finish and answering whether it did.
+    fn pg_promote(wait: Bool, wait_seconds: Integer) -> Bool;
+}
 
 /// Where the clusters of a pool come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,10 +102,10 @@ impl ClusterSource {
 
 /// A fixed set of clusters that [`Pool::lease`] hands out one test at a
 /// time, shared by every process using the same directory and source.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Pool {
     /// Where the clusters come from.
-    source: ClusterSource,
+    source: Arc<ClusterSource>,
     /// The directory holding the lock files and native data directories.
     root: Arc<Path>,
     /// How many clusters the pool holds.
@@ -111,7 +122,7 @@ impl Pool {
             .as_ref()
             .join(format!("pg_diesel-testdb-{}", source.key()));
         Self {
-            source,
+            source: source.into(),
             root: root.into(),
             size,
             lease_timeout: DEFAULT_LEASE_TIMEOUT,
@@ -175,6 +186,7 @@ impl Pool {
             source,
         })?;
         let (index, lock) = self.lock_slot()?;
+        self.discard_clone(index)?;
         let port = cluster::start(&self.source, &self.root, index)?;
         let endpoint = Endpoint { port };
         let mut admin = endpoint.connect(ADMIN_DATABASE)?;
@@ -184,10 +196,35 @@ impl Pool {
         }
         reset::run(endpoint, admin)?;
         Ok(Lease {
+            pool: self.clone(),
+            index,
             endpoint,
+            promoted_clone: false,
             databases: Cell::new(0),
-            reset: false,
+            closed: false,
             _lock: lock,
+        })
+    }
+
+    /// The file marking slot `index` as holding a promoted clone, which
+    /// shares another cluster's system identifier and so never serves a
+    /// later lease.
+    fn clone_marker(&self, index: usize) -> PathBuf {
+        self.root.join(format!("slot-{index}.clone"))
+    }
+
+    /// Discards the cluster of slot `index` when it is a promoted clone, so
+    /// the slot's next start makes a cluster of its own.
+    fn discard_clone(&self, index: usize) -> Result<(), TestDbError> {
+        let marker = self.clone_marker(index);
+        if !marker.exists() {
+            return Ok(());
+        }
+        cluster::discard(&self.source, &self.root, index)?;
+        std::fs::remove_file(&marker).map_err(|source| TestDbError::Io {
+            action: "removing",
+            path: marker,
+            source,
         })
     }
 
@@ -296,19 +333,41 @@ impl Endpoint {
         let url = self.url(database);
         PgConnection::establish(&url).map_err(|source| TestDbError::Connect { url, source })
     }
+
+    /// Promotes this cluster, paused at its recovery target, and checkpoints
+    /// so `pg_control_checkpoint` reports the new timeline.
+    fn promote(self) -> Result<(), TestDbError> {
+        let mut admin = self.connect(ADMIN_DATABASE)?;
+        let promoted: bool =
+            diesel::select(pg_promote(true, PROMOTION_WAIT_SECONDS)).get_result(&mut admin)?;
+        if !promoted {
+            return Err(TestDbError::NotPromoted {
+                url: self.url(ADMIN_DATABASE),
+                waited_seconds: PROMOTION_WAIT_SECONDS,
+            });
+        }
+        admin.batch_execute("CHECKPOINT")?;
+        Ok(())
+    }
 }
 
 /// One cluster held exclusively until the lease drops, when its databases,
 /// roles and settings are dropped and its lock released.
 #[derive(Debug)]
 pub struct Lease {
+    /// The pool the cluster belongs to.
+    pool: Pool,
+    /// The pool slot of the cluster.
+    index: usize,
     /// The cluster this lease holds.
     endpoint: Endpoint,
+    /// Whether the cluster is a promoted clone, discarded instead of reset.
+    promoted_clone: bool,
     /// How many databases this lease created, which numbers the next one.
     databases: Cell<u32>,
-    /// Whether [`Lease::close`] already reset the cluster.
-    reset: bool,
-    /// The slot's lock file, released when it closes after the reset.
+    /// Whether [`Lease::close`] already released the cluster.
+    closed: bool,
+    /// The slot's lock file, released when it closes after the release.
     _lock: File,
 }
 
@@ -351,19 +410,70 @@ impl Lease {
         self.create_database_with_template(&template.name)
     }
 
-    /// Resets the cluster and releases it, reporting what [`Drop`] could only
-    /// print.
+    /// Copies the held cluster with `pg_basebackup` into another cluster of
+    /// the pool, recovers the copy to the backup's consistency point and
+    /// promotes it, so it shares the held cluster's system identifier on a
+    /// later timeline. The copy keeps every database, table and row the held
+    /// cluster had, but no replication slot, and is discarded when its lease
+    /// ends.
     ///
     /// # Errors
     ///
-    /// Returns the error of the reset, which the next lease retries.
-    pub fn close(mut self) -> Result<(), TestDbError> {
-        self.reset = true;
-        self.reset_cluster()
+    /// Returns [`TestDbError::TooFewClusters`] when the pool holds a single
+    /// cluster, [`TestDbError::Timeout`] when no other cluster comes free
+    /// within the lease timeout, [`TestDbError::NotPromoted`] when the copy
+    /// does not finish promoting, and the error of a failed backup or start.
+    pub fn promoted_clone(&self) -> Result<Self, TestDbError> {
+        let pool = &self.pool;
+        if pool.size.get() < 2 {
+            return Err(TestDbError::TooFewClusters { size: pool.size });
+        }
+        let (index, lock) = pool.lock_slot()?;
+        let marker = pool.clone_marker(index);
+        File::create(&marker).map_err(|source| TestDbError::Io {
+            action: "creating",
+            path: marker,
+            source,
+        })?;
+        cluster::discard(&pool.source, &pool.root, index)?;
+        let port = cluster::start_clone(
+            &pool.source,
+            &pool.root,
+            index,
+            self.index,
+            self.endpoint.port,
+        )?;
+        let endpoint = Endpoint { port };
+        endpoint.promote()?;
+        Ok(Self {
+            pool: pool.clone(),
+            index,
+            endpoint,
+            promoted_clone: true,
+            databases: Cell::new(self.databases.get()),
+            closed: false,
+            _lock: lock,
+        })
     }
 
-    /// Drops the databases, roles and settings left on the cluster.
-    fn reset_cluster(&self) -> Result<(), TestDbError> {
+    /// Resets the cluster, or discards it when it is a promoted clone, and
+    /// releases it, reporting what [`Drop`] could only print.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the reset or discard, which the next lease
+    /// retries.
+    pub fn close(mut self) -> Result<(), TestDbError> {
+        self.closed = true;
+        self.release()
+    }
+
+    /// Discards a promoted clone, or drops the databases, roles and settings
+    /// left on any other cluster.
+    fn release(&self) -> Result<(), TestDbError> {
+        if self.promoted_clone {
+            return self.pool.discard_clone(self.index);
+        }
         self.endpoint
             .connect(ADMIN_DATABASE)
             .and_then(|admin| reset::run(self.endpoint, admin))
@@ -387,13 +497,13 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if self.reset {
+        if self.closed {
             return;
         }
-        if let Err(error) = self.reset_cluster() {
+        if let Err(error) = self.release() {
             let _ = writeln!(
                 std::io::stderr(),
-                "resetting the cluster on port {} failed, the next lease retries: {error}",
+                "releasing the cluster on port {} failed, the next lease retries: {error}",
                 self.endpoint.port
             );
         }
@@ -544,6 +654,20 @@ pub enum TestDbError {
         /// The variable's value.
         value: String,
     },
+    /// [`Lease::promoted_clone`] needs a second cluster in the pool.
+    #[error("a promoted clone needs a pool of two clusters or more, this one holds {size}")]
+    TooFewClusters {
+        /// How many clusters the pool holds.
+        size: NonZeroUsize,
+    },
+    /// A promoted clone did not finish promoting.
+    #[error("{url} did not finish promoting within {waited_seconds} seconds")]
+    NotPromoted {
+        /// The URL of the clone's `postgres` database.
+        url: String,
+        /// How long the promotion wait lasted.
+        waited_seconds: i32,
+    },
     /// The cluster runs a major version other than [`MAJOR`].
     #[error("the cluster runs PostgreSQL {found}, the pool needs {MAJOR}")]
     UnsupportedMajor {
@@ -622,7 +746,7 @@ mod tests {
         )
         .expect("a pool");
         assert_eq!(
-            pool.source,
+            *pool.source,
             ClusterSource::Native {
                 bin: "/opt/pg18/bin".into()
             }
@@ -636,7 +760,7 @@ mod tests {
         let pool = Pool::from_lookup(variables(&[(IMAGE_VARIABLE, "elsewhere:18")]), "/target")
             .expect("a pool");
         assert_eq!(
-            pool.source,
+            *pool.source,
             ClusterSource::Image {
                 reference: "elsewhere:18".to_owned()
             }

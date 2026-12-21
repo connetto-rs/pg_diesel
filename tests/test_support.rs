@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use diesel::connection::SimpleConnection;
+use diesel::pg::data_types::{PgLsn, PgTimestamp};
 use diesel::prelude::*;
 use diesel::sql_types::Text;
 use pg_diesel::sql_traits::traits::{DatabaseLike, TableLike};
@@ -25,7 +26,69 @@ extern "SQL" {
 
     /// The name of the connected database.
     fn current_database() -> Text;
+
+    /// The control file's version, catalog version, system identifier and
+    /// time of last change.
+    fn pg_control_system() -> diesel::sql_types::Record<(
+        diesel::sql_types::Integer,
+        diesel::sql_types::Integer,
+        diesel::sql_types::BigInt,
+        diesel::sql_types::Timestamptz,
+    )>;
+
+    /// The control file's record of the latest checkpoint, its transaction
+    /// ids typed as the 32-bit `oid` they share a wire format with.
+    fn pg_control_checkpoint() -> diesel::sql_types::Record<(
+        diesel::sql_types::PgLsn,
+        diesel::sql_types::PgLsn,
+        diesel::sql_types::Text,
+        diesel::sql_types::Integer,
+        diesel::sql_types::Integer,
+        diesel::sql_types::Bool,
+        diesel::sql_types::Text,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Timestamptz,
+    )>;
 }
+
+diesel::table! {
+    /// The table the promoted clone test copies.
+    item (id) {
+        /// The row's identifier.
+        id -> Integer,
+    }
+}
+
+/// A row of `pg_control_checkpoint`.
+type Checkpoint = (
+    PgLsn,
+    PgLsn,
+    String,
+    i32,
+    i32,
+    bool,
+    String,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    PgTimestamp,
+);
 
 /// A `PostgreSQL` 17 image, which the pool must refuse.
 const POSTGRES_17_IMAGE: &str =
@@ -106,6 +169,37 @@ fn leave_leftovers(lease: &Lease) {
         .expect("the template1 leftover");
 }
 
+/// The system identifier of the cluster behind `connection` and the
+/// timeline of its latest checkpoint.
+fn identity(connection: &mut PgConnection) -> (i64, i32) {
+    let (_, _, system_identifier, _): (i32, i32, i64, PgTimestamp) =
+        diesel::select(pg_control_system())
+            .get_result(connection)
+            .expect("the control system");
+    let checkpoint: Checkpoint = diesel::select(pg_control_checkpoint())
+        .get_result(connection)
+        .expect("the control checkpoint");
+    (system_identifier, checkpoint.3)
+}
+
+/// The identifiers in `item` on `connection`, in order.
+fn items(connection: &mut PgConnection) -> Vec<i32> {
+    item::table
+        .select(item::id)
+        .order(item::id)
+        .load(connection)
+        .expect("the items")
+}
+
+/// Asserts the two clusters of `pool` have system identifiers of their own.
+fn assert_independent_clusters(pool: &Pool) {
+    let first = pool.lease().expect("the first lease");
+    let second = pool.lease().expect("the second lease");
+    let (first_system, _) = identity(&mut first.admin().expect("the first admin"));
+    let (second_system, _) = identity(&mut second.admin().expect("the second admin"));
+    assert_ne!(first_system, second_system, "two leases share a cluster");
+}
+
 /// Asserts the leased cluster holds only what `initdb` made.
 fn assert_pristine(lease: &Lease) {
     let mut admin = lease.admin().expect("the admin connection");
@@ -182,6 +276,132 @@ fn the_next_holder_drops_a_killed_holders_leftovers() {
     assert!(!status.success(), "the holder was not killed: {status}");
     let pool = own_pool(name, 1);
     assert_pristine(&pool.lease().expect("the next lease"));
+    pool.stop_idle().expect("the clusters stop");
+}
+
+#[test]
+fn a_promoted_clone_copies_the_cluster_onto_a_later_timeline_until_released() {
+    let pool = own_pool(
+        "a_promoted_clone_copies_the_cluster_onto_a_later_timeline_until_released",
+        2,
+    );
+    let primary = pool.lease().expect("the primary lease");
+    let database = primary.create_database().expect("a database");
+    database
+        .apply("CREATE TABLE item (id integer PRIMARY KEY); INSERT INTO item VALUES (1);")
+        .expect("the copied row");
+    let clone = primary.promoted_clone().expect("the clone");
+    let mut on_primary = database.connect().expect("the primary database");
+    let mut on_clone =
+        PgConnection::establish(&clone.url(database.name())).expect("the database on the clone");
+    let (primary_system, primary_timeline) = identity(&mut on_primary);
+    let (clone_system, clone_timeline) = identity(&mut on_clone);
+    assert_eq!(clone_system, primary_system);
+    assert!(
+        clone_timeline > primary_timeline,
+        "timeline {clone_timeline} of the clone against {primary_timeline} of the primary"
+    );
+    diesel::insert_into(item::table)
+        .values(item::id.eq(2))
+        .execute(&mut on_clone)
+        .expect("a write on the clone");
+    assert_eq!(items(&mut on_primary), [1]);
+    assert_eq!(items(&mut on_clone), [1, 2]);
+    clone
+        .create_database()
+        .expect("a database beside the copied ones");
+    drop(on_clone);
+    clone.close().expect("the clone's release");
+    drop(on_primary);
+    drop(primary);
+    assert_independent_clusters(&pool);
+    pool.stop_idle().expect("the clusters stop");
+}
+
+#[test]
+fn a_clone_marker_that_cannot_be_written_or_removed_is_reported() {
+    let name = "a_clone_marker_that_cannot_be_written_or_removed_is_reported";
+    let pool = own_pool(name, 2);
+    let primary = pool.lease().expect("the primary lease");
+    let root = std::fs::read_dir(pool_dir(name))
+        .expect("the pool directory")
+        .map(|entry| entry.expect("a pool root entry").path())
+        .find(|root| (0..2).any(|index| is_locked(&root.join(format!("slot-{index}.lock")))))
+        .expect("the pool root whose slot the primary holds");
+    let free = (0..2)
+        .find(|index| !is_locked(&root.join(format!("slot-{index}.lock"))))
+        .expect("a slot the primary does not hold");
+    let marker = root.join(format!("slot-{free}.clone"));
+    std::fs::create_dir(&marker).expect("a directory as clone marker");
+    let refused = primary.promoted_clone();
+    assert!(
+        matches!(
+            refused,
+            Err(TestDbError::Io {
+                action: "creating",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let refused = pool.lease();
+    assert!(
+        matches!(
+            refused,
+            Err(TestDbError::Io {
+                action: "removing",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    std::fs::remove_dir(&marker).expect("the directory as clone marker");
+    drop(primary);
+    pool.stop_idle().expect("the clusters stop");
+}
+
+#[test]
+fn a_promoted_clone_needs_a_second_cluster() {
+    let pool = own_pool("a_promoted_clone_needs_a_second_cluster", 1);
+    let lease = pool.lease().expect("a lease");
+    let refused = lease.promoted_clone();
+    assert!(
+        matches!(&refused, Err(TestDbError::TooFewClusters { size }) if size.get() == 1),
+        "{refused:?}"
+    );
+    drop(lease);
+    pool.stop_idle().expect("the clusters stop");
+}
+
+/// The clone holder the test below kills, running only when that test sets
+/// [`KILLED_HOLDER_DIR`].
+#[test]
+#[ignore = "run as a child process by the_next_holder_discards_a_killed_holders_clone"]
+fn killed_clone_holder() {
+    let Some(dir) = std::env::var_os(KILLED_HOLDER_DIR) else {
+        return;
+    };
+    let pool = Pool::new(
+        ClusterSource::from_env(),
+        PathBuf::from(dir),
+        NonZeroUsize::new(2).expect("two clusters"),
+    );
+    let lease = pool.lease().expect("a lease");
+    let _clone = lease.promoted_clone().expect("the clone");
+    std::process::abort();
+}
+
+#[test]
+fn the_next_holder_discards_a_killed_holders_clone() {
+    let name = "the_next_holder_discards_a_killed_holders_clone";
+    let status = Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["killed_clone_holder", "--exact", "--ignored", "--nocapture"])
+        .env(KILLED_HOLDER_DIR, pool_dir(name))
+        .status()
+        .expect("the killed holder runs");
+    assert!(!status.success(), "the holder was not killed: {status}");
+    let pool = own_pool(name, 2);
+    assert_independent_clusters(&pool);
     pool.stop_idle().expect("the clusters stop");
 }
 
