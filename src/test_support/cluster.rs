@@ -2,7 +2,8 @@
 //! container.
 
 use core::time::Duration;
-use std::io::{BufRead, BufReader};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -30,6 +31,18 @@ const PORT_ATTEMPTS: usize = 3;
 
 /// The port `PostgreSQL` listens on inside a container.
 const CONTAINER_PORT: &str = "5432/tcp";
+
+/// Where a container keeps its cluster, the volume the image declares.
+const CONTAINER_VOLUME: &str = "/var/lib/postgresql";
+
+/// The settings that stop a base backup's recovery at its consistency point,
+/// paused for [`super::Endpoint::promote`]. `PostgreSQL` refuses a recovery
+/// target without a `restore_command`, which consistency never runs.
+const RECOVERY_SETTINGS: &str = "
+recovery_target = 'immediate'
+recovery_target_action = 'pause'
+restore_command = 'false'
+";
 
 /// Starts the cluster of slot `index` unless it runs, returning its port.
 pub(super) fn start(source: &ClusterSource, root: &Path, index: usize) -> Result<u16, TestDbError> {
@@ -61,6 +74,102 @@ pub(super) fn stop(source: &ClusterSource, root: &Path, index: usize) -> Result<
                 run(Command::new("docker").args(["rm", "--force", &name]))?;
             }
             Ok(())
+        }
+    }
+}
+
+/// Stops the cluster of slot `index` and deletes its data, so its next start
+/// makes a new cluster.
+pub(super) fn discard(
+    source: &ClusterSource,
+    root: &Path,
+    index: usize,
+) -> Result<(), TestDbError> {
+    stop(source, root, index)?;
+    match source {
+        ClusterSource::Native { .. } => {
+            let data = root.join(format!("slot-{index}")).join("data");
+            match std::fs::remove_dir_all(&data) {
+                Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+                    Err(TestDbError::Io {
+                        action: "removing",
+                        path: data,
+                        source,
+                    })
+                }
+                _ => Ok(()),
+            }
+        }
+        ClusterSource::Image { .. } => {
+            run(Command::new("docker")
+                .args(["volume", "rm", "--force"])
+                .arg(container_name(root, index)))?;
+            Ok(())
+        }
+    }
+}
+
+/// Starts the empty slot `index` on a base backup of the cluster of slot
+/// `primary_index`, which listens on `primary_port`, recovering to the
+/// backup's consistency point and pausing there. Returns the port.
+pub(super) fn start_clone(
+    source: &ClusterSource,
+    root: &Path,
+    index: usize,
+    primary_index: usize,
+    primary_port: u16,
+) -> Result<u16, TestDbError> {
+    match source {
+        ClusterSource::Native { bin } => {
+            let slot = root.join(format!("slot-{index}"));
+            let data = slot.join("data");
+            run(Command::new(bin.join("pg_basebackup"))
+                .args([
+                    "--host=127.0.0.1",
+                    "--username=postgres",
+                    "--no-sync",
+                    "--checkpoint=fast",
+                ])
+                .arg(format!("--port={primary_port}"))
+                .args(["--wal-method=stream", "--pgdata"])
+                .arg(&data))?;
+            let settings = data.join("postgresql.auto.conf");
+            OpenOptions::new()
+                .append(true)
+                .open(&settings)
+                .and_then(|mut file| file.write_all(RECOVERY_SETTINGS.as_bytes()))
+                .map_err(|source| TestDbError::Io {
+                    action: "appending to",
+                    path: settings,
+                    source,
+                })?;
+            let signal = data.join("recovery.signal");
+            File::create(&signal).map_err(|source| TestDbError::Io {
+                action: "creating",
+                path: signal,
+                source,
+            })?;
+            start_native(bin, &slot)
+        }
+        ClusterSource::Image { reference } => {
+            let name = container_name(root, index);
+            run(Command::new("docker")
+                .args(["run", "--rm", "--user", "postgres", "--network"])
+                .arg(format!("container:{}", container_name(root, primary_index)))
+                .arg("--volume")
+                .arg(format!("{name}:{CONTAINER_VOLUME}"))
+                .args([
+                    reference,
+                    "sh",
+                    "-c",
+                    "pg_basebackup --host=127.0.0.1 --username=postgres --no-sync --checkpoint=fast \
+                     --wal-method=stream --pgdata=\"$PGDATA\" \
+                     && printf %s \"$1\" >> \"$PGDATA/postgresql.auto.conf\" \
+                     && touch \"$PGDATA/recovery.signal\"",
+                    "sh",
+                    RECOVERY_SETTINGS,
+                ]))?;
+            start_container(reference, root, &name)
         }
     }
 }
@@ -232,6 +341,8 @@ fn start_container(image: &str, root: &Path, name: &str) -> Result<u16, TestDbEr
             command
                 .args(["run", "--detach", "--name", name, "--label"])
                 .arg(format!("pg_diesel.testdb={}", root.display()))
+                .arg("--volume")
+                .arg(format!("{name}:{CONTAINER_VOLUME}"))
                 .args(["--env", "POSTGRES_HOST_AUTH_METHOD=trust", "--env"])
                 .arg(format!("POSTGRES_INITDB_ARGS={}", INITDB_OPTIONS.join(" ")))
                 .args(["--publish", "127.0.0.1::5432", image]);
@@ -254,7 +365,8 @@ fn start_container(image: &str, root: &Path, name: &str) -> Result<u16, TestDbEr
 }
 
 /// Waits for the server the container `name` started last to listen on TCP
-/// and accept connections, which the entrypoint's temporary server never does.
+/// and accept connections, read-only ones included while it recovers, which
+/// the entrypoint's temporary server never does.
 fn wait_ready(name: &str) -> Result<(), TestDbError> {
     let started_at = inspect(name, "{{.State.StartedAt}}")?;
     let mut logs = Command::new("docker")
@@ -279,7 +391,7 @@ fn wait_ready(name: &str) -> Result<(), TestDbError> {
             };
             if line.contains("listening on IPv4 address") {
                 listening = true;
-            } else if listening && line.contains("database system is ready to accept connections") {
+            } else if listening && line.contains("database system is ready to accept") {
                 let _ = sender.send(());
                 return;
             }
