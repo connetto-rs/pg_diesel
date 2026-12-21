@@ -5,7 +5,9 @@ use std::{
     sync::Arc,
 };
 
-use sql_traits::traits::CatalogOrigin;
+use sql_traits::{
+    structs::TargetName, traits::CatalogOrigin, utils::identifier_resolution::stored_identifier,
+};
 
 use diesel::sql_types::{Integer, Text};
 use diesel::{
@@ -79,8 +81,9 @@ pub struct CatalogCache {
     namespaces: HashMap<u32, String>,
     /// Every language name, by the OID `pg_language` records it under.
     languages: HashMap<u32, String>,
-    /// Whether a collation compares deterministically, by schema and name.
-    collations: HashMap<(String, String), bool>,
+    /// Whether a collation compares deterministically, by schema and then
+    /// name.
+    collations: HashMap<String, HashMap<String, bool>>,
     /// The subtype a range or multirange type holds, by the OID
     /// `pg_range` records the range or the multirange under.
     range_subtypes: HashMap<u32, u32>,
@@ -341,12 +344,17 @@ impl CatalogCache {
             enum_labels: label_rows,
         } = rows;
         let namespaces: HashMap<u32, String> = namespaces.into_iter().collect();
-        let collations = collations
-            .into_iter()
-            .filter_map(|(namespace, name, deterministic)| {
-                Some(((namespaces.get(&namespace)?.clone(), name), deterministic))
-            })
-            .collect();
+        let mut collations_by_schema: HashMap<String, HashMap<String, bool>> = HashMap::new();
+        for (namespace, name, deterministic) in collations {
+            let Some(schema) = namespaces.get(&namespace) else {
+                continue;
+            };
+            if let Some(collations) = collations_by_schema.get_mut(schema) {
+                collations.insert(name, deterministic);
+            } else {
+                collations_by_schema.insert(schema.clone(), HashMap::from([(name, deterministic)]));
+            }
+        }
         // A range type and the multirange it brings both hold the subtype.
         let range_subtypes = ranges
             .into_iter()
@@ -387,7 +395,7 @@ impl CatalogCache {
                 .collect(),
             namespaces,
             languages: languages.into_iter().collect(),
-            collations,
+            collations: collations_by_schema,
             range_subtypes,
             composite_attributes,
             enum_labels,
@@ -433,9 +441,35 @@ impl CatalogCache {
     /// Returns whether the named collation compares deterministically.
     #[must_use]
     pub fn collation_is_deterministic(&self, schema: &str, name: &str) -> Option<bool> {
-        self.collations
-            .get(&(schema.to_owned(), name.to_owned()))
-            .copied()
+        self.collations.get(schema)?.get(name).copied()
+    }
+
+    /// Returns the stored schema, name and determinism of the collation
+    /// `name` names, in its own schema when qualified, else as `PostgreSQL`
+    /// resolves a collation name, in `pg_catalog` unless `search_path` lists
+    /// it and then along `search_path`.
+    pub(super) fn collation_on_path<'path, I: Iterator<Item = (&'path str, bool)>>(
+        &self,
+        name: &TargetName<'_>,
+        search_path: impl Fn() -> I,
+    ) -> Option<(&str, &str, bool)> {
+        let written = stored_identifier(name.name(), name.name_is_quoted());
+        let qualified = |schema: &str, quoted| {
+            let (schema, collations) = self
+                .collations
+                .get_key_value(stored_identifier(schema, quoted).as_ref())?;
+            let (name, deterministic) = collations.get_key_value(written.as_ref())?;
+            Some((schema.as_str(), name.as_str(), *deterministic))
+        };
+        if let Some(schema) = name.schema() {
+            return qualified(schema, name.schema_is_quoted());
+        }
+        if !search_path().any(|(schema, quoted)| stored_identifier(schema, quoted) == "pg_catalog")
+            && let Some(collation) = qualified("pg_catalog", true)
+        {
+            return Some(collation);
+        }
+        search_path().find_map(|(schema, quoted)| qualified(schema, quoted))
     }
 
     /// Returns the OID `pg_range` records the range or multirange type under
