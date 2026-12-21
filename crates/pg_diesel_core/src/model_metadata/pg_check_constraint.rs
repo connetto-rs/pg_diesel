@@ -82,7 +82,8 @@ pub struct PgCheckConstraint {
 pub(crate) type CheckSourceRow = (u32, String, String, bool, bool, bool);
 
 impl PgCheckConstraint {
-    /// Fetches check constraint rows ordered by table and constraint name.
+    /// Fetches check constraint rows ordered by table, each table's in
+    /// creation order.
     pub(crate) fn fetch_rows(
         table_oids: &[u32],
         version: ServerVersion,
@@ -93,7 +94,7 @@ impl PgCheckConstraint {
         pg_constraint::table
             .filter(pg_constraint::conrelid.eq_any(table_oids))
             .filter(pg_constraint::contype.eq("c"))
-            .order_by((pg_constraint::conrelid, pg_constraint::conname))
+            .order_by((pg_constraint::conrelid, pg_constraint::oid))
             .select((
                 pg_constraint::conrelid,
                 pg_constraint::conname,

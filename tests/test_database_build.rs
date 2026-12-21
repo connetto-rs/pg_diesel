@@ -29,7 +29,7 @@ use pg_diesel::sqlparser::{
 use pg_diesel::{
     PgDieselDatabase,
     database::{CATALOG_ROWS_FORMAT_VERSION, PgDatabaseBuildError, PgDieselDatabaseBuilder},
-    model_metadata::{PgDataType, PgFunction, PgTable, TriggerDefinitionError},
+    model_metadata::{PgCheckConstraint, PgDataType, PgFunction, PgTable, TriggerDefinitionError},
     models::PgRole,
     sql_traits::{
         errors::{LookupError, ObjectKind},
@@ -1371,6 +1371,61 @@ async fn foreign_key_deferral() {
                 ("c_def_fkey", ConstraintDeferral::InitiallyImmediate),
                 ("c_initdef_fkey", ConstraintDeferral::InitiallyDeferred),
             ]),
+            "PostgreSQL {major}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn keys_and_checks_list_in_creation_order() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "keys_and_checks_in_creation_order";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE TABLE public.p (id INTEGER PRIMARY KEY, other INTEGER UNIQUE);
+            CREATE TABLE public.c (
+                a INTEGER,
+                b INTEGER,
+                CONSTRAINT zz_fk FOREIGN KEY (a) REFERENCES public.p (id),
+                CONSTRAINT zz_check CHECK (a > 0),
+                CONSTRAINT aa_check CHECK (b > 0)
+            );
+            ALTER TABLE public.c ADD CONSTRAINT aa_fk FOREIGN KEY (b) REFERENCES public.p (other);
+            ALTER TABLE public.c ADD CONSTRAINT mm_fk FOREIGN KEY (a) REFERENCES public.p (other);
+            ALTER TABLE public.c ADD CONSTRAINT mm_check CHECK (a <> b);
+            ",
+        )
+        .expect("the out-of-name-order fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("public")
+            .try_into()
+            .expect("the public schema loads");
+        let foreign_keys: Vec<&str> = table(&database, "c")
+            .foreign_keys(&database)
+            .expect("in database")
+            .map(|key| key.foreign_key_name().expect("the key is named"))
+            .collect();
+        assert_eq!(
+            foreign_keys,
+            ["zz_fk", "aa_fk", "mm_fk"],
+            "PostgreSQL {major}"
+        );
+        let checks: Vec<&str> = table(&database, "c")
+            .check_constraints(&database)
+            .expect("in database")
+            .map(PgCheckConstraint::name)
+            .collect();
+        assert_eq!(
+            checks,
+            ["zz_check", "aa_check", "mm_check"],
             "PostgreSQL {major}"
         );
     }

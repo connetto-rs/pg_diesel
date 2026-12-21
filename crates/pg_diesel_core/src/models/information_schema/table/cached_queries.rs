@@ -126,8 +126,8 @@ struct KeyRow {
 ///
 /// The position in the referenced unique index is read from its `indkey`
 /// in place of the per-row `_pg_index_position` call the view makes, and
-/// the rows come ordered by table OID, each table's keys by constraint name
-/// and column position.
+/// the rows come ordered by table OID, each table's keys by constraint OID,
+/// which is creation order, and column position.
 const KEY_ROWS: &str = concat!(
     "SELECT ss.roid AS table_oid, \
      current_database()::text AS constraint_catalog, \
@@ -152,7 +152,7 @@ const KEY_ROWS: &str = concat!(
     namespace_name!("nc"),
     " AS nc_nspname, ",
     namespace_name!("nr"),
-    " AS nr_nspname, c.conname, c.contype, c.conindid, c.confkey, \
+    " AS nr_nspname, c.oid AS coid, c.conname, c.contype, c.conindid, c.confkey, \
          information_schema._pg_expandarray(c.conkey) AS x \
       FROM pg_catalog.pg_namespace AS nr, pg_catalog.pg_class AS r, \
          pg_catalog.pg_namespace AS nc, pg_catalog.pg_constraint AS c \
@@ -162,11 +162,11 @@ const KEY_ROWS: &str = concat!(
      WHERE ss.roid = a.attrelid AND a.attnum = (ss.x).x AND NOT a.attisdropped \
          AND (pg_has_role(ss.relowner, 'USAGE') \
          OR has_column_privilege(ss.roid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES')) \
-     ORDER BY ss.roid, ss.conname, (ss.x).n"
+     ORDER BY ss.roid, ss.coid, (ss.x).n"
 );
 
-/// The primary, unique and foreign keys of each table, each table's ordered
-/// by constraint name, and the names of each table's primary key columns in
+/// The primary, unique and foreign keys of each table, each table's in
+/// creation order, and the names of each table's primary key columns in
 /// key order, as the `information_schema` views show them to the reader.
 type Keys = (HashMap<u32, Vec<KeyUsage>>, HashMap<u32, Vec<String>>);
 
