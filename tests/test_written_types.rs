@@ -1,5 +1,5 @@
-//! Types written in statement text, resolved against a catalog read from
-//! `PostgreSQL`.
+//! Types and collations written in statement text, resolved against a
+//! catalog read from `PostgreSQL`.
 
 #![cfg(feature = "postgres-18")]
 
@@ -7,10 +7,17 @@ use std::borrow::Cow;
 
 use diesel::{Connection, PgConnection, connection::SimpleConnection};
 use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder};
-use sql_traits::traits::{DataTypeLike, DatabaseLike, TypeModifier};
-use sqlparser::{ast::DataType, dialect::PostgreSqlDialect, parser::Parser};
+use sql_traits::{
+    structs::TargetName,
+    traits::{ColumnCollation, DataTypeLike, DatabaseLike, NamedColumnCollation, TypeModifier},
+};
+use sqlparser::{
+    ast::{DataType, ObjectName},
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+};
 use testcontainers::{
-    GenericImage, ImageExt,
+    ContainerAsync, GenericImage, ImageExt,
     core::{IntoContainerPort, WaitFor},
     runners::AsyncRunner,
 };
@@ -23,8 +30,16 @@ fn written(sql: &str) -> DataType {
         .expect("a PostgreSQL type")
 }
 
-#[tokio::test]
-async fn written_types_resolve_along_the_given_search_path() {
+/// The name `PostgreSQL` statement text writes as `sql`.
+fn written_name(sql: &str) -> ObjectName {
+    Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(sql)
+        .and_then(|mut parser| parser.parse_object_name(false))
+        .expect("a PostgreSQL name")
+}
+
+/// A started `PostgreSQL` 18 server beside a connection to it.
+async fn server() -> (ContainerAsync<GenericImage>, PgConnection) {
     let container = GenericImage::new("postgres", "18.7")
         .with_exposed_port(5432.tcp())
         .with_wait_for(WaitFor::message_on_stderr(
@@ -38,10 +53,16 @@ async fn written_types_resolve_along_the_given_search_path() {
         .get_host_port_ipv4(5432)
         .await
         .expect("published port");
-    let mut connection = PgConnection::establish(&format!(
+    let connection = PgConnection::establish(&format!(
         "postgres://postgres:password@localhost:{port}/postgres"
     ))
     .expect("connection");
+    (container, connection)
+}
+
+#[tokio::test]
+async fn written_types_resolve_along_the_given_search_path() {
+    let (_container, mut connection) = server().await;
     connection
         .batch_execute(
             "CREATE SCHEMA app;
@@ -136,4 +157,98 @@ async fn written_types_resolve_along_the_given_search_path() {
     let catalog_qualified = resolve("postgres.app.score", &app);
     assert_eq!(catalog_qualified.name(&database), "postgres.app.score");
     assert!(catalog_qualified.base_type(&database).is_none());
+}
+
+#[tokio::test]
+async fn written_collations_resolve_along_the_search_path() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE COLLATION app.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+             CREATE COLLATION app.\"POSIX\" (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+             SET search_path = app, public;",
+        )
+        .expect("fixture");
+    let build = |connection: &mut PgConnection| -> PgDieselDatabase {
+        PgDieselDatabaseBuilder::default()
+            .connection(connection)
+            .catalog("postgres")
+            .schema("app")
+            .tables(std::iter::empty::<(&str, &str)>())
+            .try_into()
+            .expect("catalog")
+    };
+    let resolved = |written: TargetName<'static>,
+                    deterministic: bool,
+                    schema: &'static str,
+                    name: &'static str| {
+        ColumnCollation::Named(
+            NamedColumnCollation::new(written)
+                .with_postgres_deterministic(Some(deterministic))
+                .with_postgres_resolution(Some(
+                    TargetName::new(name, true).with_schema(schema, true),
+                )),
+        )
+    };
+    let unresolved =
+        |written: TargetName<'static>| ColumnCollation::Named(NamedColumnCollation::new(written));
+
+    let database = build(&mut connection);
+    let named = |sql: &str| database.collation_named(&written_name(sql)).into_owned();
+
+    // `pg_catalog` comes first unless the path lists it.
+    assert_eq!(
+        named("\"POSIX\""),
+        resolved(TargetName::new("POSIX", true), true, "pg_catalog", "POSIX")
+    );
+    assert_eq!(
+        named("\"C\""),
+        resolved(TargetName::new("C", true), true, "pg_catalog", "C")
+    );
+    assert_eq!(
+        named("CI"),
+        resolved(TargetName::new("CI", false), false, "app", "ci")
+    );
+    assert_eq!(
+        named("app.ci"),
+        resolved(
+            TargetName::new("ci", false).with_schema("app", false),
+            false,
+            "app",
+            "ci"
+        )
+    );
+    assert_eq!(
+        named("app.\"POSIX\""),
+        resolved(
+            TargetName::new("POSIX", true).with_schema("app", false),
+            false,
+            "app",
+            "POSIX"
+        )
+    );
+    assert_eq!(named("\"CI\""), unresolved(TargetName::new("CI", true)));
+    assert_eq!(
+        named("public.ci"),
+        unresolved(TargetName::new("ci", false).with_schema("public", false))
+    );
+    assert_eq!(
+        named("\"default\""),
+        ColumnCollation::Named(
+            NamedColumnCollation::new(TargetName::new("default", true))
+                .with_postgres_deterministic(Some(true))
+        )
+    );
+
+    connection
+        .batch_execute("SET search_path = app, pg_catalog;")
+        .expect("search path");
+    let listed = build(&mut connection);
+    assert_eq!(
+        listed
+            .collation_named(&written_name("\"POSIX\""))
+            .into_owned(),
+        resolved(TargetName::new("POSIX", true), false, "app", "POSIX")
+    );
 }

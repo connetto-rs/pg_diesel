@@ -28,6 +28,7 @@ pub(crate) use catalog_cache::catalog_origin;
 pub use catalog_cache::{CatalogCache, CompositeAttribute, FIRST_NORMAL_OBJECT_ID};
 mod server_version;
 mod type_facts;
+mod written_collation;
 mod written_type;
 pub use server_version::ServerVersion;
 mod version_catalog;
@@ -135,6 +136,16 @@ impl SchemaProfile for PgDieselProfile {
             written,
             search_path,
         ))
+    }
+
+    /// Resolves `name` along the database's search path to the
+    /// `pg_collation` row the read kept.
+    fn collation_named<'a>(
+        database: &'a GenericDB<Self>,
+        ingestion: &'a Self::Ingestion,
+        name: &'a sqlparser::ast::ObjectName,
+    ) -> sql_traits::traits::ColumnCollation<'a> {
+        written_collation::collation_named(database, ingestion.as_deref(), name)
     }
 
     /// The schemas a fresh read of this profile starts with, none, since the
