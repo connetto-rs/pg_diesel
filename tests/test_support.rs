@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use diesel::connection::SimpleConnection;
 use diesel::pg::data_types::{PgLsn, PgTimestamp};
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Bool, Integer, Oid, Record, Text, Timestamptz};
+use diesel::sql_types::Text;
 use pg_diesel::sql_traits::traits::{DatabaseLike, TableLike};
 use pg_diesel::test_support::{ClusterSource, Lease, Pool, TestDbError};
 use pg_diesel::v18::schema::pg_catalog::{
@@ -29,29 +29,34 @@ extern "SQL" {
 
     /// The control file's version, catalog version, system identifier and
     /// time of last change.
-    fn pg_control_system() -> Record<(Integer, Integer, BigInt, Timestamptz)>;
+    fn pg_control_system() -> diesel::sql_types::Record<(
+        diesel::sql_types::Integer,
+        diesel::sql_types::Integer,
+        diesel::sql_types::BigInt,
+        diesel::sql_types::Timestamptz,
+    )>;
 
     /// The control file's record of the latest checkpoint, its transaction
     /// ids typed as the 32-bit `oid` they share a wire format with.
-    fn pg_control_checkpoint() -> Record<(
+    fn pg_control_checkpoint() -> diesel::sql_types::Record<(
         diesel::sql_types::PgLsn,
         diesel::sql_types::PgLsn,
-        Text,
-        Integer,
-        Integer,
-        Bool,
-        Text,
-        Oid,
-        Oid,
-        Oid,
-        Oid,
-        Oid,
-        Oid,
-        Oid,
-        Oid,
-        Oid,
-        Oid,
-        Timestamptz,
+        diesel::sql_types::Text,
+        diesel::sql_types::Integer,
+        diesel::sql_types::Integer,
+        diesel::sql_types::Bool,
+        diesel::sql_types::Text,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Oid,
+        diesel::sql_types::Timestamptz,
     )>;
 }
 
