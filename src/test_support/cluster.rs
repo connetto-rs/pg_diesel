@@ -436,7 +436,10 @@ fn run(command: &mut Command) -> Result<String, TestDbError> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{TestDbError, close_on_exec_beyond_standard, running_port};
+    use super::{
+        ClusterSource, TestDbError, close_on_exec_beyond_standard, discard, running_port,
+        start_clone,
+    };
     use std::path::Path;
 
     /// A bin directory under `dir` whose `pg_ctl` is `program`, which a link
@@ -499,6 +502,67 @@ mod tests {
                 })
             ),
             "{found:?}"
+        );
+    }
+
+    /// The native source of a bin directory under `dir` whose `pg_ctl` reports
+    /// every cluster down and whose `pg_basebackup` succeeds without writing.
+    fn native_backing_up_nothing(dir: &Path) -> ClusterSource {
+        let bin = fake_bin(dir, "/bin/false");
+        std::os::unix::fs::symlink("/bin/true", bin.join("pg_basebackup"))
+            .expect("the fake pg_basebackup");
+        ClusterSource::Native { bin }
+    }
+
+    #[test]
+    fn data_that_cannot_be_removed_is_reported_on_discard() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let slot = dir.path().join("slot-0");
+        std::fs::create_dir(&slot).expect("the slot");
+        std::fs::write(slot.join("data"), "").expect("a file as data directory");
+        let discarded = discard(&native_backing_up_nothing(dir.path()), dir.path(), 0);
+        assert!(
+            matches!(
+                discarded,
+                Err(TestDbError::Io {
+                    action: "removing",
+                    ..
+                })
+            ),
+            "{discarded:?}"
+        );
+    }
+
+    #[test]
+    fn a_backup_without_server_settings_is_reported() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let source = native_backing_up_nothing(dir.path());
+        let started = start_clone(&source, dir.path(), 0, 1, 1);
+        assert!(
+            matches!(
+                &started,
+                Err(TestDbError::Io { action: "appending to", path, .. })
+                    if path.ends_with("postgresql.auto.conf")
+            ),
+            "{started:?}"
+        );
+    }
+
+    #[test]
+    fn a_recovery_signal_that_cannot_be_created_is_reported() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let source = native_backing_up_nothing(dir.path());
+        let data = dir.path().join("slot-0").join("data");
+        std::fs::create_dir_all(data.join("recovery.signal")).expect("a directory as signal");
+        std::fs::write(data.join("postgresql.auto.conf"), "").expect("the server settings");
+        let started = start_clone(&source, dir.path(), 0, 1, 1);
+        assert!(
+            matches!(
+                &started,
+                Err(TestDbError::Io { action: "creating", path, .. })
+                    if path.ends_with("recovery.signal")
+            ),
+            "{started:?}"
         );
     }
 

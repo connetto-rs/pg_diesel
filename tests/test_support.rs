@@ -319,6 +319,48 @@ fn a_promoted_clone_copies_the_cluster_onto_a_later_timeline_until_released() {
 }
 
 #[test]
+fn a_clone_marker_that_cannot_be_written_or_removed_is_reported() {
+    let name = "a_clone_marker_that_cannot_be_written_or_removed_is_reported";
+    let pool = own_pool(name, 2);
+    let primary = pool.lease().expect("the primary lease");
+    let root = std::fs::read_dir(pool_dir(name))
+        .expect("the pool directory")
+        .map(|entry| entry.expect("a pool root entry").path())
+        .find(|root| (0..2).any(|index| is_locked(&root.join(format!("slot-{index}.lock")))))
+        .expect("the pool root whose slot the primary holds");
+    let free = (0..2)
+        .find(|index| !is_locked(&root.join(format!("slot-{index}.lock"))))
+        .expect("a slot the primary does not hold");
+    let marker = root.join(format!("slot-{free}.clone"));
+    std::fs::create_dir(&marker).expect("a directory as clone marker");
+    let refused = primary.promoted_clone();
+    assert!(
+        matches!(
+            refused,
+            Err(TestDbError::Io {
+                action: "creating",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let refused = pool.lease();
+    assert!(
+        matches!(
+            refused,
+            Err(TestDbError::Io {
+                action: "removing",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    std::fs::remove_dir(&marker).expect("the directory as clone marker");
+    drop(primary);
+    pool.stop_idle().expect("the clusters stop");
+}
+
+#[test]
 fn a_promoted_clone_needs_a_second_cluster() {
     let pool = own_pool("a_promoted_clone_needs_a_second_cluster", 1);
     let lease = pool.lease().expect("a lease");
