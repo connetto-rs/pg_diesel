@@ -35,7 +35,7 @@ use pg_diesel::{
         errors::{LookupError, ObjectKind},
         structs::{
             AggregateKind, ConstraintDeferral, FunctionKind, IdentifierCase, PrivilegeHolder,
-            SequenceType, TargetName, TransitionTable, TriggerRow, WrittenCall,
+            SequenceType, TargetName, TransitionTable, TriggerRow, WrittenCall, WrittenRelation,
         },
         traits::{
             CheckConstraintLike, ColumnCollation, ColumnGrantLike, ColumnLike, DataTypeLike,
@@ -1698,6 +1698,172 @@ async fn session_temporary_relations_load_under_pg_temp() {
     }
 }
 
+/// Returns the schema of the table a write through the view `view` lands
+/// on, and whether that table is temporary.
+fn written_table(database: &PgDieselDatabase, view: TargetName<'_>) -> (Option<String>, bool) {
+    let view = database
+        .view_by_target(view, IdentifierCase::AsWritten)
+        .expect("one view")
+        .expect("the view loads");
+    let base = view
+        .updatable_base(database)
+        .expect("the source resolves")
+        .expect("the view is updatable");
+    let WrittenRelation::Table { table, .. } = base.relation else {
+        panic!("the view writes a table");
+    };
+    (
+        table.table_schema().map(ToOwned::to_owned),
+        table.is_temporary(),
+    )
+}
+
+/// Views whose sources a reading path of `archive, public` makes visible, in
+/// `archive`, in the session's temporary schema and behind a `WITH` name.
+const VIEW_SOURCES: &str = "CREATE SCHEMA archive;
+    CREATE TABLE archive.items (id INT PRIMARY KEY);
+    CREATE TABLE public.items (id INT PRIMARY KEY, shadowed TEXT);
+    CREATE TABLE public.scratch (id INT PRIMARY KEY, shadowed TEXT);
+    CREATE TYPE archive.mood AS ENUM ('calm');
+    CREATE FUNCTION archive.doubled(value INT) RETURNS INT
+        LANGUAGE sql IMMUTABLE AS 'SELECT value * 2';
+    CREATE FUNCTION archive.same(left_value INT, right_value INT) RETURNS BOOLEAN
+        LANGUAGE sql IMMUTABLE AS 'SELECT left_value = right_value';
+    CREATE OPERATOR archive.~ (FUNCTION = archive.same, LEFTARG = INT, RIGHTARG = INT);
+    CREATE VIEW public.archived_ids AS SELECT id FROM archive.items;
+    CREATE VIEW public.doubled_ids AS
+        SELECT archive.doubled(id) AS doubled, 'calm'::archive.mood AS mood,
+            id OPERATOR(archive.~) 1 AS first
+        FROM archive.items;
+    CREATE MATERIALIZED VIEW public.stored_ids AS SELECT id FROM archive.items;
+    SET search_path TO archive, public;
+    CREATE TEMP TABLE scratch (id INT);
+    CREATE TEMP VIEW recent AS SELECT id FROM scratch;
+    CREATE TEMP VIEW layered AS
+        WITH scratch AS (SELECT 2 AS id)
+        SELECT scratch.id FROM scratch
+        UNION ALL SELECT scratch.id FROM pg_temp.scratch;";
+
+/// Returns the session's `search_path` setting.
+fn search_path(conn: &mut PgConnection) -> String {
+    use diesel::{RunQueryDsl, dsl::sql, sql_types::Text};
+
+    diesel::select(sql::<Text>("current_setting('search_path')"))
+        .get_result(conn)
+        .expect("the path reads")
+}
+
+/// Asserts that the definitions of the [`VIEW_SOURCES`] views name every
+/// relation, function, type and operator with its schema, on `major`.
+fn assert_qualified_definitions(database: &PgDieselDatabase, major: u32) {
+    let public = |name| TargetName::new(name, false).with_schema("public", false);
+    let temporary = |name| TargetName::new(name, false).with_schema("pg_temp", false);
+    let printed = |view: TargetName<'_>| {
+        database
+            .view_by_target(view, IdentifierCase::AsWritten)
+            .expect("one view")
+            .expect("the view loads")
+            .definition()
+            .to_string()
+    };
+    // Whether a column reference carries its relation varies by version.
+    let doubled_ids = printed(public("doubled_ids"));
+    for qualified in [
+        "archive.doubled(",
+        "'calm'::archive.mood AS mood",
+        "OPERATOR(archive.~) 1",
+        "FROM archive.items",
+    ] {
+        assert!(
+            doubled_ids.contains(qualified),
+            "PostgreSQL {major}: {doubled_ids} names {qualified}"
+        );
+    }
+    let recent = printed(temporary("recent"));
+    assert!(
+        recent.ends_with("FROM pg_temp.scratch"),
+        "PostgreSQL {major}: {recent}"
+    );
+    let stored_ids = database
+        .materialized_view_by_target(public("stored_ids"), IdentifierCase::AsWritten)
+        .expect("one materialized view")
+        .expect("the materialized view loads")
+        .definition()
+        .to_string();
+    assert!(
+        stored_ids.ends_with("FROM archive.items"),
+        "PostgreSQL {major}: {stored_ids}"
+    );
+    assert_eq!(
+        printed(temporary("layered")),
+        "WITH scratch AS (SELECT 2 AS id) SELECT scratch.id FROM scratch \
+         UNION ALL SELECT scratch.id FROM pg_temp.scratch",
+        "PostgreSQL {major}: a WITH name stays bare"
+    );
+}
+
+#[tokio::test]
+async fn view_definitions_keep_their_sources_under_any_reading_path() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "view_sources";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(VIEW_SOURCES)
+            .expect("the fixture applies");
+        let read = |conn: &mut PgConnection| -> PgDieselDatabase {
+            PgDieselDatabaseBuilder::default()
+                .connection(conn)
+                .catalog(database_name)
+                .schemas(["public", "archive", "pg_temp"])
+                .try_into()
+                .expect("the schemas load")
+        };
+        let public = |name| TargetName::new(name, false).with_schema("public", false);
+
+        let database = read(&mut conn);
+        assert_eq!(
+            search_path(&mut conn),
+            "archive, public",
+            "PostgreSQL {major}"
+        );
+        assert_eq!(
+            written_table(&database, public("archived_ids")),
+            (Some("archive".to_owned()), false),
+            "PostgreSQL {major}: a source on the path keeps its schema"
+        );
+        assert_eq!(
+            written_table(
+                &database,
+                TargetName::new("recent", false).with_schema("pg_temp", false)
+            ),
+            (Some("pg_temp".to_owned()), true),
+            "PostgreSQL {major}: a temporary source stays temporary"
+        );
+        assert_qualified_definitions(&database, major);
+
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            conn.batch_execute("SET LOCAL search_path TO public, archive")?;
+            let database = read(conn);
+            assert_eq!(search_path(conn), "public, archive", "PostgreSQL {major}");
+            assert_eq!(
+                written_table(&database, public("archived_ids")),
+                (Some("archive".to_owned()), false),
+                "PostgreSQL {major}"
+            );
+            Ok(())
+        })
+        .expect("the transaction commits");
+        assert_eq!(
+            search_path(&mut conn),
+            "archive, public",
+            "PostgreSQL {major}"
+        );
+    }
+}
+
 /// Returns a grant's privileges and grantees, each joined, whether it applies
 /// to `PUBLIC`, and whether it applies to `outsider` and to `named`.
 fn grant_reach<G: GrantLike<DB = PgDieselDatabase>>(
@@ -3277,6 +3443,12 @@ async fn a_repeated_load_reuses_every_prepared_statement() {
                 .iter()
                 .map(String::as_str)
                 .filter(|sql| !cached.contains(*sql))
+                // Transaction control runs unprepared.
+                .filter(|sql| {
+                    !["BEGIN", "ROLLBACK", "SAVEPOINT "]
+                        .iter()
+                        .any(|control| sql.starts_with(control))
+                })
                 .collect();
             assert!(
                 prepared_again.is_empty(),

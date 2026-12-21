@@ -1,6 +1,8 @@
 //! Metadata wrappers providing enriched information about database objects.
 
 pub(crate) mod catalog_identity;
+mod printed_identifier;
+pub(crate) use printed_identifier::printed_identifier;
 mod stored_expression;
 mod stored_operations;
 pub(crate) use stored_expression::{StoredExpressionRows, StoredExpressions};

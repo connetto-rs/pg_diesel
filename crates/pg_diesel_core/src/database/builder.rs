@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use diesel::{
-    ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
+    Connection, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
+    connection::TransactionManager,
     sql_types::{Array, Nullable, Oid, Text},
 };
 use sql_traits::errors::LookupError;
@@ -53,8 +54,59 @@ fn catalog_descriptions(
         .load::<(u32, String)>(connection)
 }
 
+/// Returns `read` run on `connection` with an empty `search_path`, under
+/// which `pg_get_viewdef` names every relation, function, type and operator
+/// with its schema unless it lives in `pg_catalog` or in the session's
+/// temporary schema.
+///
+/// The path is set inside a transaction, or a savepoint of the caller's,
+/// that is then rolled back, which restores the caller's own setting.
+///
+/// # Errors
+///
+/// Returns a `diesel::result::Error` if a query fails.
+fn under_empty_search_path<T>(
+    connection: &mut PgConnection,
+    read: impl FnOnce(&mut PgConnection) -> Result<T, diesel::result::Error>,
+) -> Result<T, diesel::result::Error> {
+    type Transactions = <PgConnection as Connection>::TransactionManager;
+
+    Transactions::begin_transaction(connection)?;
+    let rows = diesel::select(cached_sql::<Text>("set_config('search_path', '', true)"))
+        .execute(connection)
+        .and_then(|_| read(connection));
+    let rolled_back = Transactions::rollback_transaction(connection);
+    let rows = rows?;
+    rolled_back.map(|()| rows)
+}
+
+/// Builds the array of `$column` over the relations the rewrite rule of the
+/// `pg_class` row reads that `pg_table_is_visible` reports visible, in OID
+/// order, `source` being each relation and `source_namespace` its schema.
+macro_rules! visible_sources {
+    ($($column:tt)+) => {
+        concat!(
+            "ARRAY(SELECT ",
+            $($column)+,
+            " FROM pg_catalog.pg_class AS source \
+             JOIN pg_catalog.pg_namespace AS source_namespace \
+             ON source_namespace.oid = source.relnamespace \
+             WHERE source.oid IN (SELECT dependency.refobjid \
+             FROM pg_catalog.pg_depend AS dependency \
+             JOIN pg_catalog.pg_rewrite AS rule ON rule.oid = dependency.objid \
+             WHERE dependency.classid = 'pg_catalog.pg_rewrite'::regclass \
+             AND dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+             AND dependency.deptype = 'n' AND rule.ev_class = pg_class.oid) \
+             AND pg_catalog.pg_table_is_visible(source.oid) \
+             ORDER BY source.oid)"
+        )
+    };
+}
+
 /// Returns the OID and what `pg_class` and `pg_description` record about
-/// every view and materialized view in the schemas.
+/// every view and materialized view in the schemas, with the names of the
+/// relations its definition reads that are visible on the session's path
+/// and their schemas as `quote_ident` prints them.
 ///
 /// # Errors
 ///
@@ -87,6 +139,12 @@ fn view_facts(
             pg_class::reloptions,
             owner_entry,
             cached_sql::<Nullable<Text>>("obj_description(pg_class.oid, 'pg_class')"),
+            cached_sql::<Array<Text>>(visible_sources!("source.relname::text")),
+            cached_sql::<Array<Text>>(visible_sources!(
+                "pg_catalog.quote_ident(",
+                namespace_name!("source_namespace"),
+                ")"
+            )),
         ))
         .load::<ViewFactsRow>(connection)
 }
@@ -355,7 +413,17 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             }
         };
         let table_rows = TableCatalogRows::fetch(&tables, version, connection)?;
-        let view_facts = view_facts(connection, &schemas)?;
+        // A definition read under the session's path leaves bare whatever
+        // the path reaches, which a stored definition would bind to the
+        // default schema.
+        let (view_facts, views, materialized_views) =
+            under_empty_search_path(connection, |connection| {
+                Ok((
+                    view_facts(connection, &schemas)?,
+                    PgView::load_all(&schemas, connection)?,
+                    PgMatview::load_all(&schemas, connection)?,
+                ))
+            })?;
 
         // A selection reads the functions and operators its relations reach
         // instead of the whole catalog.
@@ -420,7 +488,6 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             ),
             None => None,
         };
-        let materialized_views = PgMatview::load_all(&schemas, connection)?;
         let materialized_view_oids: Vec<u32> = materialized_views
             .iter()
             .filter_map(|view| {
@@ -463,7 +530,7 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             relation_descriptions: catalog_descriptions(connection, "pg_class")?,
             type_descriptions: catalog_descriptions(connection, "pg_type")?,
             constraint_descriptions: catalog_descriptions(connection, "pg_constraint")?,
-            views: PgView::load_all(&schemas, connection)?,
+            views,
             materialized_view_indexes: RelationIndexRows::fetch(
                 &materialized_view_oids,
                 version,

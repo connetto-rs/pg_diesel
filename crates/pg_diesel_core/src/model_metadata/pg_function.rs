@@ -7,6 +7,7 @@ use sqlparser::ast::{
     Value,
 };
 
+use super::printed_identifier::printed_identifier;
 use crate::models::PgProc;
 
 /// A `pg_proc` row paired with the schema, language and `SET` clauses it
@@ -57,7 +58,7 @@ fn configuration_parameter(entry: &str) -> Option<FunctionDefinitionSetParam> {
     {
         value
             .split(',')
-            .map(|part| Expr::Identifier(proconfig_identifier(part.trim())))
+            .map(|part| Expr::Identifier(printed_identifier(part.trim())))
             .collect::<Vec<Expr>>()
     } else {
         vec![Expr::Value(
@@ -68,22 +69,6 @@ fn configuration_parameter(entry: &str) -> Option<FunctionDefinitionSetParam> {
         name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
         value: FunctionSetValue::Values(values),
     })
-}
-
-/// Reads one entry of a list-quoted `proconfig` setting as the identifier
-/// the server stored.
-///
-/// The server quotes an entry the way it quotes an identifier, doubling the
-/// embedded quotes, so `"App"` stores the one schema `App` and `""` the
-/// zero-length name a `SET search_path = ''` records.
-fn proconfig_identifier(part: &str) -> Ident {
-    match (part.chars().next(), part.chars().next_back()) {
-        (Some('"'), Some('"')) if part.len() >= 2 => {
-            let inner = &part[1..part.len() - 1];
-            Ident::with_quote('"', inner.replace("\"\"", "\""))
-        }
-        _ => Ident::new(part),
-    }
 }
 
 impl PgFunction {

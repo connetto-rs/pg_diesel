@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use diesel::{
     PgConnection, RunQueryDsl,
-    sql_types::{Array, Text},
+    sql_types::{Array, Nullable, Text},
 };
 use sql_traits::structs::{
     AggregateKind, IdentifierCase,
@@ -35,7 +35,7 @@ use crate::{
         PgPolicy, PgRoleMembership, PgRuleEntry, PgSchema, PgSequenceEntry, PgTable, PgTableGrant,
         PgUserDefinedType, PgViewDefinition, RuleRow, SequenceRows, StoredExpressionRows,
         TriggerMetadata, TriggerRow, UserDefinedTypeRow, ViewFacts,
-        catalog_identity::CatalogObjects, parse_printed_expressions,
+        catalog_identity::CatalogObjects, parse_printed_expressions, printed_identifier,
     },
     models::{
         LoadedTable, PgCast, PgDbRoleSetting, PgMatview, PgOperator, PgProc, PgRole, PgView,
@@ -45,7 +45,7 @@ use crate::{
 
 /// The version of the shape of [`PgCatalogRows`], which a row set carries in
 /// its header and assembly requires to match.
-pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 4;
+pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 5;
 
 /// Where a row set was read from and in which shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +65,9 @@ pub struct PgCatalogRowsHeader {
     database: String,
     /// The role the reading session ran as.
     role: String,
+    /// The name of the reading session's temporary schema, `None` when the
+    /// session had none.
+    temporary_schema: Option<String>,
 }
 
 impl PgCatalogRowsHeader {
@@ -86,11 +89,16 @@ impl PgCatalogRowsHeader {
              ORDER BY path.ordinal)"
         )))
         .get_result(connection)?;
-        let (database, role): (String, String) = diesel::select((
-            cached_sql::<Text>("current_database()::text"),
-            cached_sql::<Text>("current_user::text"),
-        ))
-        .get_result(connection)?;
+        let (database, role, temporary_schema): (String, String, Option<String>) =
+            diesel::select((
+                cached_sql::<Text>("current_database()::text"),
+                cached_sql::<Text>("current_user::text"),
+                cached_sql::<Nullable<Text>>(
+                    "(SELECT namespace.nspname::text FROM pg_catalog.pg_namespace AS namespace \
+                     WHERE namespace.oid = pg_catalog.pg_my_temp_schema())",
+                ),
+            ))
+            .get_result(connection)?;
         Ok(Self {
             format_version: CATALOG_ROWS_FORMAT_VERSION,
             pg_diesel_revision: option_env!("PG_DIESEL_REVISION").map(ToOwned::to_owned),
@@ -98,6 +106,7 @@ impl PgCatalogRowsHeader {
             search_path,
             database,
             role,
+            temporary_schema,
         })
     }
 
@@ -132,6 +141,13 @@ impl PgCatalogRowsHeader {
     #[must_use]
     pub fn database(&self) -> &str {
         &self.database
+    }
+
+    /// Returns the name of the reading session's temporary schema, `None`
+    /// when the session had none.
+    #[must_use]
+    pub fn temporary_schema(&self) -> Option<&str> {
+        self.temporary_schema.as_deref()
     }
 
     /// Returns the role the reading session ran as.
@@ -181,7 +197,10 @@ pub(super) struct FunctionRows {
 }
 
 /// One view or materialized view's OID, schema, name, `reloptions`, the
-/// privileges its owner's own ACL entry holds and its `COMMENT ON` text.
+/// privileges its owner's own ACL entry holds, its `COMMENT ON` text, and
+/// the names of the relations its definition reads that are visible on the
+/// path it was printed under and their schemas as `quote_ident` prints
+/// them, pairwise.
 pub(super) type ViewFactsRow = (
     u32,
     String,
@@ -189,6 +208,8 @@ pub(super) type ViewFactsRow = (
     Option<Vec<String>>,
     Vec<String>,
     Option<String>,
+    Vec<String>,
+    Vec<String>,
 );
 
 /// Every catalog row a [`PgDieselDatabase`] is assembled from, beside the
@@ -402,23 +423,41 @@ type ViewFactsByName = HashMap<(String, String), (u32, ViewFacts)>;
 
 /// Indexes the view facts `rows` by the schema and name `pg_class` records
 /// each relation under, with the owner's privileges in the order a server
-/// of `version` lists table privileges.
-fn view_facts_by_name(rows: Vec<ViewFactsRow>, version: ServerVersion) -> ViewFactsByName {
+/// of `version` lists table privileges, read by a session whose temporary
+/// schema is `temporary_schema`.
+fn view_facts_by_name(
+    rows: Vec<ViewFactsRow>,
+    version: ServerVersion,
+    temporary_schema: Option<&str>,
+) -> ViewFactsByName {
+    let temporary_schema: Option<Arc<str>> = temporary_schema.map(Arc::from);
     rows.into_iter()
-        .map(|(oid, schema, name, options, held, description)| {
-            let owner_privileges = version
-                .table_privileges()
-                .iter()
-                .filter(|privilege| held.iter().any(|entry| entry == *privilege))
-                .filter_map(|privilege| string_to_action(privilege))
-                .collect();
-            let facts = ViewFacts {
-                options: options.unwrap_or_default(),
-                owner_privileges,
-                description,
-            };
-            ((schema, name), (oid, facts))
-        })
+        .map(
+            |(oid, schema, name, options, held, description, source_names, source_schemas)| {
+                let owner_privileges = version
+                    .table_privileges()
+                    .iter()
+                    .filter(|privilege| held.iter().any(|entry| entry == *privilege))
+                    .filter_map(|privilege| string_to_action(privilege))
+                    .collect();
+                let facts = ViewFacts {
+                    options: options.unwrap_or_default(),
+                    owner_privileges,
+                    description,
+                    unqualified_sources: source_names
+                        .into_iter()
+                        .zip(
+                            source_schemas
+                                .iter()
+                                .map(String::as_str)
+                                .map(printed_identifier),
+                        )
+                        .collect(),
+                    temporary_schema: temporary_schema.clone(),
+                };
+                ((schema, name), (oid, facts))
+            },
+        )
         .collect()
 }
 
@@ -489,7 +528,8 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
             generic_builder = generic_builder.add_schema(Arc::new(schema), ());
         }
         let mut table_rows = TableRows::from_rows(table_rows);
-        let mut view_facts = view_facts_by_name(view_facts, version);
+        let mut view_facts =
+            view_facts_by_name(view_facts, version, header.temporary_schema.as_deref());
         let cache = CatalogCache::from_rows(cache);
 
         let owned_search_path: Vec<(String, bool)> = header
