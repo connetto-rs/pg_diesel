@@ -16,7 +16,7 @@ use sqlparser::ast::{
 use crate::{
     PgDieselDatabase,
     database::{ExecuteHolder, PgProcMetadata, catalog_origin},
-    model_metadata::{PgDataType, PgExtensionEntry, PgFunction},
+    model_metadata::{BoundBody, PgDataType, PgExtensionEntry, PgFunction},
 };
 
 impl Metadata for PgFunction {
@@ -54,8 +54,13 @@ impl FunctionLike for PgFunction {
     }
 
     fn written_body(&self) -> Option<FunctionBody<'_>> {
-        if let Some(definition) = self.bound_definition() {
-            return Some(FunctionBody::BoundDefinition(definition));
+        match self.bound_body() {
+            Some(BoundBody::Return(expression)) => return Some(FunctionBody::Return(expression)),
+            Some(BoundBody::Atomic(statements)) => return Some(FunctionBody::Atomic(statements)),
+            Some(BoundBody::Unread { definition, .. }) => {
+                return Some(FunctionBody::BoundDefinition(definition));
+            }
+            None => {}
         }
         // `AS 'library', 'symbol'` stores the library in `probin` and the
         // symbol in `prosrc`, and the written body is the library.

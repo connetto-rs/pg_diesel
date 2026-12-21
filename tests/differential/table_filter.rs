@@ -355,7 +355,7 @@ async fn unfiltered_readers_return_all_schema_metadata() {
         let rules: Vec<_> = PgRuleEntry::load_rows(&schemas, &mut connection)
             .unwrap()
             .into_iter()
-            .map(|row| PgRuleEntry::new(row).unwrap())
+            .map(|row| PgRuleEntry::new(row, None).unwrap())
             .collect();
         assert_eq!(
             rules

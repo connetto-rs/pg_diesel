@@ -2,13 +2,82 @@
 
 use std::borrow::Cow;
 
-use sqlparser::ast::{
-    ArgMode, Expr, FunctionDefinitionSetParam, FunctionSetValue, Ident, ObjectName, ObjectNamePart,
-    Value,
+use sqlparser::{
+    ast::{
+        ArgMode, CreateFunctionBody, Expr, FunctionDefinitionSetParam, FunctionSetValue, Ident,
+        ObjectName, ObjectNamePart, Statement, Value,
+    },
+    dialect::PostgreSqlDialect,
+    parser::Parser,
 };
 
-use super::printed_identifier::printed_identifier;
+use super::{printed_identifier::printed_identifier, source_qualifier::qualify_sources};
 use crate::models::PgProc;
+
+/// A body `PostgreSQL` bound at creation, read from the `CREATE FUNCTION`
+/// statement `pg_get_functiondef` prints for it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum BoundBody {
+    /// The expression of a `RETURN` body.
+    Return(Box<Expr>),
+    /// The statements of a `BEGIN ATOMIC` block.
+    Atomic(Vec<Statement>),
+    /// A definition the parser reads no bound body from.
+    Unread {
+        /// The definition as printed.
+        definition: String,
+        /// Why no bound body was read from it.
+        error: BoundBodyError,
+    },
+}
+
+/// Why no bound body was read from a printed definition.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, thiserror::Error)]
+pub(crate) enum BoundBodyError {
+    /// `sqlparser` could not read the definition, with its complaint.
+    #[error("{0}")]
+    Unparsable(String),
+    /// The definition is no single `CREATE FUNCTION` statement.
+    #[error("the definition is not one CREATE FUNCTION statement")]
+    NotOneFunction,
+    /// The function's body is written as a string.
+    #[error("the definition holds no body bound at creation")]
+    NoBoundBody,
+}
+
+impl BoundBody {
+    /// Reads the bound body of `definition`, naming the schema of each
+    /// relation it reads or writes as [`qualify_sources`] does with
+    /// `sources` and `temporary_schema`.
+    fn read(
+        definition: String,
+        sources: &[(String, Ident)],
+        temporary_schema: Option<&str>,
+    ) -> Self {
+        let unread = |definition, error| Self::Unread { definition, error };
+        let statements = match Parser::parse_sql(&PostgreSqlDialect {}, &definition) {
+            Ok(statements) => statements,
+            Err(error) => {
+                return unread(definition, BoundBodyError::Unparsable(error.to_string()));
+            }
+        };
+        let Ok([Statement::CreateFunction(create)]) = <[Statement; 1]>::try_from(statements) else {
+            return unread(definition, BoundBodyError::NotOneFunction);
+        };
+        match create.function_body {
+            Some(CreateFunctionBody::Return(mut expression)) => {
+                qualify_sources(&mut expression, sources, temporary_schema);
+                Self::Return(Box::new(expression))
+            }
+            Some(CreateFunctionBody::BeginAtomic(block)) => {
+                let mut statements = block.statements;
+                qualify_sources(&mut statements, sources, temporary_schema);
+                Self::Atomic(statements)
+            }
+            _ => unread(definition, BoundBodyError::NoBoundBody),
+        }
+    }
+}
 
 /// A `pg_proc` row paired with the schema, language and `SET` clauses it
 /// records only as OIDs or raw text.
@@ -24,10 +93,9 @@ pub struct PgFunction {
     language: Option<String>,
     /// The `SET` clauses attached to the function, from `proconfig`.
     configuration: Vec<FunctionDefinitionSetParam>,
-    /// The `CREATE FUNCTION` statement `pg_get_functiondef` prints for a body
-    /// `PostgreSQL` bound at creation, a `RETURN` expression or a
+    /// The body `PostgreSQL` bound at creation, a `RETURN` expression or a
     /// `BEGIN ATOMIC` block.
-    bound_definition: Option<String>,
+    bound_body: Option<BoundBody>,
     /// The defaults of the trailing input arguments, from `proargdefaults`.
     argument_defaults: Vec<Expr>,
 }
@@ -86,7 +154,7 @@ impl PgFunction {
             schema,
             language,
             configuration,
-            bound_definition: None,
+            bound_body: None,
             argument_defaults: Vec::new(),
         }
     }
@@ -107,18 +175,32 @@ impl PgFunction {
     }
 
     /// Attaches the definition `pg_get_functiondef` prints for a body
-    /// `PostgreSQL` bound at creation.
+    /// `PostgreSQL` bound at creation, naming the schema of every relation.
     #[must_use]
-    pub fn with_bound_definition(mut self, definition: String) -> Self {
-        self.bound_definition = Some(definition);
+    pub fn with_bound_definition(self, definition: String) -> Self {
+        self.with_printed_bound_definition(definition, &[], None)
+    }
+
+    /// Attaches the definition `pg_get_functiondef` prints for a body
+    /// `PostgreSQL` bound at creation under an empty `search_path`, by a
+    /// session whose temporary schema servers before `PostgreSQL` 15 print
+    /// as `temporary_schema`, `sources` pairing each relation the definition
+    /// names that the path makes visible with its schema.
+    #[must_use]
+    pub(crate) fn with_printed_bound_definition(
+        mut self,
+        definition: String,
+        sources: &[(String, Ident)],
+        temporary_schema: Option<&str>,
+    ) -> Self {
+        self.bound_body = Some(BoundBody::read(definition, sources, temporary_schema));
         self
     }
 
-    /// Returns the definition printed for a body `PostgreSQL` bound at
-    /// creation, if it bound one.
+    /// Returns the body `PostgreSQL` bound at creation, if it bound one.
     #[must_use]
-    pub fn bound_definition(&self) -> Option<&str> {
-        self.bound_definition.as_deref()
+    pub(crate) fn bound_body(&self) -> Option<&BoundBody> {
+        self.bound_body.as_ref()
     }
 
     /// Returns the `pg_catalog.pg_proc` row describing the function.

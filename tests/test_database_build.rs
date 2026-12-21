@@ -41,7 +41,7 @@ use pg_diesel::{
             CheckConstraintLike, ColumnCollation, ColumnGrantLike, ColumnLike, DataTypeLike,
             DatabaseLike, DialectLike, DomainConstraintLike, DomainLike, ExtensionLike,
             ForeignKeyLike, FunctionLike, GrantLike, IndexLike, PartitionStrategy, PolicyLike,
-            Relation, RoleLike, SchemaLike, SequenceLike, TableGrantLike, TableIndexLike,
+            Relation, RoleLike, RuleLike, SchemaLike, SequenceLike, TableGrantLike, TableIndexLike,
             TableLike, TriggerLike, TypeMatch, UserDefinedTypeKind, UserDefinedTypeLike, ViewLike,
             grant::GrantTarget,
         },
@@ -1860,6 +1860,115 @@ async fn view_definitions_keep_their_sources_under_any_reading_path() {
             search_path(&mut conn),
             "archive, public",
             "PostgreSQL {major}"
+        );
+    }
+}
+
+const RULE_AND_BODY_SOURCES: &str = "CREATE SCHEMA archive;
+    CREATE TABLE archive.items (id INT PRIMARY KEY);
+    CREATE TABLE public.items (id INT PRIMARY KEY);
+    CREATE TABLE archive.log (id INT);
+    CREATE TABLE public.log (id INT);
+    CREATE TABLE public.notes (id INT);
+    CREATE FUNCTION public.lower(value TEXT) RETURNS TEXT
+        LANGUAGE sql IMMUTABLE AS 'SELECT value';
+    SET search_path TO archive, public, pg_catalog;
+    CREATE TEMP TABLE scratch (id INT);
+    CREATE FUNCTION public.counted() RETURNS BIGINT LANGUAGE sql
+        BEGIN ATOMIC SELECT count(*) FROM archive.items; END;
+    CREATE FUNCTION public.temporary_count() RETURNS BIGINT LANGUAGE sql
+        BEGIN ATOMIC SELECT count(*) FROM scratch; END;
+    CREATE FUNCTION public.folded(value TEXT) RETURNS TEXT LANGUAGE sql
+        RETURN pg_catalog.lower(value);
+    CREATE RULE logged AS ON INSERT TO public.notes
+        DO ALSO INSERT INTO archive.log VALUES (NEW.id);
+    CREATE RULE scratched AS ON DELETE TO public.notes
+        DO ALSO WITH scratch AS (SELECT 1 AS id)
+        INSERT INTO pg_temp.scratch SELECT scratch.id FROM scratch;";
+
+#[tokio::test]
+async fn rule_actions_and_bound_bodies_keep_their_sources_under_any_reading_path() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "rule_and_body_sources";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(RULE_AND_BODY_SOURCES)
+            .expect("the fixture applies");
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schemas(["public", "archive", "pg_temp"])
+            .try_into()
+            .expect("the schemas load");
+
+        let action = |name: &str| {
+            database
+                .rules()
+                .find(|rule| rule.name() == name)
+                .expect("the rule loads")
+                .action()
+                .to_string()
+        };
+        let logged = action("logged");
+        assert!(
+            logged.contains("INSERT INTO archive.log"),
+            "PostgreSQL {major}: {logged}"
+        );
+        let scratched = action("scratched");
+        assert!(
+            scratched.contains("INSERT INTO pg_temp.scratch")
+                && scratched.ends_with("FROM scratch scratch_1"),
+            "PostgreSQL {major}: a WITH name binds no target, {scratched}"
+        );
+
+        let function = |name| {
+            database
+                .function_by_target(
+                    TargetName::new(name, false).with_schema("public", false),
+                    IdentifierCase::AsWritten,
+                )
+                .expect("one function")
+                .expect("the function loads")
+        };
+        let read = |name| -> Vec<(Option<String>, bool)> {
+            function(name)
+                .referenced_tables(&database)
+                .expect("the body resolves")
+                .into_iter()
+                .map(|table| {
+                    (
+                        table.table_schema().map(ToOwned::to_owned),
+                        table.is_temporary(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            read("counted"),
+            [(Some("archive".to_owned()), false)],
+            "PostgreSQL {major}: a source on the path keeps its schema"
+        );
+        assert_eq!(
+            read("temporary_count"),
+            [(Some("pg_temp".to_owned()), true)],
+            "PostgreSQL {major}: a temporary source stays temporary"
+        );
+        let called: BTreeSet<(Option<String>, String)> = function("folded")
+            .referenced_functions(&database)
+            .expect("the calls resolve")
+            .into_iter()
+            .map(|called| {
+                let name = called.target_name();
+                (name.schema().map(ToOwned::to_owned), name.name().to_owned())
+            })
+            .collect();
+        assert_eq!(
+            called,
+            BTreeSet::from([(Some("pg_catalog".to_owned()), "lower".to_owned())]),
+            "PostgreSQL {major}: a call the path shadows keeps its function"
         );
     }
 }

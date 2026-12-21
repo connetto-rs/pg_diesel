@@ -31,6 +31,54 @@ macro_rules! namespace_name {
 }
 pub(crate) use namespace_name;
 
+/// SQL text building the array of `$column` over the relations the object
+/// `$depender` selects among `pg_depend` rows aliased `dependency` reads
+/// through a normal dependency that `pg_table_is_visible` reports visible,
+/// in OID order, `source` being each relation and `source_namespace` its
+/// schema.
+macro_rules! visible_sources {
+    ($depender:expr; $($column:tt)+) => {
+        concat!(
+            "ARRAY(SELECT ",
+            $($column)+,
+            " FROM pg_catalog.pg_class AS source \
+             JOIN pg_catalog.pg_namespace AS source_namespace \
+             ON source_namespace.oid = source.relnamespace \
+             WHERE source.oid IN (SELECT dependency.refobjid \
+             FROM pg_catalog.pg_depend AS dependency \
+             WHERE ",
+            $depender,
+            " AND dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+             AND dependency.deptype = 'n') \
+             AND pg_catalog.pg_table_is_visible(source.oid) \
+             ORDER BY source.oid)"
+        )
+    };
+}
+
+/// SQL text building the array of the names [`visible_sources`] lists.
+macro_rules! visible_source_names {
+    ($depender:expr) => {
+        $crate::cached_sql::visible_sources!($depender; "source.relname::text")
+    };
+}
+pub(crate) use visible_source_names;
+
+/// SQL text building the array of the schemas of the relations
+/// [`visible_sources`] lists, each as `quote_ident` prints it.
+macro_rules! visible_source_schemas {
+    ($depender:expr) => {
+        $crate::cached_sql::visible_sources!(
+            $depender;
+            "pg_catalog.quote_ident(",
+            $crate::cached_sql::namespace_name!("source_namespace"),
+            ")"
+        )
+    };
+}
+pub(crate) use visible_source_schemas;
+pub(crate) use visible_sources;
+
 /// Raw SQL of type `ST` whose `$N` placeholders take its `N`th bound value,
 /// which diesel prepares once per connection, unlike `sql_query` and `sql`.
 ///
