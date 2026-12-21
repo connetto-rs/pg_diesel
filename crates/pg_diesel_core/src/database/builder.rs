@@ -9,7 +9,7 @@ use diesel::{
 };
 use sql_traits::errors::LookupError;
 
-use crate::cached_sql::{cached_sql, namespace_name};
+use crate::cached_sql::{cached_sql, namespace_name, visible_source_names, visible_source_schemas};
 use crate::{
     PgDieselDatabase,
     database::{
@@ -55,9 +55,9 @@ fn catalog_descriptions(
 }
 
 /// Returns `read` run on `connection` with an empty `search_path`, under
-/// which `pg_get_viewdef` names every relation, function, type and operator
-/// with its schema unless it lives in `pg_catalog` or in the session's
-/// temporary schema.
+/// which a definition the server prints names every relation, function,
+/// type and operator with its schema unless it lives in `pg_catalog` or in
+/// the session's temporary schema.
 ///
 /// The path is set inside a transaction, or a savepoint of the caller's,
 /// that is then rolled back, which restores the caller's own setting.
@@ -80,26 +80,12 @@ fn under_empty_search_path<T>(
     rolled_back.map(|()| rows)
 }
 
-/// Builds the array of `$column` over the relations the rewrite rule of the
-/// `pg_class` row reads that `pg_table_is_visible` reports visible, in OID
-/// order, `source` being each relation and `source_namespace` its schema.
-macro_rules! visible_sources {
-    ($($column:tt)+) => {
-        concat!(
-            "ARRAY(SELECT ",
-            $($column)+,
-            " FROM pg_catalog.pg_class AS source \
-             JOIN pg_catalog.pg_namespace AS source_namespace \
-             ON source_namespace.oid = source.relnamespace \
-             WHERE source.oid IN (SELECT dependency.refobjid \
-             FROM pg_catalog.pg_depend AS dependency \
-             JOIN pg_catalog.pg_rewrite AS rule ON rule.oid = dependency.objid \
-             WHERE dependency.classid = 'pg_catalog.pg_rewrite'::regclass \
-             AND dependency.refclassid = 'pg_catalog.pg_class'::regclass \
-             AND dependency.deptype = 'n' AND rule.ev_class = pg_class.oid) \
-             AND pg_catalog.pg_table_is_visible(source.oid) \
-             ORDER BY source.oid)"
-        )
+/// The `pg_depend` rows of the rewrite rules of the `pg_class` row.
+macro_rules! view_rules {
+    () => {
+        "dependency.classid = 'pg_catalog.pg_rewrite'::regclass \
+         AND dependency.objid IN (SELECT rule.oid FROM pg_catalog.pg_rewrite AS rule \
+         WHERE rule.ev_class = pg_class.oid)"
     };
 }
 
@@ -139,12 +125,8 @@ fn view_facts(
             pg_class::reloptions,
             owner_entry,
             cached_sql::<Nullable<Text>>("obj_description(pg_class.oid, 'pg_class')"),
-            cached_sql::<Array<Text>>(visible_sources!("source.relname::text")),
-            cached_sql::<Array<Text>>(visible_sources!(
-                "pg_catalog.quote_ident(",
-                namespace_name!("source_namespace"),
-                ")"
-            )),
+            cached_sql::<Array<Text>>(visible_source_names!(view_rules!())),
+            cached_sql::<Array<Text>>(visible_source_schemas!(view_rules!())),
         ))
         .load::<ViewFactsRow>(connection)
 }
@@ -467,7 +449,9 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
         let function_filter = function_filter.as_deref();
         let functions = FunctionRows {
             execute_grants: PgProc::load_execute_grants(connection, function_filter)?,
-            bound_definitions: PgProc::load_bound_definitions(connection, function_filter)?,
+            bound_definitions: under_empty_search_path(connection, |connection| {
+                PgProc::load_bound_definitions(connection, function_filter)
+            })?,
             argument_defaults: PgProc::load_argument_defaults(connection, function_filter)?,
             bound_dependencies: PgProc::load_bound_dependencies(connection, function_filter)?,
             aggregate_kinds: PgProc::load_aggregate_kinds(connection, function_filter)?,
@@ -537,7 +521,9 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
                 connection,
             )?,
             materialized_views,
-            rules: PgRuleEntry::load_filtered(&schemas, table_oids.as_deref(), connection)?,
+            rules: under_empty_search_path(connection, |connection| {
+                PgRuleEntry::load_filtered(&schemas, table_oids.as_deref(), connection)
+            })?,
             triggers: TriggerMetadata::load_filtered(&schemas, table_oids.as_deref(), connection)?,
             extensions: PgExtensionEntry::load_all(connection)?,
             domains: DomainRows::fetch(&schemas, connection)?,

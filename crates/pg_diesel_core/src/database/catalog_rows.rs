@@ -30,22 +30,23 @@ use crate::{
     dialect::PostgresDialect,
     impls::string_to_action,
     model_metadata::{
-        DomainMetadata, DomainRows, IndexMetadata, IndexedRelation, MembershipGrant, PgCastEntry,
-        PgColumnGrant, PgDomainEntry, PgExtensionEntry, PgFunction, PgIndexEntry, PgOperatorEntry,
-        PgPolicy, PgRoleMembership, PgRuleEntry, PgSchema, PgSequenceEntry, PgTable, PgTableGrant,
-        PgUserDefinedType, PgViewDefinition, RuleRow, SequenceRows, StoredExpressionRows,
-        TriggerMetadata, TriggerRow, UserDefinedTypeRow, ViewFacts,
-        catalog_identity::CatalogObjects, parse_printed_expressions, printed_identifier,
+        BoundBody, BoundBodyError, DomainMetadata, DomainRows, IndexMetadata, IndexedRelation,
+        MembershipGrant, PgCastEntry, PgColumnGrant, PgDomainEntry, PgExtensionEntry, PgFunction,
+        PgIndexEntry, PgOperatorEntry, PgPolicy, PgRoleMembership, PgRuleEntry, PgSchema,
+        PgSequenceEntry, PgTable, PgTableGrant, PgUserDefinedType, PgViewDefinition, RuleRow,
+        SequenceRows, StoredExpressionRows, TriggerMetadata, TriggerRow, UserDefinedTypeRow,
+        ViewFacts, catalog_identity::CatalogObjects, parse_printed_expressions, visible_sources,
     },
     models::{
-        LoadedTable, PgCast, PgDbRoleSetting, PgMatview, PgOperator, PgProc, PgRole, PgView,
-        ProcAclEntry, RelationIndexRows, Table, TableCatalogRows, TableRows, aggregate_kind,
+        BoundDefinitionRow, LoadedTable, PgCast, PgDbRoleSetting, PgMatview, PgOperator, PgProc,
+        PgRole, PgView, ProcAclEntry, RelationIndexRows, Table, TableCatalogRows, TableRows,
+        aggregate_kind,
     },
 };
 
 /// The version of the shape of [`PgCatalogRows`], which a row set carries in
 /// its header and assembly requires to match.
-pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 5;
+pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 6;
 
 /// Where a row set was read from and in which shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,8 +182,9 @@ pub(super) struct FunctionRows {
     /// One entry per `EXECUTE` grant their `proacl` records.
     pub(super) execute_grants: Vec<ProcAclEntry>,
     /// The definition `pg_get_functiondef` prints for each function whose
-    /// body `PostgreSQL` bound at creation, beside its OID.
-    pub(super) bound_definitions: Vec<(u32, String)>,
+    /// body `PostgreSQL` bound at creation, beside its OID and the relations
+    /// it names that the path it was printed under makes visible.
+    pub(super) bound_definitions: Vec<BoundDefinitionRow>,
     /// The argument defaults `pg_get_expr` prints, beside the function's OID.
     pub(super) argument_defaults: Vec<(u32, String)>,
     /// One `(function, reached)` OID pair per function a bound body reached.
@@ -368,26 +370,26 @@ fn index_metadata<On: IndexedRelation>(
         .with_description(description)
 }
 
-/// Returns the pinned functions the calls of the bound body `definition`
-/// reach, resolved against `functions` under `search_path`, the path
-/// `pg_get_functiondef` printed the definition under.
+/// Returns the pinned functions the calls of the bound body `body` reach,
+/// resolved against `functions` under the empty path `pg_get_functiondef`
+/// printed its definition under.
 ///
 /// # Errors
 ///
-/// Returns the parser's complaint when `definition` does not parse.
+/// Returns why no body was read from a definition that holds none.
 fn bound_calls(
-    definition: &str,
+    body: &BoundBody,
     functions: &FunctionsByName<PgFunction>,
-    search_path: &[(&str, bool)],
-) -> Result<Vec<u32>, String> {
-    let statements =
-        Parser::parse_sql(&PostgreSqlDialect {}, definition).map_err(|error| error.to_string())?;
-    let calls = ExpressionCalls::resolve(
-        &statements,
-        functions,
-        search_path,
-        IdentifierCase::AsWritten,
-    );
+) -> Result<Vec<u32>, BoundBodyError> {
+    let calls = match body {
+        BoundBody::Return(expression) => {
+            ExpressionCalls::resolve(&**expression, functions, &[], IdentifierCase::AsWritten)
+        }
+        BoundBody::Atomic(statements) => {
+            ExpressionCalls::resolve(statements, functions, &[], IdentifierCase::AsWritten)
+        }
+        BoundBody::Unread { error, .. } => return Err(error.clone()),
+    };
     let mut pinned: Vec<u32> = Vec::new();
     for function in calls.functions() {
         if function.oid() < FIRST_NORMAL_OBJECT_ID && !pinned.contains(&function.oid()) {
@@ -444,15 +446,7 @@ fn view_facts_by_name(
                     options: options.unwrap_or_default(),
                     owner_privileges,
                     description,
-                    unqualified_sources: source_names
-                        .into_iter()
-                        .zip(
-                            source_schemas
-                                .iter()
-                                .map(String::as_str)
-                                .map(printed_identifier),
-                        )
-                        .collect(),
+                    unqualified_sources: visible_sources(source_names, &source_schemas),
                     temporary_schema: temporary_schema.clone(),
                 };
                 ((schema, name), (oid, facts))
@@ -552,8 +546,11 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 acls
             },
         );
-        let mut bound_definitions: HashMap<u32, String> =
-            functions.bound_definitions.into_iter().collect();
+        let mut bound_definitions: HashMap<u32, (String, Vec<String>, Vec<String>)> = functions
+            .bound_definitions
+            .into_iter()
+            .map(|(function, definition, names, schemas)| (function, (definition, names, schemas)))
+            .collect();
         let mut argument_defaults: HashMap<u32, String> =
             functions.argument_defaults.into_iter().collect();
         let mut bound_dependencies = functions.bound_dependencies.into_iter().fold(
@@ -589,8 +586,12 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
             let definition = bound_definitions.remove(&function.oid);
             let defaults = argument_defaults.remove(&function.oid);
             let mut pg_function = PgFunction::new(function, schema, language);
-            if let Some(definition) = definition {
-                pg_function = pg_function.with_bound_definition(definition);
+            if let Some((definition, names, schemas)) = definition {
+                pg_function = pg_function.with_printed_bound_definition(
+                    definition,
+                    &visible_sources(names, &schemas),
+                    header.temporary_schema.as_deref(),
+                );
             }
             if let Some(printed) = defaults {
                 let parsed = parse_argument_defaults(&pg_function, printed)?;
@@ -607,17 +608,19 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
             let recorded = bound_dependencies
                 .remove(&function.oid())
                 .unwrap_or_default();
-            let metadata = match function.bound_definition() {
-                Some(definition) => metadata.with_bound_functions(
-                    bound_calls(definition, &functions_by_name, &search_path).map(|pinned| {
-                        let mut reached = recorded;
-                        for oid in pinned {
-                            if !reached.contains(&oid) {
-                                reached.push(oid);
+            let metadata = match function.bound_body() {
+                Some(body) => metadata.with_bound_functions(
+                    bound_calls(body, &functions_by_name)
+                        .map(|pinned| {
+                            let mut reached = recorded;
+                            for oid in pinned {
+                                if !reached.contains(&oid) {
+                                    reached.push(oid);
+                                }
                             }
-                        }
-                        reached
-                    }),
+                            reached
+                        })
+                        .map_err(|error| error.to_string()),
                 ),
                 None => metadata,
             };
@@ -810,7 +813,10 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
         }
 
         for row in rules {
-            generic_builder = generic_builder.add_rule(Arc::new(PgRuleEntry::new(row)?), ());
+            generic_builder = generic_builder.add_rule(
+                Arc::new(PgRuleEntry::new(row, header.temporary_schema.as_deref())?),
+                (),
+            );
         }
 
         for mut row in triggers {

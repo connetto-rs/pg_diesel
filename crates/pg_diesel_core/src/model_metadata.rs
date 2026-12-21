@@ -2,7 +2,8 @@
 
 pub(crate) mod catalog_identity;
 mod printed_identifier;
-pub(crate) use printed_identifier::printed_identifier;
+mod source_qualifier;
+pub(crate) use source_qualifier::visible_sources;
 mod stored_expression;
 mod stored_operations;
 pub(crate) use stored_expression::{StoredExpressionRows, StoredExpressions};
@@ -36,6 +37,7 @@ pub use role_metadata::RoleMetadata;
 mod pg_function;
 pub use pg_function::PgFunction;
 pub(crate) use pg_function::RETURNED_COLUMN_MODE;
+pub(crate) use pg_function::{BoundBody, BoundBodyError};
 mod pg_operator_entry;
 pub use pg_operator_entry::PgOperatorEntry;
 mod pg_foreign_key;

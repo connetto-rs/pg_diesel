@@ -1,15 +1,15 @@
 //! The relation kind a `pg_views` or `pg_matviews` row becomes.
 
-use core::ops::ControlFlow;
 use std::sync::Arc;
 
 use sql_traits::structs::ViewCheckOption;
 use sqlparser::{
-    ast::{Action, Ident, ObjectNamePart, Query, TableFactor, VisitMut, VisitorMut},
+    ast::{Action, Ident, Query},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
 
+use super::source_qualifier::qualify_sources;
 use crate::models::{PgMatview, PgView};
 
 /// A view with the [`Query`] its `pg_get_viewdef` text parses into.
@@ -64,83 +64,6 @@ pub struct ViewFacts {
     pub temporary_schema: Option<Arc<str>>,
 }
 
-/// Names each relation a definition reads with its schema, spelt as every
-/// other read of the catalog spells it.
-///
-/// `pg_get_viewdef` writes the schema of a relation unless the relation is
-/// visible on the path and no `WITH` in scope binds its name, so a bare name
-/// a `WITH` in scope binds is that `WITH` and every other bare name is the
-/// visible relation of that name.
-struct SourceQualifier<'facts> {
-    /// The visible relations, as `(name, schema)` pairs.
-    sources: &'facts [(String, Ident)],
-    /// The name the server printed for the session's temporary schema.
-    temporary_schema: Option<&'facts str>,
-    /// The names each enclosing `WITH` binds, innermost last.
-    common_tables: Vec<Vec<String>>,
-}
-
-impl VisitorMut for SourceQualifier<'_> {
-    type Break = core::convert::Infallible;
-
-    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        self.common_tables
-            .push(query.with.as_ref().map_or_else(Vec::new, |with| {
-                with.cte_tables
-                    .iter()
-                    .map(|table| table.alias.name.value.clone())
-                    .collect()
-            }));
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
-        self.common_tables.pop();
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_table_factor(
-        &mut self,
-        table_factor: &mut TableFactor,
-    ) -> ControlFlow<Self::Break> {
-        let TableFactor::Table {
-            name, args: None, ..
-        } = table_factor
-        else {
-            return ControlFlow::Continue(());
-        };
-        let relation = match name.0.as_mut_slice() {
-            [ObjectNamePart::Identifier(relation)] => relation,
-            [
-                ObjectNamePart::Identifier(schema),
-                ObjectNamePart::Identifier(_),
-            ] => {
-                if self.temporary_schema == Some(schema.value.as_str()) {
-                    "pg_temp".clone_into(&mut schema.value);
-                }
-                return ControlFlow::Continue(());
-            }
-            _ => return ControlFlow::Continue(()),
-        };
-        if self
-            .common_tables
-            .iter()
-            .flatten()
-            .any(|common_table| *common_table == relation.value)
-        {
-            return ControlFlow::Continue(());
-        }
-        if let Some((_, schema)) = self
-            .sources
-            .iter()
-            .find(|(source, _)| *source == relation.value)
-        {
-            name.0.insert(0, ObjectNamePart::Identifier(schema.clone()));
-        }
-        ControlFlow::Continue(())
-    }
-}
-
 /// What stopped a catalog row from becoming a [`PgViewDefinition`].
 #[derive(Debug, thiserror::Error)]
 pub enum ViewDefinitionError {
@@ -166,7 +89,7 @@ pub enum ViewDefinitionError {
 }
 
 /// Reads the single query a view definition consists of, naming the schema
-/// of each relation it reads as [`SourceQualifier`] does with `facts`.
+/// of each relation it reads as [`qualify_sources`] does with `facts`.
 fn parse_definition(
     schema: &str,
     name: &str,
@@ -181,13 +104,11 @@ fn parse_definition(
             name: name.to_owned(),
             source,
         })?;
-    if !facts.unqualified_sources.is_empty() || facts.temporary_schema.is_some() {
-        let ControlFlow::Continue(()) = query.visit(&mut SourceQualifier {
-            sources: &facts.unqualified_sources,
-            temporary_schema: facts.temporary_schema.as_deref(),
-            common_tables: Vec::new(),
-        });
-    }
+    qualify_sources(
+        &mut *query,
+        &facts.unqualified_sources,
+        facts.temporary_schema.as_deref(),
+    );
     Ok(query)
 }
 

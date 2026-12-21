@@ -3,8 +3,8 @@
 use diesel::{PgConnection, Queryable, QueryableByName, Selectable};
 
 mod cached_queries;
-pub use cached_queries::ProcAclEntry;
 pub(crate) use cached_queries::aggregate_kind;
+pub use cached_queries::{BoundDefinitionRow, ProcAclEntry};
 
 /// Represents the `pg_proc` system catalog table in `PostgreSQL`.
 /// This table stores information about functions and procedures.
@@ -101,7 +101,8 @@ impl PgProc {
 
     /// Loads the definition `pg_get_functiondef` prints for every function
     /// among `functions`, every function when `None`, whose body
-    /// `PostgreSQL` bound at creation, beside its OID.
+    /// `PostgreSQL` bound at creation, beside its OID and the relations it
+    /// names that the session's path makes visible.
     ///
     /// # Errors
     ///
@@ -109,7 +110,7 @@ impl PgProc {
     pub fn load_bound_definitions(
         conn: &mut PgConnection,
         functions: Option<&[u32]>,
-    ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
+    ) -> Result<Vec<BoundDefinitionRow>, diesel::result::Error> {
         cached_queries::load_bound_definitions(conn, functions)
     }
 

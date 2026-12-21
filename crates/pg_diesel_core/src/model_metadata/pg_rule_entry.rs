@@ -6,10 +6,14 @@
 //! into the `CreateRule` the trait answers from. The statement renders
 //! identifiers in canonical form, so an `ALSO` action comes back as a bare
 //! `DO`, which reports `is_instead` as `false`, as `ALSO` asks.
+//!
+//! The rows are read under an empty `search_path`, so a definition names the
+//! schema of every relation it reads or writes but the temporary ones, which
+//! the rule's `pg_depend` rows place.
 
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
-    sql_types::Text,
+    sql_types::{Array, Text},
 };
 use sqlparser::{
     ast::{CreateRule, CreateRuleAction, CreateRuleDoKind, CreateRuleEvent, Expr, Statement},
@@ -17,9 +21,12 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::cached_sql::{cached_sql, namespace_name};
+use crate::cached_sql::{cached_sql, namespace_name, visible_source_names, visible_source_schemas};
 use crate::{
-    model_metadata::TargetRelation,
+    model_metadata::{
+        TargetRelation,
+        source_qualifier::{qualify_sources, visible_sources},
+    },
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_rewrite::pg_rewrite},
     shared::schema::pg_catalog::pg_class,
 };
@@ -41,6 +48,20 @@ pub struct RuleRow {
     relkind: String,
     /// The rule's definition, rendered by `pg_get_ruledef`.
     definition: String,
+    /// The relations the definition names that the path it was printed
+    /// under makes visible.
+    source_names: Vec<String>,
+    /// The schema of each relation in `source_names`, as `quote_ident`
+    /// prints it.
+    source_schemas: Vec<String>,
+}
+
+/// The `pg_depend` rows of the `pg_rewrite` row.
+macro_rules! rule_dependencies {
+    () => {
+        "dependency.classid = 'pg_catalog.pg_rewrite'::regclass \
+         AND dependency.objid = pg_rewrite.oid"
+    };
 }
 
 /// What stopped a rule definition from parsing back into a `CreateRule`.
@@ -147,6 +168,8 @@ impl PgRuleEntry {
                 schema(),
                 pg_class::relkind,
                 cached_sql::<Text>("pg_get_ruledef(pg_rewrite.oid)"),
+                cached_sql::<Array<Text>>(visible_source_names!(rule_dependencies!())),
+                cached_sql::<Array<Text>>(visible_source_schemas!(rule_dependencies!())),
             ));
         match table_oids {
             Some(oids) => query
@@ -156,14 +179,16 @@ impl PgRuleEntry {
         }
     }
 
-    /// Reads one rule row into an entry, parsing the definition it carries.
+    /// Reads one rule row into an entry, parsing the definition it carries,
+    /// printed by a session whose temporary schema servers before
+    /// `PostgreSQL` 15 print as `temporary_schema`.
     ///
     /// # Errors
     ///
     /// Returns [`RuleDefinitionError::Unparsable`] when `sqlparser` cannot
     /// read the definition, and [`RuleDefinitionError::UnexpectedShape`]
     /// when it is not one `CREATE RULE` statement.
-    pub fn new(row: RuleRow) -> Result<Self, RuleDefinitionError> {
+    pub fn new(row: RuleRow, temporary_schema: Option<&str>) -> Result<Self, RuleDefinitionError> {
         let mut statements =
             Parser::parse_sql(&PostgreSqlDialect {}, &row.definition).map_err(|source| {
                 RuleDefinitionError::Unparsable {
@@ -171,10 +196,12 @@ impl PgRuleEntry {
                     source,
                 }
             })?;
-        let rule = match statements.pop() {
+        let mut rule = match statements.pop() {
             Some(Statement::CreateRule(rule)) if statements.is_empty() => rule,
             _ => return Err(RuleDefinitionError::UnexpectedShape { name: row.rulename }),
         };
+        let sources = visible_sources(row.source_names, &row.source_schemas);
+        qualify_sources(&mut rule, &sources, temporary_schema);
         Ok(Self {
             oid: row.oid,
             name: row.rulename,
@@ -196,18 +223,21 @@ mod tests {
             nspname: "app".to_string(),
             relkind: "v".to_string(),
             definition: definition.to_string(),
+            source_names: Vec::new(),
+            source_schemas: Vec::new(),
         }
     }
 
     #[test]
     fn a_definition_the_parser_refuses_is_reported_with_the_complaint() {
-        let error = PgRuleEntry::new(row("not a statement")).expect_err("the text does not parse");
+        let error =
+            PgRuleEntry::new(row("not a statement"), None).expect_err("the text does not parse");
         assert!(matches!(error, RuleDefinitionError::Unparsable { .. }));
     }
 
     #[test]
     fn a_statement_that_is_no_rule_is_reported_as_the_wrong_shape() {
-        let error = PgRuleEntry::new(row("SELECT 1")).expect_err("the statement is no rule");
+        let error = PgRuleEntry::new(row("SELECT 1"), None).expect_err("the statement is no rule");
         assert!(matches!(error, RuleDefinitionError::UnexpectedShape { .. }));
     }
 
@@ -219,7 +249,7 @@ mod tests {
             relname: "Notes".to_string(),
             ..row("CREATE RULE keep AS ON DELETE TO app.\"Notes\" DO INSTEAD NOTHING")
         };
-        let entry = PgRuleEntry::new(row).expect("the definition parses back");
+        let entry = PgRuleEntry::new(row, None).expect("the definition parses back");
         let target = RuleLike::target_relation_name(&entry);
         assert_eq!((target.schema(), target.name()), (Some("app"), "Notes"),);
         assert!(target.name_is_quoted() && target.schema_is_quoted());

@@ -8,8 +8,22 @@ use diesel::{
 
 use sql_traits::structs::AggregateKind;
 
-use crate::cached_sql::cached_sql;
+use crate::cached_sql::{cached_sql, visible_source_names, visible_source_schemas};
 use crate::models::PgProc;
+
+/// A function's OID, the definition `pg_get_functiondef` prints for its body
+/// `PostgreSQL` bound at creation, the relations the definition names that
+/// the path it was printed under makes visible, and the schema of each as
+/// `quote_ident` prints it.
+pub type BoundDefinitionRow = (u32, String, Vec<String>, Vec<String>);
+
+/// The `pg_depend` rows of the `pg_proc` row.
+macro_rules! function_dependencies {
+    () => {
+        "dependency.classid = 'pg_catalog.pg_proc'::regclass \
+         AND dependency.objid = pg_proc.oid"
+    };
+}
 
 /// One row of a function's `pg_proc.proacl` as `aclexplode` reads it, or a
 /// row without grantee for an ACL that grants nothing.
@@ -78,14 +92,15 @@ pub(super) fn load_execute_grants(
 
 /// Loads the definition `pg_get_functiondef` prints for every function among
 /// `functions`, or every function when `None`, whose body `PostgreSQL` bound
-/// at creation, beside the function's OID.
+/// at creation, beside the function's OID and the relations it names that
+/// the session's path makes visible.
 ///
 /// The bound body is stored as a node tree in `prosqlbody`, which only the
 /// server can print back as SQL.
 pub(super) fn load_bound_definitions(
     conn: &mut PgConnection,
     functions: Option<&[u32]>,
-) -> Result<Vec<(u32, String)>, diesel::result::Error> {
+) -> Result<Vec<BoundDefinitionRow>, diesel::result::Error> {
     use crate::schema::pg_catalog::pg_proc::pg_proc;
     let mut query = pg_proc::table
         .filter(pg_proc::prokind.ne("p"))
@@ -93,6 +108,8 @@ pub(super) fn load_bound_definitions(
         .select((
             pg_proc::oid,
             cached_sql::<Text>("pg_get_functiondef(pg_proc.oid)"),
+            cached_sql::<Array<Text>>(visible_source_names!(function_dependencies!())),
+            cached_sql::<Array<Text>>(visible_source_schemas!(function_dependencies!())),
         ))
         .into_boxed();
     if let Some(functions) = functions {
