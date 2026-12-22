@@ -4,8 +4,10 @@
 
 use core::num::NonZeroUsize;
 use core::time::Duration;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 
 use diesel::connection::SimpleConnection;
 use diesel::pg::data_types::{PgLsn, PgTimestamp};
@@ -97,6 +99,11 @@ const POSTGRES_17_IMAGE: &str =
 /// The variable naming the pool directory of the killed holder.
 const KILLED_HOLDER_DIR: &str = "PG_DIESEL_TESTDB_KILLED_HOLDER_DIR";
 
+const SHORT_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Bounds the wait for a cluster to stop, so a missing stop fails the test.
+const STOP_BOUND: Duration = Duration::from_mins(2);
+
 /// A pool of `size` clusters of its own for the test `name`.
 fn own_pool(name: &str, size: usize) -> Pool {
     Pool::new(
@@ -109,6 +116,60 @@ fn own_pool(name: &str, size: usize) -> Pool {
 /// The directory of the pool of the test `name`.
 fn pool_dir(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+/// Waits until the cluster of slot `index` of the pool in `dir` has stopped,
+/// which its container's exit or its server log reports.
+fn wait_until_stopped(dir: &Path, index: usize) {
+    let mut command = match ClusterSource::from_env() {
+        ClusterSource::Native { .. } => {
+            let log = std::fs::read_dir(dir)
+                .expect("the pool directory")
+                .map(|entry| entry.expect("a pool root entry").path())
+                .map(|root| root.join(format!("slot-{index}")).join("postgres.log"))
+                .find(|log| log.exists())
+                .expect("the server log");
+            let mut command = Command::new("tail");
+            command.args(["--follow", "--lines=+1"]).arg(log);
+            command
+        }
+        ClusterSource::Image { .. } => {
+            let containers = Command::new("docker")
+                .args(["ps", "--all", "--filter"])
+                .arg(format!("name=_{index}$"))
+                .args(["--format", "{{.ID}} {{.Label \"pg_diesel.testdb\"}}"])
+                .output()
+                .expect("docker ps");
+            let containers = String::from_utf8(containers.stdout).expect("the containers");
+            let container = containers
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .find(|(_, root)| Path::new(root).starts_with(dir))
+                .expect("the slot's container")
+                .0;
+            let mut command = Command::new("docker");
+            command.args(["wait", container]);
+            command
+        }
+    };
+    let mut events = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the stop events");
+    let lines = BufReader::new(events.stdout.take().expect("the piped events")).lines();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let reports_stop = |line: String| {
+            line.parse::<i32>().is_ok() || line.contains("database system is shut down")
+        };
+        if lines.map_while(Result::ok).any(reports_stop) {
+            let _ = sender.send(());
+        }
+    });
+    let stopped = receiver.recv_timeout(STOP_BOUND);
+    let _ = events.kill();
+    let _ = events.wait();
+    stopped.expect("the cluster stops within the bound");
 }
 
 /// How many relations named `name` the database behind `connection` holds.
@@ -277,6 +338,69 @@ fn the_next_holder_drops_a_killed_holders_leftovers() {
     let pool = own_pool(name, 1);
     assert_pristine(&pool.lease().expect("the next lease"));
     pool.stop_idle().expect("the clusters stop");
+}
+
+#[test]
+fn clusters_stop_once_no_client_connected_for_the_idle_timeout() {
+    let name = "clusters_stop_once_no_client_connected_for_the_idle_timeout";
+    let pool = own_pool(name, 2).with_idle_timeout(SHORT_IDLE_TIMEOUT);
+    let leases = [(); 2].map(|()| pool.lease().expect("a lease"));
+    let urls = leases.each_ref().map(|lease| lease.url("postgres"));
+    drop(leases);
+    for (index, url) in urls.iter().enumerate() {
+        wait_until_stopped(&pool_dir(name), index);
+        assert!(
+            PgConnection::establish(url).is_err(),
+            "the cluster at {url} still runs"
+        );
+    }
+    drop(pool.lease().expect("a lease on a stopped cluster"));
+    pool.stop_idle().expect("the clusters stop");
+}
+
+#[test]
+fn a_connected_client_keeps_its_cluster_up() {
+    let pool = own_pool("a_connected_client_keeps_its_cluster_up", 1)
+        .with_idle_timeout(SHORT_IDLE_TIMEOUT);
+    let lease = pool.lease().expect("a lease");
+    let mut client = lease.admin().expect("a client");
+    // Asserts that nothing happens while the timeout passes, so the wait is time itself.
+    std::thread::sleep(SHORT_IDLE_TIMEOUT * 5);
+    assert_eq!(setting(&mut client, "wal_level"), "logical");
+    drop(client);
+    drop(lease);
+    pool.stop_idle().expect("the clusters stop");
+}
+
+/// The holder the test below kills, running only when that test sets
+/// [`KILLED_HOLDER_DIR`].
+#[test]
+#[ignore = "run as a child process by the_cluster_of_a_killed_holder_stops"]
+fn killed_idle_holder() {
+    let Some(dir) = std::env::var_os(KILLED_HOLDER_DIR) else {
+        return;
+    };
+    let pool = Pool::new(
+        ClusterSource::from_env(),
+        PathBuf::from(dir),
+        NonZeroUsize::MIN,
+    )
+    .with_idle_timeout(SHORT_IDLE_TIMEOUT);
+    let _lease = pool.lease().expect("a lease");
+    std::process::abort();
+}
+
+#[test]
+fn the_cluster_of_a_killed_holder_stops() {
+    let name = "the_cluster_of_a_killed_holder_stops";
+    let status = Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["killed_idle_holder", "--exact", "--ignored", "--nocapture"])
+        .env(KILLED_HOLDER_DIR, pool_dir(name))
+        .status()
+        .expect("the killed holder runs");
+    assert!(!status.success(), "the holder was not killed: {status}");
+    wait_until_stopped(&pool_dir(name), 0);
+    own_pool(name, 1).stop_idle().expect("the clusters stop");
 }
 
 #[test]

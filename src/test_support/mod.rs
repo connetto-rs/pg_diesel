@@ -42,6 +42,9 @@ pub const CLUSTERS_VARIABLE: &str = "PG_DIESEL_TESTDB_CLUSTERS";
 /// How long [`Pool::lease`] waits for a cluster unless told otherwise.
 const DEFAULT_LEASE_TIMEOUT: Duration = Duration::from_mins(10);
 
+/// How long a cluster stays up without a client unless told otherwise.
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
+
 /// How long [`Lease::promoted_clone`] waits for the copy to finish promoting.
 const PROMOTION_WAIT_SECONDS: i32 = 120;
 
@@ -57,7 +60,8 @@ extern "SQL" {
 pub enum ClusterSource {
     /// Clusters made by `initdb` and run by `pg_ctl` from this bin directory.
     Native {
-        /// The directory holding `initdb`, `pg_ctl` and `postgres`.
+        /// The directory holding `initdb`, `pg_ctl`, `postgres`,
+        /// `pg_basebackup` and `psql`.
         bin: PathBuf,
     },
     /// Containers of this image, run through the `docker` command.
@@ -112,6 +116,8 @@ pub struct Pool {
     size: NonZeroUsize,
     /// How long a lease waits for a free cluster.
     lease_timeout: Duration,
+    /// How long a cluster stays up without a client.
+    idle_timeout: Duration,
 }
 
 impl Pool {
@@ -126,6 +132,7 @@ impl Pool {
             root: root.into(),
             size,
             lease_timeout: DEFAULT_LEASE_TIMEOUT,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
     }
 
@@ -171,6 +178,18 @@ impl Pool {
         self
     }
 
+    /// Sets how long a cluster runs without a client before it stops itself,
+    /// 15 minutes by default and rounded up to whole seconds. It stops one to
+    /// two such periods after its last client disconnected, even under a
+    /// lease or after the leasing process was killed, and the next lease
+    /// starts it again. A running cluster keeps the period it started with,
+    /// and a container the one it was created with.
+    #[must_use]
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
     /// Takes a cluster no other lease holds, starting it when it is down and
     /// dropping whatever an earlier holder left on it.
     ///
@@ -187,9 +206,13 @@ impl Pool {
         })?;
         let (index, lock) = self.lock_slot()?;
         self.discard_clone(index)?;
-        let port = cluster::start(&self.source, &self.root, index)?;
-        let endpoint = Endpoint { port };
-        let mut admin = endpoint.connect(ADMIN_DATABASE)?;
+        let (endpoint, mut admin) = if let Ok(connected) = self.connect_running(index) {
+            connected
+        } else {
+            // The idle cluster may be stopping itself. The second start reports what else fails.
+            let _ = cluster::stop(&self.source, &self.root, index);
+            self.connect_running(index)?
+        };
         let found = ServerVersion::load(&mut admin)?.major();
         if found != MAJOR {
             return Err(TestDbError::UnsupportedMajor { found });
@@ -204,6 +227,20 @@ impl Pool {
             closed: false,
             _lock: lock,
         })
+    }
+
+    /// Starts the cluster of slot `index` unless it runs and connects to it,
+    /// failing when it is stopping itself. The connection holds the lock that
+    /// keeps the cluster from judging itself idle meanwhile.
+    fn connect_running(&self, index: usize) -> Result<(Endpoint, PgConnection), TestDbError> {
+        let port = cluster::start(&self.source, &self.root, index, self.idle_timeout)?;
+        let endpoint = Endpoint { port };
+        let mut admin = endpoint.connect(ADMIN_DATABASE)?;
+        admin.batch_execute(&format!(
+            "SELECT pg_advisory_lock_shared({})",
+            cluster::RUNNING_LOCK
+        ))?;
+        Ok((endpoint, admin))
     }
 
     /// The file marking slot `index` as holding a promoted clone, which
@@ -442,6 +479,7 @@ impl Lease {
             index,
             self.index,
             self.endpoint.port,
+            pool.idle_timeout,
         )?;
         let endpoint = Endpoint { port };
         endpoint.promote()?;
@@ -706,10 +744,11 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BIN_VARIABLE, CLUSTERS_VARIABLE, ClusterSource, DEFAULT_IMAGE, DIR_VARIABLE,
-        IMAGE_VARIABLE, Pool, TestDbError,
+        ADMIN_DATABASE, BIN_VARIABLE, CLUSTERS_VARIABLE, ClusterSource, DEFAULT_IMAGE,
+        DIR_VARIABLE, IMAGE_VARIABLE, Pool, TestDbError, cluster,
     };
     use core::num::NonZeroUsize;
+    use diesel::connection::SimpleConnection;
     use std::ffi::OsString;
     use std::path::Path;
 
@@ -766,6 +805,45 @@ mod tests {
             }
         );
         assert_eq!(pool.root.parent(), Some(Path::new("/target")));
+    }
+
+    #[test]
+    fn a_lease_restarts_a_cluster_that_stops_as_it_connects() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let pool = Pool::new(ClusterSource::from_env(), dir.path(), NonZeroUsize::MIN);
+        let lease = pool.lease().expect("the first lease");
+        let stopped = lease.endpoint;
+        lease.close().expect("the release");
+        let mut watcher = stopped.connect(ADMIN_DATABASE).expect("the watcher");
+        watcher
+            .batch_execute(&format!(
+                "SET statement_timeout = '2min'; SELECT pg_advisory_lock({})",
+                cluster::RUNNING_LOCK
+            ))
+            .expect("the watcher's lock");
+        // PostgreSQL reports no event when a session starts waiting for a lock.
+        let stopping = std::thread::spawn(move || {
+            watcher.batch_execute(
+                "DO $$ BEGIN
+                   WHILE NOT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted) LOOP
+                     PERFORM pg_sleep(0.01);
+                   END LOOP;
+                 END $$;
+                 COPY (SELECT) TO PROGRAM 'kill -INT $(head -n 1 postmaster.pid)';
+                 SELECT pg_sleep(60);",
+            )
+        });
+        let lease = pool.lease().expect("a lease on the restarted cluster");
+        stopping
+            .join()
+            .expect("the watcher's thread")
+            .expect_err("the shutdown ends the watcher's session");
+        assert!(
+            stopped.connect(ADMIN_DATABASE).is_err(),
+            "the first cluster still runs"
+        );
+        lease.close().expect("the release");
+        cluster::discard(&pool.source, &pool.root, 0).expect("the cluster is discarded");
     }
 
     #[test]

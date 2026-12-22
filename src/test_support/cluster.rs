@@ -22,6 +22,30 @@ const INITDB_OPTIONS: [&str; 3] = [
     "--locale=C.UTF-8",
 ];
 
+/// Stops a server no client connected to for a whole period, run by `sh`.
+const STOP_WHEN_IDLE: &str = include_str!("stop_when_idle.sh");
+
+/// Runs the start command after the first six arguments, then leaves
+/// [`STOP_WHEN_IDLE`] in the background watching the server it started.
+const START_WATCHED: &str = r#"
+script=$1 period=$2 lock=$3 psql=$4 port=$5 pid_file=$6
+shift 6
+"$@" || exit
+sh -c "$script" sh "$period" "$(head -n 1 "$pid_file")" "$psql" "$port" "$lock" &
+"#;
+
+/// As [`START_WATCHED`] inside a container, whose server is process 1 once
+/// the image's entrypoint has started it.
+const CONTAINER_START_WATCHED: &str = r#"
+sh -c "$1" sh "$2" 1 psql 5432 "$3" &
+shift 3
+exec docker-entrypoint.sh "$@"
+"#;
+
+/// The advisory lock in `postgres` that [`STOP_WHEN_IDLE`] holds exclusively
+/// while it stops a server and a connecting lease holds shared.
+pub(super) const RUNNING_LOCK: i64 = 0x7067_6469_6573_656c;
+
 /// How long a starting cluster may take to accept connections.
 const READY_TIMEOUT: Duration = Duration::from_mins(2);
 
@@ -44,14 +68,32 @@ recovery_target_action = 'pause'
 restore_command = 'false'
 ";
 
-/// Starts the cluster of slot `index` unless it runs, returning its port.
-pub(super) fn start(source: &ClusterSource, root: &Path, index: usize) -> Result<u16, TestDbError> {
+/// Starts the cluster of slot `index` unless it runs, returning its port. A
+/// started cluster stops itself once idle for `idle_timeout`.
+pub(super) fn start(
+    source: &ClusterSource,
+    root: &Path,
+    index: usize,
+    idle_timeout: Duration,
+) -> Result<u16, TestDbError> {
     match source {
-        ClusterSource::Native { bin } => start_native(bin, &root.join(format!("slot-{index}"))),
+        ClusterSource::Native { bin } => {
+            start_native(bin, &root.join(format!("slot-{index}")), idle_timeout)
+        }
         ClusterSource::Image { reference } => {
-            start_container(reference, root, &container_name(root, index))
+            start_container(reference, root, &container_name(root, index), idle_timeout)
         }
     }
+}
+
+/// The period [`STOP_WHEN_IDLE`] sleeps, in whole seconds and never zero.
+fn idle_seconds(idle_timeout: Duration) -> String {
+    let rounded_up = u64::from(idle_timeout.subsec_nanos() > 0);
+    idle_timeout
+        .as_secs()
+        .saturating_add(rounded_up)
+        .max(1)
+        .to_string()
 }
 
 /// Stops the cluster of slot `index` when it runs.
@@ -118,6 +160,7 @@ pub(super) fn start_clone(
     index: usize,
     primary_index: usize,
     primary_port: u16,
+    idle_timeout: Duration,
 ) -> Result<u16, TestDbError> {
     match source {
         ClusterSource::Native { bin } => {
@@ -149,7 +192,7 @@ pub(super) fn start_clone(
                 path: signal,
                 source,
             })?;
-            start_native(bin, &slot)
+            start_native(bin, &slot, idle_timeout)
         }
         ClusterSource::Image { reference } => {
             let name = container_name(root, index);
@@ -169,13 +212,13 @@ pub(super) fn start_clone(
                     "sh",
                     RECOVERY_SETTINGS,
                 ]))?;
-            start_container(reference, root, &name)
+            start_container(reference, root, &name, idle_timeout)
         }
     }
 }
 
 /// Starts the native cluster in `slot`, made by `initdb` on first use.
-fn start_native(bin: &Path, slot: &Path) -> Result<u16, TestDbError> {
+fn start_native(bin: &Path, slot: &Path, idle_timeout: Duration) -> Result<u16, TestDbError> {
     let data = slot.join("data");
     if let Some(port) = running_port(bin, &data)? {
         return Ok(port);
@@ -205,9 +248,14 @@ fn start_native(bin: &Path, slot: &Path) -> Result<u16, TestDbError> {
     let mut attempt = 1;
     loop {
         let port = free_port()?;
-        let started = run(detached(&mut Command::new(bin.join("pg_ctl")))
-            .arg("start")
-            .arg("-D")
+        let started = run(detached(&mut Command::new("sh"))
+            .args(["-c", START_WATCHED, "sh", STOP_WHEN_IDLE])
+            .args([idle_seconds(idle_timeout), RUNNING_LOCK.to_string()])
+            .arg(bin.join("psql"))
+            .arg(port.to_string())
+            .arg(data.join("postmaster.pid"))
+            .arg(bin.join("pg_ctl"))
+            .args(["start", "-s", "-D"])
             .arg(&data)
             .arg("-l")
             .arg(slot.join("postgres.log"))
@@ -223,12 +271,15 @@ fn start_native(bin: &Path, slot: &Path) -> Result<u16, TestDbError> {
     }
 }
 
-/// Makes `command` pass on no descriptor but the standard three, since the
-/// postmaster it starts outlives this process and would hold its pipes open.
+/// Makes `command` pass on no descriptor but the standard three and lead a
+/// process group of its own, since the postmaster and watcher it starts
+/// outlive this process, would hold its pipes open and must survive a signal
+/// to its group.
 fn detached(command: &mut Command) -> &mut Command {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        command.process_group(0);
         // SAFETY: the hook only marks descriptors close-on-exec, which is
         // async-signal-safe and touches no state the parent shares.
         unsafe { command.pre_exec(close_on_exec_beyond_standard) };
@@ -329,7 +380,12 @@ fn container_name(root: &Path, index: usize) -> String {
 }
 
 /// Starts the container `name` of `image` unless it runs, returning its port.
-fn start_container(image: &str, root: &Path, name: &str) -> Result<u16, TestDbError> {
+fn start_container(
+    image: &str,
+    root: &Path,
+    name: &str,
+    idle_timeout: Duration,
+) -> Result<u16, TestDbError> {
     match inspect(name, "{{.State.Running}}") {
         Ok(running) if running == "true" => {}
         Ok(_) => {
@@ -345,7 +401,10 @@ fn start_container(image: &str, root: &Path, name: &str) -> Result<u16, TestDbEr
                 .arg(format!("{name}:{CONTAINER_VOLUME}"))
                 .args(["--env", "POSTGRES_HOST_AUTH_METHOD=trust", "--env"])
                 .arg(format!("POSTGRES_INITDB_ARGS={}", INITDB_OPTIONS.join(" ")))
-                .args(["--publish", "127.0.0.1::5432", image]);
+                .args(["--publish", "127.0.0.1::5432", "--entrypoint", "sh", image])
+                .args(["-c", CONTAINER_START_WATCHED, "sh", STOP_WHEN_IDLE])
+                .args([idle_seconds(idle_timeout), RUNNING_LOCK.to_string()])
+                .arg("postgres");
             for setting in SETTINGS {
                 command.args(["-c", setting]);
             }
@@ -437,10 +496,18 @@ fn run(command: &mut Command) -> Result<String, TestDbError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        ClusterSource, TestDbError, close_on_exec_beyond_standard, discard, running_port,
-        start_clone,
+        ClusterSource, TestDbError, close_on_exec_beyond_standard, discard, idle_seconds,
+        running_port, start_clone,
     };
+    use core::time::Duration;
     use std::path::Path;
+
+    #[test]
+    fn an_idle_timeout_rounds_up_to_whole_seconds_and_never_to_none() {
+        let seconds =
+            [0, 1, 1_000, 1_001].map(|millis| idle_seconds(Duration::from_millis(millis)));
+        assert_eq!(seconds, ["1", "1", "1", "2"]);
+    }
 
     /// A bin directory under `dir` whose `pg_ctl` is `program`, which a link
     /// provides since a freshly written script can fail to execute while
@@ -537,7 +604,7 @@ mod tests {
     fn a_backup_without_server_settings_is_reported() {
         let dir = tempfile::tempdir().expect("a directory");
         let source = native_backing_up_nothing(dir.path());
-        let started = start_clone(&source, dir.path(), 0, 1, 1);
+        let started = start_clone(&source, dir.path(), 0, 1, 1, Duration::MAX);
         assert!(
             matches!(
                 &started,
@@ -555,7 +622,7 @@ mod tests {
         let data = dir.path().join("slot-0").join("data");
         std::fs::create_dir_all(data.join("recovery.signal")).expect("a directory as signal");
         std::fs::write(data.join("postgresql.auto.conf"), "").expect("the server settings");
-        let started = start_clone(&source, dir.path(), 0, 1, 1);
+        let started = start_clone(&source, dir.path(), 0, 1, 1, Duration::MAX);
         assert!(
             matches!(
                 &started,
