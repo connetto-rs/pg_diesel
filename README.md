@@ -65,7 +65,7 @@ fn main() {}
 pg_diesel = { version = "*", default-features = false, features = ["serde", "postgres-16", "postgres-17"] }
 ```
 
-`test-support` adds `pg_diesel::test_support`, a pool of `PostgreSQL` 18 clusters that tests lease one at a time, natively when `PG_DIESEL_TESTDB_BIN` names a bin directory and in containers of the image under `testdb/` otherwise.
+`test-support` adds `pg_diesel::test_support`, a pool of `PostgreSQL` 18 clusters that tests lease one at a time, natively when `PG_DIESEL_TESTDB_BIN` names a bin directory and in containers of the image under `testdb/` otherwise. A cluster stops itself once no client connected to it for 15 minutes, or for the period `Pool::with_idle_timeout` sets.
 
 ## Known limitations
 
