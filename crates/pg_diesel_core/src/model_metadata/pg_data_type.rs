@@ -17,6 +17,7 @@ use sql_traits::{
 use crate::{
     PgDieselDatabase,
     database::{CatalogCache, CompositeAttribute},
+    model_metadata::{PgDomainEntry, catalog_identity::CatalogIdentity},
     models::PgType,
 };
 
@@ -29,6 +30,8 @@ pub struct PgDataType {
     element: Option<Box<PgDataType>>,
     /// The final non-domain base of the type, when the type is a domain.
     base_type: Option<Box<PgDataType>>,
+    /// The stored identity of the domain, when the type is one.
+    domain: Option<Arc<CatalogIdentity>>,
     /// The array dimensions the column declares.
     dimensions: Option<NonZeroU32>,
     /// The modifier the catalog records, the element's for an array, or
@@ -107,6 +110,10 @@ impl PgDataType {
                     .map_or_else(|| pg_type.typname.clone(), ToOwned::to_owned),
                 element: None,
                 base_type: Some(Box::new(base_type)),
+                domain: Some(Arc::new(CatalogIdentity {
+                    schema: cache.namespace(pg_type.typnamespace)?.into(),
+                    name: pg_type.typname.clone(),
+                })),
                 dimensions: None,
                 typmod: Some(type_modifier(typmod)),
                 max_character_length: None,
@@ -138,6 +145,7 @@ impl PgDataType {
                 dimensions,
                 typmod: Some(type_modifier(typmod)),
                 base_type: None,
+                domain: None,
                 max_character_length: None,
                 max_bit_length: None,
                 numeric_precision: None,
@@ -160,6 +168,7 @@ impl PgDataType {
             name,
             element: None,
             base_type: None,
+            domain: None,
             dimensions: None,
             typmod: None,
             max_character_length: None,
@@ -301,6 +310,7 @@ fn scalar(
         name,
         element: None,
         base_type: None,
+        domain: None,
         dimensions: None,
         typmod: Some(type_modifier(typmod)),
         max_character_length,
@@ -566,6 +576,14 @@ impl DataTypeLike for PgDataType {
         }))
     }
 
+    fn domain<'db>(&'db self, database: &'db Self::DB) -> Option<&'db PgDomainEntry> {
+        let identity = self.domain.as_deref()?;
+        database
+            .ingestion()
+            .as_deref()?
+            .domain(&identity.schema, &identity.name)
+    }
+
     fn base_type<'db>(&'db self, _database: &'db Self::DB) -> Option<&'db Self> {
         self.base_type.as_deref()
     }
@@ -763,6 +781,7 @@ mod tests {
             name: "integer".to_string(),
             element: None,
             base_type: None,
+            domain: None,
             dimensions: None,
             typmod: Some(TypeModifier::Unmodified),
             max_character_length: None,

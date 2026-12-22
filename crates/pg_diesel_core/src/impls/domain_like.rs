@@ -23,9 +23,7 @@ impl DomainLike for PgDomainEntry {
         &'db self,
         database: &'db Self::DB,
     ) -> Result<Option<sql_traits::structs::ExpressionBindings<'db, Self::DB>>, LookupError> {
-        database
-            .domain_metadata(self)
-            .ok_or_else(|| ObjectKind::Domain.not_in_database(self.name()))?;
+        metadata(self, database)?;
         let Some(catalog) = database.ingestion() else {
             return Ok(None);
         };
@@ -116,9 +114,7 @@ impl DomainLike for PgDomainEntry {
     ) -> Result<impl Iterator<Item = &'db <Self::DB as DatabaseLike>::Function> + 'db, LookupError>
     {
         let call = call.into();
-        let metadata = database
-            .domain_metadata(self)
-            .ok_or_else(|| ObjectKind::Domain.not_in_database(PgDomainEntry::name(self)))?;
+        let metadata = metadata(self, database)?;
         PgDomainEntry::default_expression(self)
             .and_then(|default| metadata.default_calls().reached_by(default, call))
             .or_else(|| {
@@ -162,12 +158,19 @@ impl DomainConstraintLike for PgDomainConstraint<'_> {
     }
 }
 
-/// Returns what `database` records about `domain`.
+/// Returns what `database` records about `domain`, listed or named by a type
+/// alone.
 fn metadata<'db>(
     domain: &PgDomainEntry,
     database: &'db PgDieselDatabase,
 ) -> Result<&'db DomainMetadata, LookupError> {
     database
         .domain_metadata(domain)
+        .or_else(|| {
+            database
+                .ingestion()
+                .as_deref()?
+                .unlisted_domain_metadata(domain)
+        })
         .ok_or_else(|| ObjectKind::Domain.not_in_database(domain.name()))
 }

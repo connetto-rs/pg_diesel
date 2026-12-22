@@ -8,7 +8,7 @@ use diesel::{
     sql_types::{Array, Bool, Nullable, Oid, Text},
 };
 
-use crate::cached_sql::{cached_sql, namespace_name};
+use crate::cached_sql::cached_sql;
 use crate::models::{PgOperator, PgProc};
 
 /// The operators sql-traits reaches through syntax naming none, such as
@@ -220,32 +220,22 @@ fn body_operator_names(body: &str) -> impl Iterator<Item = &str> {
 type Seed = (Option<String>, Option<u32>, Option<u32>);
 
 /// Returns the node trees of every stored expression of `relations` and of
-/// the domains of `schemas`, beside the function each trigger of
-/// `relations` executes and the operators each exclusion constraint names.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one branch per catalog storing an expression or a trigger"
-)]
+/// every domain, beside the function each trigger of `relations` executes and
+/// the operators each exclusion constraint names.
 fn seeds(
     connection: &mut PgConnection,
     relations: &[u32],
-    schemas: &[String],
 ) -> Result<Vec<Seed>, diesel::result::Error> {
     use crate::{
         schema::pg_catalog::{
-            pg_attrdef::pg_attrdef, pg_namespace::pg_namespace, pg_policy::pg_policy,
-            pg_rewrite::pg_rewrite, pg_trigger::pg_trigger, pg_type::pg_type,
+            pg_attrdef::pg_attrdef, pg_policy::pg_policy, pg_rewrite::pg_rewrite,
+            pg_trigger::pg_trigger, pg_type::pg_type,
         },
         shared::schema::pg_catalog::{pg_constraint, pg_index},
     };
     use diesel::CombineDsl;
 
     let no_oid = || None::<u32>.into_sql::<Nullable<Oid>>();
-    let schema_oids = || {
-        pg_namespace::table
-            .filter(cached_sql::<Text>(namespace_name!("pg_namespace")).eq_any(schemas))
-            .select(pg_namespace::oid)
-    };
     pg_attrdef::table
         .filter(pg_attrdef::adrelid.eq_any(relations))
         .select((
@@ -259,9 +249,7 @@ fn seeds(
                 .filter(
                     pg_constraint::conrelid
                         .eq_any(relations)
-                        .or(pg_constraint::contypid
-                            .ne(0)
-                            .and(pg_constraint::connamespace.eq_any(schema_oids()))),
+                        .or(pg_constraint::contypid.ne(0)),
                 )
                 .select((
                     cached_sql::<Nullable<Text>>("pg_constraint.conbin::text"),
@@ -283,7 +271,6 @@ fn seeds(
             pg_type::table
                 .filter(pg_type::typdefaultbin.is_not_null())
                 .filter(pg_type::typtype.eq("d"))
-                .filter(pg_type::typnamespace.eq_any(schema_oids()))
                 .select((
                     cached_sql::<Nullable<Text>>("pg_type.typdefaultbin::text"),
                     no_oid(),
@@ -403,9 +390,9 @@ fn read_operators(
 
 impl CatalogReach {
     /// Reads every function and operator the stored expressions and
-    /// triggers of `relations` and of the domains of `schemas` reach, with
-    /// every `SECURITY DEFINER` function, every cast function and what those
-    /// reach.
+    /// triggers of `relations` and the expressions of every domain reach,
+    /// with every `SECURITY DEFINER` function, every cast function and what
+    /// those reach.
     ///
     /// A call reached brings every function or operator sharing its name,
     /// so overload resolution among the loaded ones answers as it would
@@ -417,10 +404,9 @@ impl CatalogReach {
     pub(crate) fn load(
         connection: &mut PgConnection,
         relations: &[u32],
-        schemas: &[String],
     ) -> Result<Self, diesel::result::Error> {
         let mut frontier = Frontier::default();
-        for (tree, function, operator) in seeds(connection, relations, schemas)? {
+        for (tree, function, operator) in seeds(connection, relations)? {
             if let Some(tree) = tree {
                 frontier.tree(&tree);
             }
