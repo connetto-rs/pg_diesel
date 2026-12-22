@@ -29,7 +29,9 @@ use pg_diesel::sqlparser::{
 use pg_diesel::{
     PgDieselDatabase,
     database::{CATALOG_ROWS_FORMAT_VERSION, PgDatabaseBuildError, PgDieselDatabaseBuilder},
-    model_metadata::{PgCheckConstraint, PgDataType, PgFunction, PgTable, TriggerDefinitionError},
+    model_metadata::{
+        PgCheckConstraint, PgDataType, PgDomainEntry, PgFunction, PgTable, TriggerDefinitionError,
+    },
     models::PgRole,
     sql_traits::{
         errors::{LookupError, ObjectKind},
@@ -1160,6 +1162,151 @@ async fn object_comments() {
         type_and_domain_comments(&database, major);
         sequence_and_index_comments(&database, major);
     }
+}
+
+/// The schema and name of each domain a value of `data_type` is checked by,
+/// outermost first.
+fn domain_chain(database: &PgDieselDatabase, data_type: &PgDataType) -> Vec<String> {
+    std::iter::successors(data_type.domain(database), |domain| {
+        DomainLike::data_type(*domain, database).domain(database)
+    })
+    .map(|domain| format!("{}.{}", domain.schema(), domain.name()))
+    .collect()
+}
+
+/// A domain type answers its domain wherever it is declared, a schema the
+/// read leaves out included, and every other type answers none.
+#[tokio::test]
+async fn domain_types_answer_their_domain() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "domain_types_answer_their_domain";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            r#"
+        CREATE SCHEMA app;
+        CREATE SCHEMA "Shared";
+        CREATE FUNCTION "Shared".ok(x TEXT) RETURNS BOOLEAN
+            LANGUAGE sql IMMUTABLE AS 'SELECT x <> ''''';
+        CREATE DOMAIN "Shared"."Tag" AS TEXT CONSTRAINT tag_ok CHECK ("Shared".ok(VALUE));
+        COMMENT ON DOMAIN "Shared"."Tag" IS 'a tag';
+        COMMENT ON CONSTRAINT tag_ok ON DOMAIN "Shared"."Tag" IS 'not empty';
+        CREATE DOMAIN "Shared".doc_tag AS INTEGER;
+        CREATE DOMAIN app.doc_tag AS "Shared"."Tag" CHECK (VALUE <> 'none');
+        CREATE TYPE "Shared".unread AS (label TEXT);
+        CREATE DOMAIN "Shared".unread_domain AS "Shared".unread;
+        CREATE TABLE app.docs (
+            id TEXT PRIMARY KEY,
+            tag app.doc_tag,
+            shared "Shared"."Tag",
+            number "Shared".doc_tag,
+            tags app.doc_tag[]
+        );
+        CREATE FUNCTION app.docs_tagged(wanted app.doc_tag) RETURNS SETOF TEXT
+            LANGUAGE sql STABLE SECURITY DEFINER
+            AS 'SELECT id FROM app.docs WHERE id = wanted';
+        "#,
+        )
+        .expect("the domain fixture applies");
+
+        for selected in [false, true] {
+            let mut builder = PgDieselDatabaseBuilder::default()
+                .connection(&mut conn)
+                .catalog(database_name)
+                .schema("app");
+            if selected {
+                builder = builder.tables([("app", "docs")]);
+            }
+            let database: PgDieselDatabase = builder.try_into().expect("the database builds");
+
+            assert_eq!(
+                database
+                    .domains()
+                    .map(|domain| format!("{}.{}", domain.schema(), domain.name()))
+                    .collect::<Vec<_>>(),
+                ["app.doc_tag"],
+                "only the read schemas list their domains"
+            );
+
+            let docs = table(&database, "docs");
+            let chains: Vec<(&str, Vec<String>)> = docs
+                .columns(&database)
+                .expect("in database")
+                .map(|column| {
+                    (
+                        column.column_name(),
+                        domain_chain(&database, column.data_type(&database)),
+                    )
+                })
+                .collect();
+            let nested = || vec!["app.doc_tag".to_owned(), "Shared.Tag".to_owned()];
+            assert_eq!(
+                chains,
+                [
+                    ("id", vec![]),
+                    ("tag", nested()),
+                    ("shared", vec!["Shared.Tag".to_owned()]),
+                    ("number", vec!["Shared.doc_tag".to_owned()]),
+                    ("tags", vec![]),
+                ],
+                "PostgreSQL {major}, selected tables {selected}"
+            );
+            let column = |name: &str| {
+                docs.columns(&database)
+                    .expect("in database")
+                    .find(|column| column.column_name() == name)
+                    .expect("the column is recorded")
+                    .data_type(&database)
+            };
+            let element = column("tags").array_element(&database).expect("an array");
+            assert_eq!(domain_chain(&database, element), nested());
+
+            let parameter = function(&database, "app", "docs_tagged", &["app.doc_tag"])
+                .argument_types(&database)
+                .next()
+                .expect("one parameter");
+            let listed = parameter.domain(&database).expect("a domain");
+            assert!(
+                std::ptr::eq(listed, database.domains().next().expect("one domain")),
+                "the domain answered is the one the database lists"
+            );
+
+            unlisted_domain_expressions(
+                &database,
+                column("shared").domain(&database).expect("a domain"),
+            );
+        }
+    }
+}
+
+/// Checks that the check of `domain`, whose schema was not read, resolves its
+/// call and keeps its comments as that of a listed domain does.
+fn unlisted_domain_expressions(database: &PgDieselDatabase, domain: &PgDomainEntry) {
+    let check = DomainLike::check_expressions(domain)
+        .next()
+        .expect("one check");
+    assert_eq!(
+        reached(domain.functions_reached_by(first_call(check, "ok"), database)),
+        ["Shared.ok"]
+    );
+    assert!(
+        domain
+            .expression_bindings(database)
+            .expect("in database")
+            .is_some()
+    );
+    assert_eq!(domain.domain_doc(database), Ok(Some("a tag")));
+    assert_eq!(
+        domain
+            .constraints(database)
+            .expect("in database")
+            .map(|constraint| constraint.constraint_doc(database).expect("in database"))
+            .collect::<Vec<_>>(),
+        [Some("not empty")]
+    );
 }
 
 /// Checks the comments of the types and the domain the `object_comments`

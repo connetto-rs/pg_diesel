@@ -6,10 +6,10 @@ use sql_traits::structs::{GenericDB, SchemaProfile, generic_db::OwnedObject};
 
 use crate::dialect::PostgresDialect;
 use crate::model_metadata::{
-    OnMaterializedView, PgCastEntry, PgCheckConstraint, PgColumn, PgColumnGrant, PgDataType,
-    PgDomainEntry, PgExtensionEntry, PgForeignKey, PgFunction, PgIndexEntry, PgOperatorEntry,
-    PgPolicy, PgRoleMembership, PgRuleEntry, PgSchema, PgSequenceEntry, PgTable, PgTableGrant,
-    PgUserDefinedType, PgViewDefinition, TableMetadata, TriggerMetadata,
+    DomainMetadata, OnMaterializedView, PgCastEntry, PgCheckConstraint, PgColumn, PgColumnGrant,
+    PgDataType, PgDomainEntry, PgExtensionEntry, PgForeignKey, PgFunction, PgIndexEntry,
+    PgOperatorEntry, PgPolicy, PgRoleMembership, PgRuleEntry, PgSchema, PgSequenceEntry, PgTable,
+    PgTableGrant, PgUserDefinedType, PgViewDefinition, TableMetadata, TriggerMetadata,
 };
 use crate::models::PgRole;
 mod key_column_usage_metadata;
@@ -48,6 +48,8 @@ pub struct PgCatalogMetadata {
     casts: Box<[PgCastEntry]>,
     /// The conversion facts loaded from `pg_type`.
     types: type_facts::PgTypeCatalog,
+    /// Every domain a type may name, sorted by schema and name.
+    domains: Box<[CatalogDomain]>,
     /// The node trees and identities captured for stored expressions.
     pub(crate) stored: crate::model_metadata::StoredExpressions,
     /// The catalog rows the read built its data types from, which types
@@ -56,6 +58,46 @@ pub struct PgCatalogMetadata {
     /// The version of the server the catalog was read from, `None` for a
     /// catalog read from none.
     server: Option<ServerVersion>,
+}
+
+/// A domain of the catalog, of any schema.
+#[derive(Debug)]
+struct CatalogDomain {
+    /// The domain, the one the database lists when its schema was read.
+    entry: Arc<PgDomainEntry>,
+    /// What the catalog records about a domain the database does not list,
+    /// as its schema was not read.
+    unlisted: Option<DomainMetadata>,
+}
+
+impl PgCatalogMetadata {
+    /// Returns the domain stored under `schema` and `name`.
+    pub(crate) fn domain(&self, schema: &str, name: &str) -> Option<&PgDomainEntry> {
+        self.catalog_domain(schema, name)
+            .map(|domain| domain.entry.as_ref())
+    }
+
+    /// Returns what the catalog records about `domain`, or `None` for a
+    /// domain the database lists or a copy of one.
+    pub(crate) fn unlisted_domain_metadata(
+        &self,
+        domain: &PgDomainEntry,
+    ) -> Option<&DomainMetadata> {
+        self.catalog_domain(domain.schema(), domain.name())
+            .filter(|held| std::ptr::eq(held.entry.as_ref(), domain))?
+            .unlisted
+            .as_ref()
+    }
+
+    /// Finds the domain stored under `schema` and `name`.
+    fn catalog_domain(&self, schema: &str, name: &str) -> Option<&CatalogDomain> {
+        self.domains
+            .binary_search_by(|domain| {
+                (domain.entry.schema(), domain.entry.name()).cmp(&(schema, name))
+            })
+            .ok()
+            .map(|index| &self.domains[index])
+    }
 }
 
 /// The kinds of schema object a database read through `pg_catalog` holds.

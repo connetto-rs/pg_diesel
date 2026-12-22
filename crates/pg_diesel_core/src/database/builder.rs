@@ -276,8 +276,8 @@ impl<'conn, C> PgDieselDatabaseBuilder<'conn, C> {
     /// An empty selection loads no tables, and missing names are ignored.
     /// Each call replaces the selection, while omitting this method loads all tables.
     /// Non-table objects retain their existing loading scope, except functions and operators.
-    /// A selection loads the functions and operators that the selected tables, the views and
-    /// the domains of the selected schemas reach, every `SECURITY DEFINER` and cast function,
+    /// A selection loads the functions and operators that the selected tables, the views of
+    /// the selected schemas and every domain reach, every `SECURITY DEFINER` and cast function,
     /// what those reach, and every overload of a function or operator they call.
     /// Listings of every function or operator therefore cover those alone.
     /// Navigation to excluded relations behaves as it does for an unloaded schema.
@@ -414,7 +414,7 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
                 .relation_oids()
                 .chain(view_facts.iter().map(|row| row.0))
                 .collect();
-            Some(CatalogReach::load(connection, &relations, &schemas)?)
+            Some(CatalogReach::load(connection, &relations)?)
         } else {
             None
         };
@@ -526,7 +526,7 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             })?,
             triggers: TriggerMetadata::load_filtered(&schemas, table_oids.as_deref(), connection)?,
             extensions: PgExtensionEntry::load_all(connection)?,
-            domains: DomainRows::fetch(&schemas, connection)?,
+            domains: DomainRows::fetch(connection)?,
             user_defined_types: PgUserDefinedType::fetch_rows(&schemas, connection)?,
             memberships: crate::models::pg_role::cached_queries::memberships(connection)?,
             membership_grants: self

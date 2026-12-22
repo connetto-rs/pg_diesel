@@ -1303,7 +1303,7 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
     }
 
     /// Records the facts of a data type, recursing into array elements and
-    /// domain base types.
+    /// domain base types, with the domains it is defined over.
     fn data_type(&mut self, subject: &str, data_type: &DB::DataType) {
         let database = self.database;
         self.text(
@@ -1383,6 +1383,18 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                     .collect::<Vec<_>>())
             ),
         );
+        let domains: Vec<String> = std::iter::successors(data_type.domain(database), |&domain| {
+            domain.data_type(database).domain(database)
+        })
+        .map(|domain| {
+            format!(
+                "{}.{}",
+                self.scope.schema(domain.stored_schema()),
+                domain.stored_name()
+            )
+        })
+        .collect();
+        self.text(format!("{subject} / domains"), format!("{domains:?}"));
         if let Some(element) = data_type.array_element(database) {
             self.data_type(&format!("{subject} / element"), element);
         }

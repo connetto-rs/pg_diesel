@@ -73,3 +73,43 @@ pub struct PgType {
     /// The default text representation of the type.
     pub typdefault: Option<String>,
 }
+
+#[cfg(test)]
+impl PgType {
+    /// Returns a base type row named `name` under `oid`, for tests to adjust.
+    pub(crate) fn fixture(oid: u32, name: &str) -> Self {
+        Self {
+            oid,
+            typname: name.to_string(),
+            typnamespace: 1,
+            typowner: 1,
+            typlen: 4,
+            typbyval: true,
+            typtype: "b".to_string(),
+            typcategory: "N".to_string(),
+            typispreferred: false,
+            typisdefined: true,
+            typdelim: ",".to_string(),
+            typrelid: 0,
+            typelem: 0,
+            typarray: 0,
+            typinput: 0,
+            typoutput: 0,
+            typreceive: 0,
+            typsend: 0,
+            typmodin: 0,
+            typmodout: 0,
+            typanalyze: 0,
+            typsubscript: 0,
+            typalign: "i".to_string(),
+            typstorage: "p".to_string(),
+            typnotnull: false,
+            typbasetype: 0,
+            typtypmod: -1,
+            typndims: 0,
+            typcollation: 0,
+            typdefaultbin: None,
+            typdefault: None,
+        }
+    }
+}

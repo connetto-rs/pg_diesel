@@ -449,42 +449,6 @@ impl PgProcMetadata {
 mod tests {
     use super::*;
 
-    fn dummy_pg_type(oid: u32, name: &str) -> PgType {
-        PgType {
-            oid,
-            typname: name.to_string(),
-            typnamespace: 1,
-            typowner: 1,
-            typlen: 4,
-            typbyval: true,
-            typtype: "b".to_string(),
-            typcategory: "N".to_string(),
-            typispreferred: false,
-            typisdefined: true,
-            typdelim: ",".to_string(),
-            typrelid: 0,
-            typelem: 0,
-            typarray: 0,
-            typinput: 0,
-            typoutput: 0,
-            typreceive: 0,
-            typsend: 0,
-            typmodin: 0,
-            typmodout: 0,
-            typanalyze: 0,
-            typsubscript: 0,
-            typalign: "i".to_string(),
-            typstorage: "p".to_string(),
-            typnotnull: false,
-            typbasetype: 0,
-            typtypmod: -1,
-            typndims: 0,
-            typcollation: 0,
-            typdefaultbin: None,
-            typdefault: None,
-        }
-    }
-
     fn dummy_pg_proc() -> PgProc {
         PgProc::fixture(1)
     }
@@ -665,8 +629,8 @@ mod tests {
     #[test]
     fn test_return_type_name() {
         let cache = CatalogCache::default();
-        let record = dummy_pg_type(2249, "record");
-        let int4 = dummy_pg_type(23, "int4");
+        let record = PgType::fixture(2249, "record");
+        let int4 = PgType::fixture(23, "int4");
 
         let mut output_arguments = dummy_pg_proc();
         output_arguments.prorettype = 2249;
@@ -697,11 +661,11 @@ mod tests {
     // is left out like a type the cache does not hold at all.
     #[test]
     fn an_undescribable_argument_type_is_left_out() {
-        let mut labelless = dummy_pg_type(40_000, "mood");
+        let mut labelless = PgType::fixture(40_000, "mood");
         labelless.typtype = "e".to_string();
         let cache = CatalogCache::default()
             .with_type(labelless)
-            .with_type(dummy_pg_type(23, "int4"));
+            .with_type(PgType::fixture(23, "int4"));
         let mut pg_proc = dummy_pg_proc();
         pg_proc.proargtypes = vec![40_000, 23];
 
@@ -718,9 +682,9 @@ mod tests {
     #[test]
     fn test_single_output_argument_type() {
         let (text, int4, uuid) = (
-            dummy_pg_type(1, "text"),
-            dummy_pg_type(2, "int4"),
-            dummy_pg_type(3, "uuid"),
+            PgType::fixture(1, "text"),
+            PgType::fixture(2, "int4"),
+            PgType::fixture(3, "uuid"),
         );
 
         let cache = CatalogCache::default();

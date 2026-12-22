@@ -147,15 +147,20 @@ impl PgDomainEntry {
         &self.checks
     }
 
-    /// Builds every domain `rows` holds, reading base types from `cache`.
+    /// Builds the domains `rows` holds, reading base types from `cache`.
+    ///
+    /// A domain outside `schemas` whose base type the read left out is
+    /// skipped, since no type can be built over it either.
     ///
     /// # Errors
     ///
-    /// Returns [`DomainDefinitionError`] if a domain's base type cannot be
-    /// read from the cache or one of its expressions does not parse.
+    /// Returns [`DomainDefinitionError`] if the base type of a domain of
+    /// `schemas` cannot be read from the cache or an expression of any domain
+    /// does not parse.
     pub(crate) fn from_rows(
         rows: DomainRows,
         cache: &CatalogCache,
+        schemas: &[String],
     ) -> Result<Vec<Self>, DomainDefinitionError> {
         let mut checks: HashMap<u32, Vec<(u32, String, String)>> = HashMap::new();
         for (domain, oid, name, printed) in rows.checks {
@@ -163,54 +168,63 @@ impl PgDomainEntry {
         }
         rows.domains
             .into_iter()
-            .map(|(oid, name, schema, base, typmod, ndims, default)| {
-                let base_type =
-                    cache
-                        .pg_type(base)
-                        .ok_or_else(|| DomainDefinitionError::BaseTypeMissing {
-                            name: name.clone(),
-                            schema: schema.clone(),
-                        })?;
-                let data_type =
-                    PgDataType::from_type(base_type, typmod, cache, ndims).ok_or_else(|| {
-                        DomainDefinitionError::BaseTypeUnreadable {
-                            name: name.clone(),
-                            schema: schema.clone(),
-                        }
-                    })?;
-                let parse = |printed: String| {
-                    parse_printed_expression(&printed).map_err(|source| {
-                        DomainDefinitionError::UnparsableExpression {
-                            name: name.clone(),
-                            schema: schema.clone(),
-                            expression: printed,
-                            source,
-                        }
-                    })
+            .filter_map(|(oid, name, schema, base, typmod, ndims, default)| {
+                let Some(base_type) = cache.pg_type(base) else {
+                    return Some(Err(DomainDefinitionError::BaseTypeMissing { name, schema }));
                 };
-                let default_expression = default.map(parse).transpose()?;
-                let checks = checks
-                    .remove(&oid)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(oid, name, printed)| {
-                        Ok::<_, DomainDefinitionError>(PgDomainCheck {
-                            oid,
-                            name,
-                            expression: parse(printed)?,
-                        })
-                    })
-                    .collect::<Result<_, _>>()?;
-                Ok(Self {
-                    oid,
-                    name,
-                    schema,
+                let Some(data_type) = PgDataType::from_type(base_type, typmod, cache, ndims) else {
+                    return schemas.contains(&schema).then_some(Err(
+                        DomainDefinitionError::BaseTypeUnreadable { name, schema },
+                    ));
+                };
+                let checks = checks.remove(&oid).unwrap_or_default();
+                Some(Self::from_row(
+                    (oid, name, schema),
                     data_type,
-                    default_expression,
+                    default,
                     checks,
-                })
+                ))
             })
             .collect()
+    }
+
+    /// Builds the domain of the given OID, name and schema over `data_type`,
+    /// parsing its printed default and checks.
+    fn from_row(
+        (oid, name, schema): (u32, String, String),
+        data_type: PgDataType,
+        default: Option<String>,
+        checks: Vec<(u32, String, String)>,
+    ) -> Result<Self, DomainDefinitionError> {
+        let parse = |printed: String| {
+            parse_printed_expression(&printed).map_err(|source| {
+                DomainDefinitionError::UnparsableExpression {
+                    name: name.clone(),
+                    schema: schema.clone(),
+                    expression: printed,
+                    source,
+                }
+            })
+        };
+        let default_expression = default.map(parse).transpose()?;
+        let checks = checks
+            .into_iter()
+            .map(|(oid, name, printed)| {
+                Ok::<_, DomainDefinitionError>(PgDomainCheck {
+                    oid,
+                    name,
+                    expression: parse(printed)?,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            oid,
+            name,
+            schema,
+            data_type,
+            default_expression,
+            checks,
+        })
     }
 }
 
@@ -218,8 +232,7 @@ impl PgDomainEntry {
 /// type modifier, array dimensions and the default `pg_get_expr` prints.
 type DomainRow = (u32, String, String, u32, i32, i32, Option<String>);
 
-/// The catalog rows the domains of a set of schemas are built from, as the
-/// server returned them.
+/// The catalog rows the domains are built from, as the server returned them.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct DomainRows {
@@ -231,26 +244,21 @@ pub(crate) struct DomainRows {
 }
 
 impl DomainRows {
-    /// Reads every domain of the schemas `schemas` names, with the default
-    /// and checks `pg_get_expr` prints under the reading session's search
-    /// path.
+    /// Reads every domain of every schema, since a type of a read schema may
+    /// name any, with the default and checks `pg_get_expr` prints under the
+    /// reading session's search path.
     ///
     /// # Errors
     ///
     /// Returns a `diesel::result::Error` if a query fails.
-    pub(crate) fn fetch(
-        schemas: &[String],
-        conn: &mut PgConnection,
-    ) -> Result<Self, diesel::result::Error> {
-        let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
+    pub(crate) fn fetch(conn: &mut PgConnection) -> Result<Self, diesel::result::Error> {
         let domains = pg_type::table
             .inner_join(pg_namespace::table.on(pg_type::typnamespace.eq(pg_namespace::oid)))
             .filter(pg_type::typtype.eq("d"))
-            .filter(schema().eq_any(schemas))
             .select((
                 pg_type::oid,
                 pg_type::typname,
-                schema(),
+                cached_sql::<Text>(namespace_name!("pg_namespace")),
                 pg_type::typbasetype,
                 pg_type::typtypmod,
                 pg_type::typndims,
@@ -269,5 +277,53 @@ impl DomainRows {
             ))
             .load::<(u32, u32, String, String)>(conn)?;
         Ok(Self { domains, checks })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PgType;
+
+    /// The rows of a domain `shared.tag` over the type stored under OID 25,
+    /// with the check `check` prints.
+    fn tag_rows(check: &str) -> DomainRows {
+        DomainRows {
+            domains: vec![(1, "tag".to_owned(), "shared".to_owned(), 25, -1, 0, None)],
+            checks: vec![(1, 2, "tag_check".to_owned(), check.to_owned())],
+        }
+    }
+
+    #[test]
+    fn an_unparsable_check_outside_the_read_schemas_names_its_domain() {
+        let cache = CatalogCache::default().with_type(PgType::fixture(25, "text"));
+        let error = PgDomainEntry::from_rows(tag_rows("(VALUE <>"), &cache, &["app".to_owned()])
+            .expect_err("the check does not parse");
+        assert!(
+            matches!(
+                &error,
+                DomainDefinitionError::UnparsableExpression { name, schema, expression, .. }
+                    if name == "tag" && schema == "shared" && expression == "(VALUE <>"
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_domain_over_a_type_the_catalog_lacks_is_refused() {
+        let error = PgDomainEntry::from_rows(
+            tag_rows("(VALUE <> 'none')"),
+            &CatalogCache::default(),
+            &["app".to_owned()],
+        )
+        .expect_err("the base type is missing");
+        assert!(
+            matches!(
+                &error,
+                DomainDefinitionError::BaseTypeMissing { name, schema }
+                    if name == "tag" && schema == "shared"
+            ),
+            "unexpected error: {error:?}"
+        );
     }
 }

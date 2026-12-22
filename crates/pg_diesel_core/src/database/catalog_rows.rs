@@ -22,8 +22,8 @@ use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
     PgDieselDatabase,
     database::{
-        AclColumnGrant, AclSchemaGrant, AclTableGrant, CatalogCache, FIRST_NORMAL_OBJECT_ID,
-        PgCatalogMetadata, PgDatabaseBuildError, ServerVersion,
+        AclColumnGrant, AclSchemaGrant, AclTableGrant, CatalogCache, CatalogDomain,
+        FIRST_NORMAL_OBJECT_ID, PgCatalogMetadata, PgDatabaseBuildError, ServerVersion,
         catalog_cache::CatalogCacheRows,
         type_facts::{PgTypeCatalog, TypeFactsRows},
     },
@@ -46,7 +46,7 @@ use crate::{
 
 /// The version of the shape of [`PgCatalogRows`], which a row set carries in
 /// its header and assembly requires to match.
-pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 6;
+pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 7;
 
 /// Where a row set was read from and in which shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,7 +269,7 @@ pub struct PgCatalogRows {
     pub(super) triggers: Vec<TriggerRow>,
     /// Every extension.
     pub(super) extensions: Vec<PgExtensionEntry>,
-    /// The domains of the schemas read.
+    /// The domains of every schema.
     pub(super) domains: DomainRows,
     /// The user-defined types of the schemas read.
     pub(super) user_defined_types: Vec<UserDefinedTypeRow>,
@@ -829,7 +829,8 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
             generic_builder = generic_builder.add_extension(Arc::new(extension), ());
         }
 
-        for domain in PgDomainEntry::from_rows(domains, &cache)? {
+        let mut catalog_domains = Vec::new();
+        for domain in PgDomainEntry::from_rows(domains, &cache, &selection.schemas)? {
             let metadata = DomainMetadata::new(
                 expression_calls(
                     domain.default_expression(),
@@ -852,8 +853,23 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                     .map(|check| constraint_descriptions.remove(&check.oid()))
                     .collect(),
             );
-            generic_builder = generic_builder.add_domain(Arc::new(domain), metadata);
+            let listed = selection
+                .schemas
+                .iter()
+                .any(|schema| schema == domain.schema());
+            let entry = Arc::new(domain);
+            let unlisted = if listed {
+                generic_builder = generic_builder.add_domain(Arc::clone(&entry), metadata);
+                None
+            } else {
+                Some(metadata)
+            };
+            catalog_domains.push(CatalogDomain { entry, unlisted });
         }
+        catalog_domains.sort_unstable_by(|left, right| {
+            (left.entry.schema(), left.entry.name())
+                .cmp(&(right.entry.schema(), right.entry.name()))
+        });
 
         for user_defined_type in PgUserDefinedType::from_rows(user_defined_types, &cache)? {
             let description = type_descriptions.remove(&user_defined_type.oid());
@@ -1001,6 +1017,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 operators: operators.into(),
                 casts: casts.into(),
                 types,
+                domains: catalog_domains.into(),
                 stored: crate::model_metadata::StoredExpressions::from_rows(stored, &cache),
                 cache,
                 server: Some(version),
