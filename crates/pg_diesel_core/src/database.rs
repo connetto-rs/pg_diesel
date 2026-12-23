@@ -1,6 +1,6 @@
 //! The `DatabaseLike` catalog a `PostgreSQL` connection is read into.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use sql_traits::structs::{GenericDB, SchemaProfile, generic_db::OwnedObject};
 
@@ -48,6 +48,8 @@ pub use catalog_rows::{CATALOG_ROWS_FORMAT_VERSION, PgCatalogRows, PgCatalogRows
 /// Loaded operator, cast and type catalogs, including an explicitly loaded empty catalog.
 #[derive(Debug, Default)]
 pub struct PgCatalogMetadata {
+    /// Every function the database lists, by OID.
+    functions: Arc<HashMap<u32, Arc<PgFunction>>>,
     /// The operator signatures loaded from `pg_operator`.
     operators: Arc<Vec<PgOperatorEntry>>,
     /// The casts loaded from `pg_cast`.
@@ -77,6 +79,11 @@ struct CatalogDomain {
 }
 
 impl PgCatalogMetadata {
+    /// Returns the function `oid` identifies, the one the database lists.
+    pub(crate) fn function(&self, oid: u32) -> Option<&PgFunction> {
+        self.functions.get(&oid).map(Arc::as_ref)
+    }
+
     /// Returns the domain stored under `schema` and `name`.
     pub(crate) fn domain(&self, schema: &str, name: &str) -> Option<&PgDomainEntry> {
         self.catalog_domain(schema, name)

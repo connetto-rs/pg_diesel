@@ -13,7 +13,7 @@ use sqlparser_expr_eval::{
     OperatorCoercions, QuantifiedCoercions, QuantifiedElements,
 };
 
-use super::stored_expression::StoredExpressions;
+use super::{PgFunction, stored_expression::StoredExpressions};
 use crate::{PgDieselDatabase, node_tree::Node};
 
 /// One stored input conversion.
@@ -29,6 +29,17 @@ type Call<'database> = CallResolution<
 /// Reads an unsigned catalog field.
 fn number(node: &Node<'_>, field: &str) -> Option<u32> {
     node.field(field)?.atom()?.parse().ok()
+}
+
+/// Returns the function a stored call names by OID.
+fn called_function<'database>(
+    node: &Node<'_>,
+    database: &'database PgDieselDatabase,
+) -> Option<&'database PgFunction> {
+    database
+        .ingestion()
+        .as_deref()?
+        .function(number(node, "funcid")?)
 }
 
 /// Returns a node's result type and modifier.
@@ -100,9 +111,7 @@ fn bind_call<'database>(
     if written.args.len() != children.len() {
         return None;
     }
-    let function = database
-        .functions()
-        .find(|function| Some(function.oid()) == number(node, "funcid"))?;
+    let function = called_function(node, database)?;
     let named = children
         .iter()
         .any(|child| child.kind() == Some("NAMEDARGEXPR"));
@@ -185,9 +194,7 @@ fn function_conversion<'database>(
     database: &'database PgDieselDatabase,
     modifier: Option<i32>,
 ) -> Option<Conversion<'database>> {
-    let function = database
-        .functions()
-        .find(|function| Some(function.oid()) == number(node, "funcid"))?;
+    let function = called_function(node, database)?;
     let children = arguments(node);
     let arity = match function.model().proargtypes.len() {
         1 => sqlparser_expr_eval::CastFunctionArity::Value,

@@ -662,11 +662,17 @@ impl PgCatalogRows {
             }
             loaded.push((shared.share(pg_function.oid(), pg_function), metadata));
         }
-        let functions: Vec<Arc<PgFunction>> = loaded
+        let functions = shared.share(
+            (),
+            loaded
+                .iter()
+                .map(|(function, _)| (function.oid(), Arc::clone(function)))
+                .collect::<HashMap<u32, Arc<PgFunction>>>(),
+        );
+        let functions_by_name: FunctionsByName<PgFunction> = loaded
             .iter()
             .map(|(function, _)| Arc::clone(function))
             .collect();
-        let functions_by_name: FunctionsByName<PgFunction> = functions.iter().cloned().collect();
         for (function, metadata) in loaded {
             let recorded = bound_dependencies
                 .remove(&function.oid())
@@ -1119,6 +1125,7 @@ impl PgCatalogRows {
         Ok(generic_builder
             .with_search_path(owned_search_path)
             .into_database(Some(Arc::new(PgCatalogMetadata {
+                functions,
                 operators: shared.share((), operators),
                 casts: shared.share((), casts),
                 types,

@@ -105,6 +105,8 @@ impl TriggerLike for TriggerMetadata {
         self.deferral
     }
 
+    /// The function is searched among those sharing its name, which the
+    /// database indexes.
     fn function<'db>(
         &'db self,
         database: &'db Self::DB,
@@ -113,7 +115,7 @@ impl TriggerLike for TriggerMetadata {
         Self: 'db,
     {
         database
-            .functions()
+            .functions_named(&self.function_name)
             .find(|function| function.oid() == self.function_oid)
     }
 
@@ -130,12 +132,20 @@ impl TriggerLike for TriggerMetadata {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{dialect::PostgresDialect, model_metadata::TargetRelation};
+    use std::sync::Arc;
 
-    #[test]
-    fn a_trigger_the_database_does_not_hold_reports_it_missing() {
-        let trigger = TriggerMetadata {
+    use super::*;
+    use crate::{
+        database::{CatalogCache, PgProcMetadata},
+        dialect::PostgresDialect,
+        model_metadata::{PgFunction, TargetRelation},
+        models::PgProc,
+    };
+
+    /// Returns the trigger `audit` on `app.notes`, executing the function
+    /// `function_oid` identifies, named `func`.
+    fn audit(function_oid: u32) -> TriggerMetadata {
+        TriggerMetadata {
             oid: 1,
             name: "audit".to_string(),
             parent: None,
@@ -148,16 +158,38 @@ mod tests {
             orientation: Some(TriggerObjectKind::ForEach(
                 sqlparser::ast::TriggerObject::Row,
             )),
-            function_oid: 3,
-            function_name: "touch".to_string(),
+            function_oid,
+            function_name: "func".to_string(),
             condition: None,
             enablement: TriggerEnablement::Origin,
-        };
+        }
+    }
+
+    #[test]
+    fn a_trigger_the_database_does_not_hold_reports_it_missing() {
         let database: PgDieselDatabase =
             PgDieselDatabase::new("catalog".to_string(), PostgresDialect).into();
         assert_eq!(
-            trigger.trigger_doc(&database),
+            audit(3).trigger_doc(&database),
             Err(ObjectKind::Trigger.not_in_database("audit"))
         );
+    }
+
+    #[test]
+    fn a_trigger_resolves_its_function_among_those_sharing_the_name() {
+        let mut builder = PgDieselDatabase::new("catalog".to_string(), PostgresDialect);
+        for (oid, schema) in [(2, "app"), (3, "audit"), (4, "public")] {
+            let function = PgFunction::new(PgProc::fixture(oid), schema.to_string(), None);
+            let metadata = PgProcMetadata::new(function.model(), &CatalogCache::default(), None);
+            builder = builder.add_function(Arc::new(function), metadata);
+        }
+        let database: PgDieselDatabase = builder.into();
+        for oid in [2, 3, 4] {
+            assert_eq!(
+                audit(oid).function(&database).map(PgFunction::oid),
+                Some(oid)
+            );
+        }
+        assert!(audit(5).function(&database).is_none());
     }
 }
