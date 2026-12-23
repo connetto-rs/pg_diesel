@@ -163,8 +163,8 @@ impl IndexConstraint {
 }
 
 /// A `pg_index` row paired with the name and schema its `indexrelid` names,
-/// its access method, the columns of its `INCLUDE` list, its keys and the
-/// predicate of a partial index.
+/// the name of the relation it is on, its access method, the columns of its
+/// `INCLUDE` list, its keys and the predicate of a partial index.
 ///
 /// `On` marks the kind of relation `indrelid` names, [`OnTable`] or
 /// [`OnMaterializedView`](crate::model_metadata::OnMaterializedView), which
@@ -175,10 +175,12 @@ impl IndexConstraint {
 pub struct PgIndexEntry<On = OnTable> {
     /// The `pg_catalog.pg_index` row describing the index.
     model: PgIndex,
-    /// The schema the index lives in.
+    /// The schema the index and its relation live in.
     schema: String,
     /// The name of the index.
     name: String,
+    /// The name of the relation the index is on.
+    relation_name: String,
     /// The access method, `INCLUDE` list and null treatment of the index.
     shape: IndexShape,
     /// The primary key, unique or exclusion constraint the index enforces,
@@ -196,9 +198,9 @@ pub struct PgIndexEntry<On = OnTable> {
 }
 
 impl<On> PgIndexEntry<On> {
-    /// Reads the index `row` describes, which lives in `schema` on a relation
-    /// whose columns are `attributes`, naming the columns of its `INCLUDE`
-    /// list from them.
+    /// Reads the index `row` describes, which lives in `schema` on the
+    /// relation `relation_name` whose columns are `attributes`, naming the
+    /// columns of its `INCLUDE` list from them.
     ///
     /// # Errors
     ///
@@ -209,6 +211,7 @@ impl<On> PgIndexEntry<On> {
     pub(crate) fn from_catalog(
         row: IndexRow,
         schema: String,
+        relation_name: String,
         attributes: &[AttributeFacts],
         constraint: Option<IndexConstraint>,
     ) -> Result<Self, IndexDefinitionError> {
@@ -254,6 +257,7 @@ impl<On> PgIndexEntry<On> {
             index,
             schema,
             name,
+            relation_name,
             IndexShape::new(&access_method, include_column_names, !nulls_not_distinct),
             constraint,
             key,
@@ -261,13 +265,18 @@ impl<On> PgIndexEntry<On> {
         ))
     }
 
-    /// Pairs a `pg_index` row with the relation name its `indexrelid` names
-    /// and the keys `key` its printed definition holds.
+    /// Pairs a `pg_index` row with the names its `indexrelid` and `indrelid`
+    /// name and the keys `key` its printed definition holds.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one part of the index"
+    )]
     pub(crate) fn new(
         model: PgIndex,
         schema: String,
         name: String,
+        relation_name: String,
         shape: IndexShape,
         constraint: Option<IndexConstraint>,
         key: Vec<IndexColumn>,
@@ -293,6 +302,7 @@ impl<On> PgIndexEntry<On> {
             model,
             schema,
             name,
+            relation_name,
             shape,
             constraint,
             expression,
@@ -300,6 +310,13 @@ impl<On> PgIndexEntry<On> {
             predicate,
             relation: PhantomData,
         }
+    }
+
+    /// Returns the name of the relation the index is on, which lives in the
+    /// schema of the index.
+    #[must_use]
+    pub(crate) fn relation_name(&self) -> &str {
+        &self.relation_name
     }
 
     /// Returns the access method of the index.
@@ -440,6 +457,7 @@ mod tests {
             },
             "app".to_string(),
             "absent".to_string(),
+            "docs".to_string(),
             IndexShape::new("btree", Vec::new(), true),
             None,
             vec![IndexColumn {
@@ -545,6 +563,7 @@ mod tests {
                 },
                 "app".to_owned(),
                 "probe".to_owned(),
+                "docs".to_owned(),
                 IndexShape::new("btree", Vec::new(), true),
                 None,
                 printed_key(printed).expect("the print parses"),

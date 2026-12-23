@@ -20,11 +20,14 @@ use diesel::{
 };
 use pg_diesel::{
     PgDieselDatabase,
-    database::{PgCatalogRows, PgDieselDatabaseBuilder, PgSharedObjects},
+    database::{PgCatalogRows, PgDieselDatabaseBuilder, PgDieselProfile, PgSharedObjects},
     model_metadata::PgTable,
 };
 use plain_server::server;
-use sql_traits::traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike};
+use sql_traits::{
+    structs::{SchemaProfile, generic_db::OwnedObject},
+    traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike},
+};
 use sqlparser::ast::Expr;
 
 /// The catalog rows of the `app` schema.
@@ -288,4 +291,147 @@ async fn builtin_rows_are_fetched_again_only_after_a_change() {
         .expect("the built-in function changes");
     assert_eq!(read(&mut connection), fetching);
     assert_eq!(read(&mut connection), holding);
+}
+
+/// The kind and the name of an object beside the relation it answers.
+fn owner(
+    kind: &'static str,
+    name: &str,
+    object: OwnedObject<'_, PgDieselProfile>,
+) -> (&'static str, String, String) {
+    let (schema, relation) =
+        PgDieselProfile::owner(object).expect("the object belongs to a relation");
+    let schema = schema.expect("the relation lives in a schema");
+    (kind, name.to_owned(), format!("{schema}.{relation}"))
+}
+
+/// The relation each owned object of `database` answers, by the kind and the
+/// name of the object, in the order the database lists them.
+fn owners(database: &PgDieselDatabase) -> Vec<(&'static str, String, String)> {
+    let mut owners = Vec::new();
+    for table in database.tables() {
+        let metadata = database
+            .table_metadata(table)
+            .expect("the table carries metadata");
+        owners.extend(
+            metadata
+                .column_arcs()
+                .map(Arc::as_ref)
+                .map(|column| owner("column", column.column_name(), OwnedObject::Column(column))),
+        );
+        owners.extend(metadata.index_arcs().map(Arc::as_ref).map(|index| {
+            assert!(database.index_metadata(index).is_some());
+            owner("index", index.name(), OwnedObject::Index(index))
+        }));
+        owners.extend(metadata.unique_index_arcs().map(Arc::as_ref).map(|index| {
+            assert!(database.unique_index_metadata(index).is_some());
+            owner(
+                "unique index",
+                index.name(),
+                OwnedObject::UniqueIndex(index),
+            )
+        }));
+        owners.extend(
+            metadata
+                .exclusion_index_arcs()
+                .map(Arc::as_ref)
+                .map(|index| {
+                    assert!(database.exclusion_index_metadata(index).is_some());
+                    owner(
+                        "exclusion index",
+                        index.name(),
+                        OwnedObject::ExclusionIndex(index),
+                    )
+                }),
+        );
+        owners.extend(metadata.foreign_key_arcs().map(Arc::as_ref).map(|key| {
+            assert!(database.foreign_key_metadata(key).is_some());
+            owner(
+                "foreign key",
+                &key.model().constraint_name,
+                OwnedObject::ForeignKey(key),
+            )
+        }));
+        owners.extend(
+            metadata
+                .check_constraint_arcs()
+                .map(Arc::as_ref)
+                .map(|check| {
+                    assert!(database.check_constraint_metadata(check).is_some());
+                    owner("check", check.name(), OwnedObject::CheckConstraint(check))
+                }),
+        );
+    }
+    owners.extend(database.materialized_view_indexes().map(|index| {
+        assert!(database.materialized_view_index_metadata(index).is_some());
+        owner(
+            "materialized view index",
+            index.name(),
+            OwnedObject::MaterializedViewIndex(index),
+        )
+    }));
+    owners
+}
+
+/// A renamed relation takes its objects along, also those of an index whose
+/// own row did not change.
+#[tokio::test]
+async fn owned_objects_answer_the_relation_they_belong_to() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE SCHEMA extra;
+             CREATE TABLE app.docs (
+                 id int CONSTRAINT docs_key PRIMARY KEY,
+                 parent int CONSTRAINT docs_parent REFERENCES app.docs,
+                 CONSTRAINT docs_check CHECK (id > 0),
+                 CONSTRAINT docs_exclusion EXCLUDE USING btree (parent WITH =)
+             );
+             CREATE INDEX docs_probe ON app.docs (parent);
+             CREATE MATERIALIZED VIEW app.z AS SELECT 1 AS n;
+             CREATE MATERIALIZED VIEW extra.a AS SELECT 1 AS n;
+             CREATE INDEX z_probe ON app.z (n);
+             CREATE INDEX a_probe ON extra.a (n);",
+        )
+        .expect("the schema is created");
+    let mut shared = PgSharedObjects::default();
+    let mut read = |connection: &mut PgConnection| {
+        PgDieselDatabaseBuilder::default()
+            .connection(connection)
+            .catalog("postgres")
+            .schemas(["app", "extra"])
+            .fetch()
+            .expect("the catalog is read")
+            .assemble(&mut shared)
+            .expect("the read assembles")
+    };
+    let expected = |table: &str, view: &str| {
+        [
+            ("column", "id", table),
+            ("column", "parent", table),
+            ("index", "docs_probe", table),
+            ("unique index", "docs_key", table),
+            ("exclusion index", "docs_exclusion", table),
+            ("foreign key", "docs_parent", table),
+            ("check", "docs_check", table),
+            ("materialized view index", "z_probe", view),
+            ("materialized view index", "a_probe", "extra.a"),
+        ]
+        .map(|(kind, name, relation)| (kind, name.to_owned(), relation.to_owned()))
+    };
+    assert_eq!(
+        owners(&read(&mut connection)),
+        expected("app.docs", "app.z")
+    );
+    connection
+        .batch_execute(
+            "ALTER TABLE app.docs RENAME TO papers;
+             ALTER MATERIALIZED VIEW app.z RENAME TO y;",
+        )
+        .expect("the relations are renamed");
+    assert_eq!(
+        owners(&read(&mut connection)),
+        expected("app.papers", "app.y")
+    );
 }
