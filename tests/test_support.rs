@@ -119,7 +119,8 @@ fn pool_dir(name: &str) -> PathBuf {
 }
 
 /// Waits until the cluster of slot `index` of the pool in `dir` has stopped,
-/// which its container's exit or its server log reports.
+/// which its container's exit or its server log since the latest start
+/// reports.
 fn wait_until_stopped(dir: &Path, index: usize) {
     let mut command = match ClusterSource::from_env() {
         ClusterSource::Native { .. } => {
@@ -129,8 +130,18 @@ fn wait_until_stopped(dir: &Path, index: usize) {
                 .map(|root| root.join(format!("slot-{index}")).join("postgres.log"))
                 .find(|log| log.exists())
                 .expect("the server log");
+            let latest_start = std::fs::read_to_string(&log)
+                .expect("the server log's text")
+                .lines()
+                .zip(1_usize..)
+                .filter(|(line, _)| line.contains("starting PostgreSQL"))
+                .last()
+                .expect("a server start in the log")
+                .1;
             let mut command = Command::new("tail");
-            command.args(["--follow", "--lines=+1"]).arg(log);
+            command
+                .args(["--follow", &format!("--lines=+{latest_start}")])
+                .arg(log);
             command
         }
         ClusterSource::Image { .. } => {
@@ -347,10 +358,13 @@ fn clusters_stop_once_no_client_connected_for_the_idle_timeout() {
     let leases = [(); 2].map(|()| pool.lease().expect("a lease"));
     let urls = leases.each_ref().map(|lease| lease.url("postgres"));
     drop(leases);
-    for (index, url) in urls.iter().enumerate() {
+    for index in 0..2 {
         wait_until_stopped(&pool_dir(name), index);
+    }
+    // The first lease may hold either slot, so both stop before any URL is tried.
+    for url in urls {
         assert!(
-            PgConnection::establish(url).is_err(),
+            PgConnection::establish(&url).is_err(),
             "the cluster at {url} still runs"
         );
     }
