@@ -134,16 +134,16 @@ impl Frontier {
         }
     }
 
-    /// Records what `function` reaches.
-    fn visit_function(&mut self, function: &PgProc, language: &str) {
-        for tree in [&function.prosqlbody, &function.proargdefaults]
+    /// Records what `reached` reaches.
+    fn visit_function(&mut self, reached: &ReachedFunction) {
+        for tree in [&reached.bound_body, &reached.argument_defaults]
             .into_iter()
             .flatten()
         {
             self.tree(tree);
         }
-        if function.prosqlbody.is_none() && matches!(language, "sql" | "plpgsql") {
-            self.text_body(&function.prosrc);
+        if reached.bound_body.is_none() && matches!(reached.language.as_str(), "sql" | "plpgsql") {
+            self.text_body(&reached.function.prosrc);
         }
     }
 
@@ -327,15 +327,28 @@ fn seeds(
         .load(connection)
 }
 
+/// A function a load reaches, with what says which functions and operators
+/// it reaches in turn.
+#[derive(diesel::Queryable)]
+struct ReachedFunction {
+    /// The `pg_proc` row.
+    function: PgProc,
+    /// The name of the function's language.
+    language: String,
+    /// The node tree of the body `PostgreSQL` bound at creation.
+    bound_body: Option<String>,
+    /// The node trees of the arguments' defaults.
+    argument_defaults: Option<String>,
+}
+
 /// Returns each function among `oids` or named by one of `names`, every
-/// `SECURITY DEFINER` and cast function too when `seeding`, beside the name
-/// of its language.
+/// `SECURITY DEFINER` and cast function too when `seeding`.
 fn read_functions(
     connection: &mut PgConnection,
     oids: &[u32],
     names: &[String],
     seeding: bool,
-) -> Result<Vec<(PgProc, String)>, diesel::result::Error> {
+) -> Result<Vec<ReachedFunction>, diesel::result::Error> {
     use crate::schema::pg_catalog::{pg_cast::pg_cast, pg_proc::pg_proc};
 
     // Hashed subqueries spare the planner estimating every array element.
@@ -354,6 +367,8 @@ fn read_functions(
                 "(SELECT language.lanname::text FROM pg_catalog.pg_language AS language \
                  WHERE language.oid = pg_proc.prolang)",
             ),
+            pg_proc::prosqlbody,
+            pg_proc::proargdefaults,
         ))
         .into_boxed();
     if seeding {
@@ -431,14 +446,15 @@ impl CatalogReach {
             let oids = std::mem::take(&mut frontier.pending_function_oids);
             let names = std::mem::take(&mut frontier.pending_function_names);
             if seeding || !(oids.is_empty() && names.is_empty()) {
-                for (function, language) in read_functions(connection, &oids, &names, seeding)? {
-                    if frontier.called_functions.contains(&function.oid) {
-                        frontier.function_name(&function.proname);
+                for reached in read_functions(connection, &oids, &names, seeding)? {
+                    let oid = reached.function.oid;
+                    if frontier.called_functions.contains(&oid) {
+                        frontier.function_name(&reached.function.proname);
                     }
-                    if read_function_oids.insert(function.oid) {
-                        frontier.function_oids.insert(function.oid);
-                        frontier.visit_function(&function, &language);
-                        functions.push(function);
+                    if read_function_oids.insert(oid) {
+                        frontier.function_oids.insert(oid);
+                        frontier.visit_function(&reached);
+                        functions.push(reached.function);
                     }
                 }
             }

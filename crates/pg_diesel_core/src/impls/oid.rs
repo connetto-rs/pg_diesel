@@ -118,11 +118,9 @@ mod tests {
             proallargtypes: None,
             proargmodes: None,
             proargnames: None,
-            proargdefaults: None,
             protrftypes: None,
             prosrc: String::new(),
             probin: None,
-            prosqlbody: None,
             proconfig: None,
         }
     }

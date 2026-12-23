@@ -26,6 +26,4 @@ pub struct KeyColumnUsage {
     pub column_name: String,
     /// The position of the column within the constraint.
     pub ordinal_position: i32,
-    /// The position of the column within the unique constraint, if applicable.
-    pub position_in_unique_constraint: Option<i32>,
 }
