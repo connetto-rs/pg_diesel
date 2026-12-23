@@ -59,6 +59,10 @@ const CONTAINER_PORT: &str = "5432/tcp";
 /// Where a container keeps its cluster, the volume the image declares.
 const CONTAINER_VOLUME: &str = "/var/lib/postgresql";
 
+/// Renaming it hides every container and volume made before from
+/// [`remove_orphans`].
+const POOL_LABEL: &str = "pg_diesel.testdb";
+
 /// The settings that stop a base backup's recovery at its consistency point,
 /// paused for [`super::Endpoint::promote`]. `PostgreSQL` refuses a recovery
 /// target without a `restore_command`, which consistency never runs.
@@ -196,6 +200,7 @@ pub(super) fn start_clone(
         }
         ClusterSource::Image { reference } => {
             let name = container_name(root, index);
+            create_volume(root, &name)?;
             run(Command::new("docker")
                 .args(["run", "--rm", "--user", "postgres", "--network"])
                 .arg(format!("container:{}", container_name(root, primary_index)))
@@ -379,6 +384,57 @@ fn container_name(root: &Path, index: usize) -> String {
     )
 }
 
+/// The label naming the pool directory `root`, absolute so that a process in
+/// another working directory finds it too.
+fn pool_label(root: &Path) -> String {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    format!("{POOL_LABEL}={}", root.display())
+}
+
+/// Creates the volume `name` of the pool in `root` unless it exists.
+fn create_volume(root: &Path, name: &str) -> Result<(), TestDbError> {
+    run(Command::new("docker")
+        .args(["volume", "create", "--label", &pool_label(root)])
+        .arg(name))?;
+    Ok(())
+}
+
+/// Removes the stopped containers and the volumes of pools whose directory
+/// is gone. Docker refuses to remove what a running container uses, and
+/// another process may be removing the same ones, so failures are ignored.
+fn remove_orphans() {
+    let format = format!("{{{{.Label \"{POOL_LABEL}\"}}}}");
+    let filter = format!("label={POOL_LABEL}");
+    let orphans = |listing: &[&str], name: &str| -> Vec<String> {
+        run(Command::new("docker")
+            .args(listing)
+            .args(["--filter", &filter, "--format"])
+            .arg(format!("{name} {format}")))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, root)| is_deleted(Path::new(root)))
+        .map(|(name, _)| name.to_owned())
+        .collect()
+    };
+    let containers = orphans(&["ps", "--all"], "{{.Names}}");
+    if !containers.is_empty() {
+        let _ = run(Command::new("docker").arg("rm").args(&containers));
+    }
+    // A container's volume has its name, and no label when it is older than the volume labels.
+    let mut volumes = orphans(&["volume", "ls"], "{{.Name}}");
+    volumes.extend(containers);
+    if !volumes.is_empty() {
+        let _ = run(Command::new("docker").args(["volume", "rm"]).args(&volumes));
+    }
+}
+
+/// Whether nothing exists at the pool directory `root`, which a relative path
+/// or a failed lookup leaves open.
+fn is_deleted(root: &Path) -> bool {
+    root.is_absolute() && matches!(root.try_exists(), Ok(false))
+}
+
 /// Starts the container `name` of `image` unless it runs, returning its port.
 fn start_container(
     image: &str,
@@ -393,10 +449,12 @@ fn start_container(
             wait_ready(name)?;
         }
         Err(_) => {
+            remove_orphans();
+            create_volume(root, name)?;
             let mut command = Command::new("docker");
             command
                 .args(["run", "--detach", "--name", name, "--label"])
-                .arg(format!("pg_diesel.testdb={}", root.display()))
+                .arg(pool_label(root))
                 .arg("--volume")
                 .arg(format!("{name}:{CONTAINER_VOLUME}"))
                 .args(["--env", "POSTGRES_HOST_AUTH_METHOD=trust", "--env"])
