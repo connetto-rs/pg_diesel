@@ -6,6 +6,7 @@
 
 mod cluster;
 mod reset;
+mod waiting;
 
 use core::cell::Cell;
 use core::num::NonZeroUsize;
@@ -15,7 +16,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use diesel::connection::SimpleConnection;
 use diesel::sql_types::{Bool, Integer};
@@ -276,57 +277,60 @@ impl Pool {
             return Ok(());
         }
         for index in 0..self.size.get() {
-            let lock = self.open_lock(index)?;
-            match lock.try_lock() {
-                Ok(()) => cluster::stop(&self.source, &self.root, index)?,
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(source)) => return Err(self.lock_error(index, source)),
+            // The lock is held until the cluster has stopped.
+            if let Some(_lock) = self.try_lock(&Self::slot_file(index))? {
+                cluster::stop(&self.source, &self.root, index)?;
             }
         }
         Ok(())
     }
 
-    /// Locks a free slot, waiting for the first release when every slot is
-    /// held.
+    /// Locks a free slot, waiting for one behind the leases already waiting
+    /// when every slot is held.
     fn lock_slot(&self) -> Result<(usize, File), TestDbError> {
-        let size = self.size.get();
-        let first = usize::try_from(std::process::id()).unwrap_or_default() % size;
-        for index in (first..size).chain(0..first) {
-            let lock = self.open_lock(index)?;
-            match lock.try_lock() {
-                Ok(()) => return Ok((index, lock)),
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(source)) => return Err(self.lock_error(index, source)),
+        if !self.has_waiting()
+            && let Some(_turn) = self.try_lock(&self.turn_file())?
+        {
+            let size = self.size.get();
+            let first = usize::try_from(std::process::id()).unwrap_or_default() % size;
+            for index in (first..size).chain(0..first) {
+                if let Some(lock) = self.try_lock(&Self::slot_file(index))? {
+                    return Ok((index, lock));
+                }
             }
         }
-        let (sender, receiver) = mpsc::channel();
-        for index in 0..size {
-            let lock = self.open_lock(index)?;
-            let sender = sender.clone();
-            // A lock taken after the receiver is gone closes with the unsent message.
-            std::thread::spawn(move || {
-                if lock.lock().is_ok() {
-                    let _ = sender.send((index, lock));
-                }
-            });
-        }
-        drop(sender);
-        receiver
-            .recv_timeout(self.lease_timeout)
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => TestDbError::Timeout {
-                    directory: Arc::clone(&self.root),
-                    waited: self.lease_timeout,
-                },
-                mpsc::RecvTimeoutError::Disconnected => TestDbError::Unlockable {
-                    directory: Arc::clone(&self.root),
-                },
-            })
+        self.wait_for_slot()
     }
 
-    /// Opens the lock file of slot `index`.
-    fn open_lock(&self, index: usize) -> Result<File, TestDbError> {
-        let path = self.root.join(format!("slot-{index}.lock"));
+    /// The name of the lock file of slot `index`.
+    fn slot_file(index: usize) -> String {
+        format!("slot-{index}.lock")
+    }
+
+    /// Locks the file `name` of the pool directory unless another holds it.
+    fn try_lock(&self, name: &str) -> Result<Option<File>, TestDbError> {
+        let lock = self.open_lock(name)?;
+        self.locked(name, lock.try_lock())
+            .map(|locked| locked.then_some(lock))
+    }
+
+    /// Whether `tried` locked the file `name`, or the error that kept it from
+    /// being tried.
+    fn locked(&self, name: &str, tried: Result<(), TryLockError>) -> Result<bool, TestDbError> {
+        match tried {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(source)) => Err(TestDbError::Io {
+                action: "locking",
+                path: self.root.join(name),
+                source,
+            }),
+        }
+    }
+
+    /// Opens the lock file `name` of the pool directory.
+    fn open_lock(&self, name: &str) -> Result<File, TestDbError> {
+        let path = self.root.join(name);
         OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -337,15 +341,6 @@ impl Pool {
                 path,
                 source,
             })
-    }
-
-    /// The error of locking slot `index` failing outright.
-    fn lock_error(&self, index: usize, source: std::io::Error) -> TestDbError {
-        TestDbError::Io {
-            action: "locking",
-            path: self.root.join(format!("slot-{index}.lock")),
-            source,
-        }
     }
 }
 
@@ -745,7 +740,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 mod tests {
     use super::{
         ADMIN_DATABASE, BIN_VARIABLE, CLUSTERS_VARIABLE, ClusterSource, DEFAULT_IMAGE,
-        DIR_VARIABLE, IMAGE_VARIABLE, Pool, TestDbError, cluster,
+        DIR_VARIABLE, IMAGE_VARIABLE, Pool, TestDbError, TryLockError, cluster,
     };
     use core::num::NonZeroUsize;
     use diesel::connection::SimpleConnection;
@@ -867,6 +862,22 @@ mod tests {
                 })
             ),
             "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_lock_that_fails_outright_is_reported_with_its_file() {
+        let pool = Pool::from_lookup(variables(&[]), "/target").expect("a pool");
+        let failed = pool.locked(
+            "slot-3.lock",
+            Err(TryLockError::Error(std::io::ErrorKind::Unsupported.into())),
+        );
+        assert!(
+            matches!(
+                &failed,
+                Err(TestDbError::Io { action: "locking", path, .. }) if path.ends_with("slot-3.lock")
+            ),
+            "{failed:?}"
         );
     }
 
