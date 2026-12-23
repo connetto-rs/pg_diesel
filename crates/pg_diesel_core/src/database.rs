@@ -18,6 +18,8 @@ mod pg_proc_metadata;
 pub use pg_proc_metadata::{ExecuteHolder, PgProcMetadata};
 mod acl_column_grant;
 pub use acl_column_grant::AclColumnGrant;
+mod acl_extension_grant;
+pub use acl_extension_grant::AclExtensionGrant;
 mod acl_schema_grant;
 pub use acl_schema_grant::AclSchemaGrant;
 mod acl_table_grant;
