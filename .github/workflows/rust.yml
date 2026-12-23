@@ -157,7 +157,7 @@ jobs:
     - name: Test the container cluster pool
       run: cargo llvm-cov --no-report --release --all-features --test test_support
     - name: Measure coverage
-      run: cargo llvm-cov report --release --lcov --output-path target/lcov.info
+      run: cargo llvm-cov report --release --workspace --lcov --output-path target/lcov.info
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
