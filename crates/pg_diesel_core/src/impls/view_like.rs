@@ -7,7 +7,11 @@ use sql_traits::{
 };
 use sqlparser::ast::{Action, Query};
 
-use crate::{PgDieselDatabase, model_metadata::PgViewDefinition};
+use super::extension_like::owning_extension;
+use crate::{
+    PgDieselDatabase,
+    model_metadata::{PgExtensionEntry, PgViewDefinition},
+};
 
 impl Metadata for PgViewDefinition {
     type Meta = ();
@@ -55,6 +59,13 @@ impl ViewLike for PgViewDefinition {
 
     fn view_doc<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
         Ok(held(self, database)?.description())
+    }
+
+    fn extension<'db>(
+        &self,
+        database: &'db Self::DB,
+    ) -> Result<Option<&'db PgExtensionEntry>, LookupError> {
+        owning_extension(held(self, database)?.extension_name(), database)
     }
 
     fn owner_privileges<'db>(

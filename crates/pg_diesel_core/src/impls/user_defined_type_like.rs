@@ -8,24 +8,38 @@ use sql_traits::{
     },
 };
 
+use super::extension_like::owning_extension;
 use crate::{
     PgDieselDatabase,
-    model_metadata::{PgDataType, PgUserDefinedType},
+    model_metadata::{PgDataType, PgExtensionEntry, PgUserDefinedType, UserDefinedTypeMetadata},
 };
 
-/// The `COMMENT ON TYPE` text is what the database keeps for a type.
 impl Metadata for PgUserDefinedType {
-    type Meta = Option<String>;
+    type Meta = UserDefinedTypeMetadata;
+}
+
+/// Returns the metadata `database` holds for `user_defined_type`.
+fn metadata<'db>(
+    user_defined_type: &PgUserDefinedType,
+    database: &'db PgDieselDatabase,
+) -> Result<&'db UserDefinedTypeMetadata, LookupError> {
+    database
+        .user_defined_type_metadata(user_defined_type)
+        .ok_or_else(|| ObjectKind::Type.not_in_database(user_defined_type.name()))
 }
 
 impl UserDefinedTypeLike for PgUserDefinedType {
     type DB = PgDieselDatabase;
 
     fn type_doc<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
-        database
-            .user_defined_type_metadata(self)
-            .map(Option::as_deref)
-            .ok_or_else(|| ObjectKind::Type.not_in_database(PgUserDefinedType::name(self)))
+        Ok(metadata(self, database)?.description())
+    }
+
+    fn extension<'db>(
+        &self,
+        database: &'db Self::DB,
+    ) -> Result<Option<&'db PgExtensionEntry>, LookupError> {
+        owning_extension(metadata(self, database)?.extension(), database)
     }
 
     fn name(&self) -> &str {
