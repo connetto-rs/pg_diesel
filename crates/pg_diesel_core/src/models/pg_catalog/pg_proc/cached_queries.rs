@@ -9,7 +9,7 @@ use diesel::{
 use sql_traits::structs::AggregateKind;
 
 use crate::cached_sql::{cached_sql, visible_source_names, visible_source_schemas};
-use crate::{model_metadata::PgExtensionEntry, models::PgProc};
+use crate::{database::RowScope, model_metadata::PgExtensionEntry, models::PgProc};
 
 /// A function's OID, the definition `pg_get_functiondef` prints for its body
 /// `PostgreSQL` bound at creation, the relations the definition names that
@@ -43,11 +43,16 @@ pub struct ProcAclEntry {
     pub grantable: Option<bool>,
 }
 
-/// Loads every `pg_proc` row except the procedures, which `PostgreSQL` reads
-/// as a different object kind and `sql-traits` has no kind for.
-pub(super) fn load_all(conn: &mut PgConnection) -> Result<Vec<PgProc>, diesel::result::Error> {
+/// Loads the `pg_proc` rows of `scope` except the procedures, which
+/// `PostgreSQL` reads as a different object kind and `sql-traits` has no
+/// kind for.
+pub(super) fn load_scope(
+    conn: &mut PgConnection,
+    scope: RowScope,
+) -> Result<Vec<PgProc>, diesel::result::Error> {
     use crate::schema::pg_catalog::pg_proc::pg_proc;
     pg_proc::table
+        .filter(scope.holds("pg_proc.oid"))
         .filter(pg_proc::prokind.ne("p")) // Exclude procedures
         .order_by(pg_proc::proname.asc())
         .then_order_by(pg_proc::oid.asc())
@@ -181,15 +186,18 @@ pub(super) fn load_extension_memberships(
     PgExtensionEntry::load_members("pg_proc", functions, conn)
 }
 
-/// Loads the `COMMENT ON` text of every documented `pg_proc` row among
-/// `functions`, or every one when `None`, as `(function, description)` pairs.
+/// Loads the `COMMENT ON` text of every documented `pg_proc` row of `scope`
+/// among `functions`, or every one when `None`, as `(function, description)`
+/// pairs.
 pub(super) fn load_descriptions(
     conn: &mut PgConnection,
     functions: Option<&[u32]>,
+    scope: RowScope,
 ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
     use crate::schema::pg_catalog::pg_description::pg_description;
     let mut query = pg_description::table
         .filter(pg_description::classoid.eq(cached_sql::<Oid>("'pg_catalog.pg_proc'::regclass")))
+        .filter(scope.holds("pg_description.objoid"))
         .filter(pg_description::objsubid.eq(0))
         .select((pg_description::objoid, pg_description::description))
         .into_boxed();

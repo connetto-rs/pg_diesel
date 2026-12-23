@@ -15,7 +15,7 @@ use diesel::{
     QueryDsl, RunQueryDsl, SelectableHelper,
 };
 
-use super::PgSharedObjects;
+use super::{PgSharedObjects, RowScope, builtin_rows::with_builtin};
 use crate::cached_sql::{cached_sql, namespace_name};
 use crate::models::PgType;
 
@@ -127,28 +127,98 @@ pub(crate) struct CatalogCacheRows {
     enum_labels: Vec<(u32, String)>,
 }
 
+/// The [`CatalogCacheRows`] of the objects `initdb` creates.
+#[derive(Debug)]
+pub(super) struct BuiltinCacheRows {
+    /// The `pg_type` rows.
+    types: Vec<PgType>,
+    /// Each collation's namespace OID, name and determinism.
+    collations: Vec<(u32, String, bool)>,
+    /// The composite relations.
+    composite_relations: Vec<u32>,
+    /// The live attributes of the composite relations in `attnum` order,
+    /// each beside its relation.
+    composite_attributes: Vec<(u32, CompositeAttribute)>,
+}
+
 impl CatalogCacheRows {
-    /// Reads the rows of every lookup table a cache answers from, the
-    /// attributes of only the composites `reach` reaches when given.
+    /// Reads the rows of the objects `initdb` creates.
     ///
     /// # Errors
     ///
     /// * If one of the catalogs cannot be read.
-    pub(crate) fn fetch(
+    pub(super) fn fetch_builtin(
+        conn: &mut PgConnection,
+    ) -> Result<BuiltinCacheRows, diesel::result::Error> {
+        let types = Self::fetch_types(conn, RowScope::Builtin)?;
+        let composite_relations = Self::composite_relations(&types);
+        Ok(BuiltinCacheRows {
+            collations: Self::fetch_collations(conn, RowScope::Builtin)?,
+            composite_attributes: Self::fetch_composite_attributes(conn, &composite_relations)?,
+            types,
+            composite_relations,
+        })
+    }
+
+    /// Reads the `pg_type` rows of `scope`.
+    fn fetch_types(
+        conn: &mut PgConnection,
+        scope: RowScope,
+    ) -> Result<Vec<PgType>, diesel::result::Error> {
+        use crate::schema::pg_catalog::pg_type::pg_type;
+
+        pg_type::table
+            .filter(scope.holds("pg_type.oid"))
+            .select(PgType::as_select())
+            .load::<PgType>(conn)
+    }
+
+    /// Reads the namespace OID, name and determinism of each collation of
+    /// `scope`.
+    fn fetch_collations(
+        conn: &mut PgConnection,
+        scope: RowScope,
+    ) -> Result<Vec<(u32, String, bool)>, diesel::result::Error> {
+        use crate::shared::schema::pg_catalog::pg_collation;
+
+        pg_collation::table
+            .filter(scope.holds("pg_collation.oid"))
+            .select((
+                pg_collation::collnamespace,
+                pg_collation::collname,
+                pg_collation::collisdeterministic,
+            ))
+            .load::<(u32, String, bool)>(conn)
+    }
+
+    /// Returns the relation of each composite among `types`.
+    fn composite_relations(types: &[PgType]) -> Vec<u32> {
+        types
+            .iter()
+            .filter(|data_type| data_type.typtype == "c" && data_type.typrelid != 0)
+            .map(|data_type| data_type.typrelid)
+            .collect()
+    }
+
+    /// Reads the rows of every lookup table a cache answers from, the
+    /// attributes of only the composites `reach` reaches when given, taking
+    /// the rows `builtin` holds from there.
+    ///
+    /// # Errors
+    ///
+    /// * If one of the catalogs cannot be read.
+    pub(super) fn fetch(
         conn: &mut PgConnection,
         reach: Option<TypeReach<'_>>,
+        builtin: Option<&BuiltinCacheRows>,
     ) -> Result<Self, diesel::result::Error> {
-        use crate::{
-            schema::pg_catalog::{
-                pg_enum::pg_enum, pg_language::pg_language, pg_namespace::pg_namespace,
-                pg_range::pg_range, pg_roles::pg_roles, pg_type::pg_type,
-            },
-            shared::schema::pg_catalog::pg_collation,
+        use crate::schema::pg_catalog::{
+            pg_enum::pg_enum, pg_language::pg_language, pg_namespace::pg_namespace,
+            pg_range::pg_range, pg_roles::pg_roles, pg_type::pg_type,
         };
 
-        let types: Vec<PgType> = pg_type::table
-            .select(PgType::as_select())
-            .load::<PgType>(conn)?;
+        let scope = RowScope::beside(builtin);
+        let types = Self::fetch_types(conn, scope)?;
         // The name a type reads as is the session's own print of it, no type
         // modifier.
         let type_names = pg_type::table
@@ -166,13 +236,7 @@ impl CatalogCacheRows {
         let languages = pg_language::table
             .select((pg_language::oid, pg_language::lanname))
             .load::<(u32, String)>(conn)?;
-        let collations = pg_collation::table
-            .select((
-                pg_collation::collnamespace,
-                pg_collation::collname,
-                pg_collation::collisdeterministic,
-            ))
-            .load::<(u32, String, bool)>(conn)?;
+        let collations = Self::fetch_collations(conn, scope)?;
         let ranges = pg_range::table
             .select((
                 pg_range::rngtypid,
@@ -183,11 +247,7 @@ impl CatalogCacheRows {
 
         let (composite_relations, composite_attributes) = match reach {
             None => {
-                let relations: Vec<u32> = types
-                    .iter()
-                    .filter(|data_type| data_type.typtype == "c" && data_type.typrelid != 0)
-                    .map(|data_type| data_type.typrelid)
-                    .collect();
+                let relations = Self::composite_relations(&types);
                 let attributes = Self::fetch_composite_attributes(conn, &relations)?;
                 (relations, attributes)
             }
@@ -201,15 +261,21 @@ impl CatalogCacheRows {
             .load::<(u32, String)>(conn)?;
 
         Ok(Self {
-            types,
+            types: with_builtin(builtin.map(|rows| &rows.types), types),
             type_names,
             roles,
             namespaces,
             languages,
-            collations,
+            collations: with_builtin(builtin.map(|rows| &rows.collations), collations),
             ranges,
-            composite_relations,
-            composite_attributes,
+            composite_relations: with_builtin(
+                builtin.map(|rows| &rows.composite_relations),
+                composite_relations,
+            ),
+            composite_attributes: with_builtin(
+                builtin.map(|rows| &rows.composite_attributes),
+                composite_attributes,
+            ),
             enum_labels,
         })
     }
@@ -330,7 +396,7 @@ impl CatalogCache {
     ///
     /// * If one of the catalogs cannot be read.
     pub fn load(conn: &mut PgConnection) -> Result<Self, diesel::result::Error> {
-        CatalogCacheRows::fetch(conn, None)
+        CatalogCacheRows::fetch(conn, None, None)
             .map(|rows| Self::from_rows(rows, &mut PgSharedObjects::default()))
     }
 

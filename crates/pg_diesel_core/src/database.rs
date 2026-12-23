@@ -24,6 +24,8 @@ mod acl_schema_grant;
 pub use acl_schema_grant::AclSchemaGrant;
 mod acl_table_grant;
 pub use acl_table_grant::AclTableGrant;
+mod builtin_rows;
+pub(crate) use builtin_rows::RowScope;
 mod catalog_cache;
 mod catalog_reach;
 pub(crate) use catalog_cache::catalog_origin;

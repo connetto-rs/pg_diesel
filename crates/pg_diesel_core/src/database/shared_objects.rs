@@ -10,13 +10,18 @@ use std::{
 
 use sqlparser::ast::Expr;
 
+use super::builtin_rows::BuiltinRows;
+
 /// The Rust type of an object, and the hash of what identifies it among the
 /// objects of that type.
 type ObjectKey = (TypeId, u64);
 
 /// The objects of the last catalog read assembled with
 /// [`PgCatalogRows::assemble`](super::PgCatalogRows::assemble), which the
-/// next one holds again where it reads them unchanged.
+/// next one holds again where it reads them unchanged, and the rows of
+/// `PostgreSQL`'s own objects, which
+/// [`PgDieselDatabaseBuilder::fetch_shared`](super::PgDieselDatabaseBuilder::fetch_shared)
+/// reads again only after they changed.
 ///
 /// Reads of one database taken around a statement differ in the few objects
 /// the statement changed. Assembled with one value of this type, databases
@@ -34,6 +39,8 @@ pub struct PgSharedObjects {
     previous_expressions: HashMap<String, Arc<Expr>>,
     /// The expressions of the current read by the text they were parsed from.
     current_expressions: HashMap<String, Arc<Expr>>,
+    /// The rows of the objects `initdb` creates, once a read fetched them.
+    pub(super) builtin: Option<BuiltinRows>,
 }
 
 impl PgSharedObjects {
