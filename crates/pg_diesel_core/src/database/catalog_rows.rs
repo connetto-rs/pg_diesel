@@ -35,8 +35,9 @@ use crate::{
         MembershipGrant, PgCastEntry, PgColumnGrant, PgDomainEntry, PgExtensionEntry, PgFunction,
         PgIndexEntry, PgOperatorEntry, PgPolicy, PgRoleMembership, PgRuleEntry, PgSchema,
         PgSequenceEntry, PgTable, PgTableGrant, PgUserDefinedType, PgViewDefinition, RuleRow,
-        SequenceRows, StoredExpressionRows, TriggerMetadata, TriggerRow, UserDefinedTypeRow,
-        ViewFacts, catalog_identity::CatalogObjects, parse_printed_expressions, visible_sources,
+        SequenceRows, StoredExpressionRows, TriggerMetadata, TriggerRow, UserDefinedTypeMetadata,
+        UserDefinedTypeRow, ViewFacts, catalog_identity::CatalogObjects, parse_printed_expressions,
+        visible_sources,
     },
     models::{
         BoundDefinitionRow, LoadedTable, PgCast, PgDbRoleSetting, PgMatview, PgOperator, PgProc,
@@ -47,7 +48,7 @@ use crate::{
 
 /// The version of the shape of [`PgCatalogRows`], which a row set carries in
 /// its header and assembly requires to match.
-pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 7;
+pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 8;
 
 /// Where a row set was read from and in which shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +259,12 @@ pub struct PgCatalogRows {
     pub(super) type_descriptions: Vec<(u32, String)>,
     /// The `COMMENT ON` text of each constraint, by OID.
     pub(super) constraint_descriptions: Vec<(u32, String)>,
+    /// The name of the extension each member relation belongs to, by the
+    /// relation's OID.
+    pub(super) relation_extensions: Vec<(u32, String)>,
+    /// The name of the extension each member type belongs to, by the type's
+    /// OID.
+    pub(super) type_extensions: Vec<(u32, String)>,
     /// The views of the schemas read.
     pub(super) views: Vec<PgView>,
     /// The materialized views of the schemas read.
@@ -427,9 +434,11 @@ type ViewFactsByName = HashMap<(String, String), (u32, ViewFacts)>;
 /// Indexes the view facts `rows` by the schema and name `pg_class` records
 /// each relation under, with the owner's privileges in the order a server
 /// of `version` lists table privileges, read by a session whose temporary
-/// schema is `temporary_schema`.
+/// schema is `temporary_schema`. The extension of each member view is taken
+/// out of `extensions`.
 fn view_facts_by_name(
     rows: Vec<ViewFactsRow>,
+    extensions: &mut HashMap<u32, String>,
     version: ServerVersion,
     temporary_schema: Option<&str>,
 ) -> ViewFactsByName {
@@ -447,6 +456,7 @@ fn view_facts_by_name(
                     options: options.unwrap_or_default(),
                     owner_privileges,
                     description,
+                    extension: extensions.remove(&oid),
                     unqualified_sources: visible_sources(source_names, &source_schemas),
                     temporary_schema: temporary_schema.clone(),
                 };
@@ -515,6 +525,8 @@ impl PgCatalogRows {
             relation_descriptions,
             type_descriptions,
             constraint_descriptions,
+            relation_extensions,
+            type_extensions,
             views,
             materialized_views,
             materialized_view_indexes,
@@ -544,8 +556,15 @@ impl PgCatalogRows {
             generic_builder = generic_builder.add_schema(Arc::new(schema), ());
         }
         let mut table_rows = TableRows::from_rows(table_rows);
-        let mut view_facts =
-            view_facts_by_name(view_facts, version, header.temporary_schema.as_deref());
+        let mut relation_extensions: HashMap<u32, String> =
+            relation_extensions.into_iter().collect();
+        let mut type_extensions: HashMap<u32, String> = type_extensions.into_iter().collect();
+        let mut view_facts = view_facts_by_name(
+            view_facts,
+            &mut relation_extensions,
+            version,
+            header.temporary_schema.as_deref(),
+        );
         let cache = CatalogCache::from_rows(cache, shared);
 
         let owned_search_path: Vec<(String, bool)> = header
@@ -808,6 +827,8 @@ impl PgCatalogRows {
                 generic_builder = generic_builder.add_policy(policy, metadata);
             }
 
+            let table_metadata =
+                table_metadata.with_extension(relation_extensions.remove(&table_oid));
             let table_metadata = shared.share(table_oid, table_metadata);
             generic_builder = generic_builder.add_table(table, table_metadata)?;
         }
@@ -918,9 +939,12 @@ impl PgCatalogRows {
         });
 
         for user_defined_type in PgUserDefinedType::from_rows(user_defined_types, &cache)? {
-            let description = type_descriptions.remove(&user_defined_type.oid());
+            let metadata = UserDefinedTypeMetadata::new(
+                type_descriptions.remove(&user_defined_type.oid()),
+                type_extensions.remove(&user_defined_type.oid()),
+            );
             let user_defined_type = shared.share(user_defined_type.oid(), user_defined_type);
-            generic_builder = generic_builder.add_user_defined_type(user_defined_type, description);
+            generic_builder = generic_builder.add_user_defined_type(user_defined_type, metadata);
         }
 
         let mut role_memberships: HashMap<u32, Vec<u32>> = HashMap::new();

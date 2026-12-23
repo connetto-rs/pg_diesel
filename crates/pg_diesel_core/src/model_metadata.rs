@@ -76,7 +76,7 @@ mod pg_role_membership;
 pub use pg_role_membership::{MembershipGrant, PgRoleMembership};
 mod pg_user_defined_type;
 pub(crate) use pg_user_defined_type::UserDefinedTypeRow;
-pub use pg_user_defined_type::{PgUserDefinedType, UserDefinedTypeError};
+pub use pg_user_defined_type::{PgUserDefinedType, UserDefinedTypeError, UserDefinedTypeMetadata};
 
 /// Parses the whole of an expression `PostgreSQL` printed, such as
 /// `pg_get_expr` output.

@@ -1475,6 +1475,89 @@ async fn function_extension_membership() {
 }
 
 #[tokio::test]
+async fn table_view_and_type_extension_membership() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "table_view_and_type_extension_membership";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            r#"
+            CREATE EXTENSION "uuid-ossp";
+            CREATE TABLE public.member_table (id INT);
+            CREATE TABLE public.own_table (id INT);
+            CREATE VIEW public.member_view AS SELECT 1 AS id;
+            CREATE VIEW public.own_view AS SELECT 1 AS id;
+            CREATE MATERIALIZED VIEW public.member_snapshot AS SELECT 1 AS id;
+            CREATE MATERIALIZED VIEW public.own_snapshot AS SELECT 1 AS id;
+            CREATE TYPE public.member_enum AS ENUM ('a');
+            CREATE TYPE public.member_pair AS (x INT, y INT);
+            CREATE TYPE public.own_pair AS (x INT, y INT);
+            ALTER EXTENSION "uuid-ossp" ADD TABLE public.member_table;
+            ALTER EXTENSION "uuid-ossp" ADD VIEW public.member_view;
+            ALTER EXTENSION "uuid-ossp" ADD MATERIALIZED VIEW public.member_snapshot;
+            ALTER EXTENSION "uuid-ossp" ADD TYPE public.member_enum;
+            ALTER EXTENSION "uuid-ossp" ADD TYPE public.member_pair;
+            "#,
+        )
+        .expect("the membership fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("public")
+            .try_into()
+            .expect("the public schema loads");
+        let mut owners: Vec<(&str, Option<&str>)> = Vec::new();
+        for table in database.tables() {
+            let extension = table.extension(&database).expect("the table is loaded");
+            owners.push((table.table_name(), extension.map(ExtensionLike::name)));
+        }
+        for view in database.views().chain(database.materialized_views()) {
+            let extension = view.extension(&database).expect("the view is loaded");
+            owners.push((view.view_name(), extension.map(ExtensionLike::name)));
+        }
+        for user_type in database.user_defined_types() {
+            let extension = user_type.extension(&database).expect("the type is loaded");
+            owners.push((
+                UserDefinedTypeLike::name(user_type),
+                extension.map(ExtensionLike::name),
+            ));
+        }
+        for member in [
+            "spatial_ref_sys",
+            "geometry_columns",
+            "geography_columns",
+            "geometry",
+        ] {
+            assert!(
+                owners.contains(&(member, Some("postgis"))),
+                "{member} on PostgreSQL {major}: {owners:?}"
+            );
+        }
+        owners.retain(|(name, _)| name.starts_with("member_") || name.starts_with("own_"));
+        owners.sort_unstable();
+        assert_eq!(
+            owners,
+            [
+                ("member_enum", Some("uuid-ossp")),
+                ("member_pair", Some("uuid-ossp")),
+                ("member_snapshot", Some("uuid-ossp")),
+                ("member_table", Some("uuid-ossp")),
+                ("member_view", Some("uuid-ossp")),
+                ("own_pair", None),
+                ("own_snapshot", None),
+                ("own_table", None),
+                ("own_view", None),
+            ],
+            "PostgreSQL {major}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn foreign_key_deferral() {
     for &major in COMPILED_MAJORS {
         let database_name = "foreign_key_deferral";
