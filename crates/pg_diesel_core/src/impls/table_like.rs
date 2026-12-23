@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use sql_traits::{
     errors::LookupError,
     structs::{
-        ActingRole, ForeignTableSource, PartitionBound, ReplicaIdentity, ReplicaIdentityIndex,
-        TablePrivileges,
+        ActingRole, ExtensionGrant, ForeignTableSource, PartitionBound, ReplicaIdentity,
+        ReplicaIdentityIndex, TablePrivileges,
     },
     traits::{DatabaseLike, Metadata, PartitionStrategy, TableLike},
 };
@@ -15,7 +15,9 @@ use sqlparser::ast::Action;
 use super::extension_like::owning_extension;
 use crate::{
     PgDieselDatabase,
-    model_metadata::{PgExtensionEntry, PgTable, ReplicaIdentitySetting, TableMetadata},
+    model_metadata::{
+        PgExtensionEntry, PgExtensionGrant, PgTable, ReplicaIdentitySetting, TableMetadata,
+    },
 };
 
 impl Metadata for PgTable {
@@ -77,6 +79,14 @@ impl TableLike for PgTable {
         database: &'db Self::DB,
     ) -> Result<Option<&'db PgExtensionEntry>, LookupError> {
         owning_extension(metadata(self, database)?.extension(), database)
+    }
+
+    fn extension_privileges<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<impl Iterator<Item = ExtensionGrant<'db>>, LookupError> {
+        let grants = metadata(self, database)?.extension_grants();
+        Ok(grants.iter().map(PgExtensionGrant::as_extension_grant))
     }
 
     fn columns<'db>(

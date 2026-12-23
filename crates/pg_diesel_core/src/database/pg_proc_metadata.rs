@@ -4,7 +4,7 @@ use sql_traits::structs::AggregateKind;
 
 use crate::{
     database::CatalogCache,
-    model_metadata::{PgDataType, RETURNED_COLUMN_MODE},
+    model_metadata::{PgDataType, PgExtensionGrant, RETURNED_COLUMN_MODE},
     models::{PgProc, PgType, ProcAclEntry},
 };
 
@@ -112,6 +112,9 @@ pub struct PgProcMetadata {
     /// The name of the extension whose install script created the function,
     /// or `None` for a function no extension owns.
     extension: Option<String>,
+    /// The privileges each holder had once the extension was installed, empty
+    /// for a function no extension owns.
+    extension_grants: Vec<PgExtensionGrant>,
     /// The `COMMENT ON` text documenting the function.
     description: Option<String>,
 }
@@ -177,6 +180,7 @@ impl PgProcMetadata {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            extension_grants: Vec::new(),
             description: None,
         }
     }
@@ -217,6 +221,21 @@ impl PgProcMetadata {
     #[must_use]
     pub fn extension(&self) -> Option<&str> {
         self.extension.as_deref()
+    }
+
+    /// Records the privileges each holder had once the extension owning the
+    /// function was installed.
+    #[must_use]
+    pub fn with_extension_grants(mut self, extension_grants: Vec<PgExtensionGrant>) -> Self {
+        self.extension_grants = extension_grants;
+        self
+    }
+
+    /// Returns the privileges each holder had once the extension owning the
+    /// function was installed, none for a function no extension owns.
+    #[must_use]
+    pub fn extension_grants(&self) -> &[PgExtensionGrant] {
+        &self.extension_grants
     }
 
     /// Records the `COMMENT ON` text documenting the function.
@@ -478,6 +497,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            extension_grants: Vec::new(),
             description: None,
         };
 
@@ -501,6 +521,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            extension_grants: Vec::new(),
             description: None,
         };
 
@@ -534,6 +555,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            extension_grants: Vec::new(),
             description: None,
         };
 
@@ -568,6 +590,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            extension_grants: Vec::new(),
             description: None,
         };
 
@@ -593,6 +616,7 @@ mod tests {
             bound_functions: Ok(Vec::new()),
             aggregate_kind: None,
             extension: None,
+            extension_grants: Vec::new(),
             description: None,
         };
 

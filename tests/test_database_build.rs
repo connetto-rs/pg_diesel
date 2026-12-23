@@ -18,10 +18,10 @@ use parking_lot::Mutex;
 use pg_diesel::dialect::PostgresDialect;
 use pg_diesel::sqlparser::{
     ast::{
-        ArgMode, ConstraintReferenceMatchKind, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArguments, FunctionCalledOnNull, FunctionSecurity, GeneratedExpressionMode,
-        InTarget, ReferentialAction, SelectItem, SetExpr, Statement, TriggerEvent, TriggerObject,
-        TriggerObjectKind, TriggerPeriod,
+        Action, ArgMode, ConstraintReferenceMatchKind, Expr, Function, FunctionArg,
+        FunctionArgExpr, FunctionArguments, FunctionCalledOnNull, FunctionSecurity,
+        GeneratedExpressionMode, InTarget, ReferentialAction, SelectItem, SetExpr, Statement,
+        TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -36,8 +36,9 @@ use pg_diesel::{
     sql_traits::{
         errors::{LookupError, ObjectKind},
         structs::{
-            AggregateKind, ConstraintDeferral, FunctionKind, IdentifierCase, PrivilegeHolder,
-            SequenceType, TargetName, TransitionTable, TriggerRow, WrittenCall, WrittenRelation,
+            AggregateKind, ConstraintDeferral, ExtensionGrant, FunctionKind, IdentifierCase,
+            PrivilegeHolder, SequenceType, TargetName, TransitionTable, TriggerRow, WrittenCall,
+            WrittenRelation,
         },
         traits::{
             CheckConstraintLike, ColumnCollation, ColumnGrantLike, ColumnLike, DataTypeLike,
@@ -1554,6 +1555,146 @@ async fn table_view_and_type_extension_membership() {
             ],
             "PostgreSQL {major}"
         );
+    }
+}
+
+/// Each holder in `grants`, `PUBLIC` spelled so, beside the privileges it held
+/// and the ones it held with grant option, every one printed as SQL.
+fn installed<'db>(
+    grants: impl Iterator<Item = ExtensionGrant<'db>>,
+) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
+    grants
+        .map(|grant| {
+            let holder = match grant.holder() {
+                PrivilegeHolder::Public => "PUBLIC".to_owned(),
+                PrivilegeHolder::Role(role) => role.to_string(),
+                PrivilegeHolder::SessionPrincipal(principal) => {
+                    panic!("an access list names a stored role, never {principal:?}")
+                }
+            };
+            let printed = |actions: &[Action]| actions.iter().map(ToString::to_string).collect();
+            (
+                holder,
+                (printed(grant.privileges()), printed(grant.grantable())),
+            )
+        })
+        .collect()
+}
+
+/// Extension members beside a table no extension owns, with grants made before
+/// and after each joined its extension. The install script of
+/// `pg_stat_statements` grants `SELECT` on its view to `PUBLIC` and revokes
+/// `EXECUTE` on its reset function.
+const INSTALLED_PRIVILEGES: &str = r#"
+CREATE ROLE install_owner;
+CREATE ROLE install_reader;
+CREATE EXTENSION pg_stat_statements SCHEMA public;
+CREATE EXTENSION "uuid-ossp" SCHEMA public;
+CREATE TABLE public.member_table (id INT, label TEXT);
+CREATE TABLE public.untouched_table (id INT);
+CREATE TABLE public.own_table (id INT);
+CREATE MATERIALIZED VIEW public.member_snapshot AS SELECT 1 AS id;
+ALTER TABLE public.untouched_table OWNER TO install_owner;
+GRANT SELECT ON public.member_table TO install_reader WITH GRANT OPTION;
+GRANT UPDATE (label) ON public.member_table TO install_reader;
+GRANT SELECT ON public.member_snapshot TO install_reader;
+ALTER EXTENSION "uuid-ossp" ADD TABLE public.member_table;
+ALTER EXTENSION "uuid-ossp" ADD TABLE public.untouched_table;
+ALTER EXTENSION "uuid-ossp" ADD MATERIALIZED VIEW public.member_snapshot;
+
+GRANT INSERT ON public.member_table, public.own_table TO PUBLIC;
+GRANT DELETE ON public.pg_stat_statements TO install_reader;
+GRANT EXECUTE ON FUNCTION public.pg_stat_statements_reset TO PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.uuid_generate_v4 FROM PUBLIC;
+"#;
+
+#[tokio::test]
+async fn privileges_an_extension_was_installed_with() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "privileges_an_extension_was_installed_with";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(INSTALLED_PRIVILEGES)
+            .expect("the installation fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("public")
+            .try_into()
+            .expect("the public schema loads");
+
+        let held = |privileges: &[&str], grantable: &[&str]| {
+            let owned = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+            Some::<(Vec<String>, Vec<String>)>((owned(privileges), owned(grantable)))
+        };
+        let on_table = |name| {
+            let privileges = table(&database, name).extension_privileges(&database);
+            installed(privileges.expect("the table is loaded"))
+        };
+        let on_view = |name| {
+            let view = database
+                .views()
+                .chain(database.materialized_views())
+                .find(|view| view.view_name() == name)
+                .expect("the view is recorded");
+            installed(
+                view.extension_privileges(&database)
+                    .expect("the view is loaded"),
+            )
+        };
+        let on_function = |name| {
+            let function = database
+                .functions()
+                .find(|function| function.name() == name)
+                .expect("the function is recorded");
+            installed(
+                function
+                    .extension_privileges(&database)
+                    .expect("the function is loaded"),
+            )
+        };
+
+        let member = on_table("member_table");
+        assert_eq!(member.len(), 2, "PostgreSQL {major}: {member:?}");
+        assert_eq!(
+            member.get("install_reader").cloned(),
+            held(&["SELECT", r#"UPDATE ("label")"#], &["SELECT"]),
+            "PostgreSQL {major}"
+        );
+        let untouched = on_table("untouched_table");
+        assert_eq!(untouched.len(), 1, "PostgreSQL {major}: {untouched:?}");
+        assert!(
+            untouched["install_owner"].0.contains(&"INSERT".to_owned()),
+            "the owner starts with every privilege on PostgreSQL {major}: {untouched:?}"
+        );
+        assert_eq!(on_table("own_table"), BTreeMap::new(), "PostgreSQL {major}");
+
+        let statements = on_view("pg_stat_statements");
+        assert_eq!(statements.len(), 2, "PostgreSQL {major}: {statements:?}");
+        assert_eq!(
+            statements.get("PUBLIC").cloned(),
+            held(&["SELECT"], &[]),
+            "PostgreSQL {major}"
+        );
+        assert_eq!(
+            on_view("member_snapshot").get("install_reader").cloned(),
+            held(&["SELECT"], &[]),
+            "PostgreSQL {major}"
+        );
+
+        let reset = on_function("pg_stat_statements_reset");
+        assert_eq!(reset.len(), 1, "PostgreSQL {major}: {reset:?}");
+        assert!(!reset.contains_key("PUBLIC"), "PostgreSQL {major}");
+        assert_eq!(
+            on_function("uuid_generate_v4").get("PUBLIC").cloned(),
+            held(&["EXECUTE"], &[]),
+            "PostgreSQL {major}"
+        );
+        assert_eq!(on_function("lower"), BTreeMap::new(), "PostgreSQL {major}");
     }
 }
 

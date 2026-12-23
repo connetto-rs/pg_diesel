@@ -119,7 +119,8 @@ fn pool_dir(name: &str) -> PathBuf {
 }
 
 /// Waits until the cluster of slot `index` of the pool in `dir` has stopped,
-/// which its container's exit or its server log reports.
+/// which its container's exit or its server log since the latest start
+/// reports.
 fn wait_until_stopped(dir: &Path, index: usize) {
     let mut command = match ClusterSource::from_env() {
         ClusterSource::Native { .. } => {
@@ -129,8 +130,18 @@ fn wait_until_stopped(dir: &Path, index: usize) {
                 .map(|root| root.join(format!("slot-{index}")).join("postgres.log"))
                 .find(|log| log.exists())
                 .expect("the server log");
+            let latest_start = std::fs::read_to_string(&log)
+                .expect("the server log's text")
+                .lines()
+                .zip(1_usize..)
+                .filter(|(line, _)| line.contains("starting PostgreSQL"))
+                .last()
+                .expect("a server start in the log")
+                .1;
             let mut command = Command::new("tail");
-            command.args(["--follow", "--lines=+1"]).arg(log);
+            command
+                .args(["--follow", &format!("--lines=+{latest_start}")])
+                .arg(log);
             command
         }
         ClusterSource::Image { .. } => {
@@ -347,10 +358,13 @@ fn clusters_stop_once_no_client_connected_for_the_idle_timeout() {
     let leases = [(); 2].map(|()| pool.lease().expect("a lease"));
     let urls = leases.each_ref().map(|lease| lease.url("postgres"));
     drop(leases);
-    for (index, url) in urls.iter().enumerate() {
+    for index in 0..2 {
         wait_until_stopped(&pool_dir(name), index);
+    }
+    // The first lease may hold either slot, so both stop before any URL is tried.
+    for url in urls {
         assert!(
-            PgConnection::establish(url).is_err(),
+            PgConnection::establish(&url).is_err(),
             "the cluster at {url} still runs"
         );
     }
@@ -557,6 +571,93 @@ fn concurrent_leases_hold_distinct_clusters_until_one_is_released() {
     });
     drop(second);
     pool.stop_idle().expect("the clusters stop");
+}
+
+/// The number of threads of this process.
+#[cfg(target_os = "linux")]
+fn thread_count() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .expect("the threads of this process")
+        .count()
+}
+
+/// The variable giving how many leases each process of the waiting test takes.
+#[cfg(target_os = "linux")]
+const WAITING_LEASES: &str = "PG_DIESEL_TESTDB_WAITING_LEASES";
+
+/// One process of the test below, alone so that its threads can be counted,
+/// running only when that test sets [`KILLED_HOLDER_DIR`]. It waits on a pool
+/// of two clusters its parent holds.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run as a child process by waiting_leases_share_a_bounded_number_of_threads"]
+fn waiting_leases() {
+    let Some(dir) = std::env::var_os(KILLED_HOLDER_DIR) else {
+        return;
+    };
+    let waiting: usize = std::env::var(WAITING_LEASES)
+        .expect("the number of leases")
+        .parse()
+        .expect("a number of leases");
+    let pool = Pool::new(
+        ClusterSource::from_env(),
+        PathBuf::from(dir),
+        NonZeroUsize::new(2).expect("a positive pool size"),
+    );
+    let before = thread_count();
+    let hurried = pool.clone().with_lease_timeout(Duration::from_millis(20));
+    for _ in 0..waiting {
+        let refused = hurried.lease();
+        assert!(
+            matches!(refused, Err(TestDbError::Timeout { .. })),
+            "a lease on a full pool: {refused:?}"
+        );
+    }
+    let left = thread_count() - before;
+    assert!(left <= 1, "{left} threads left by leases that timed out");
+    println!("\nwaiting");
+    std::thread::scope(|scope| {
+        for _ in 0..waiting {
+            scope.spawn(|| {
+                let lease = pool.lease().expect("a lease in turn");
+                let threads = thread_count() - before;
+                lease.close().expect("the release");
+                assert!(
+                    threads <= waiting + 1,
+                    "{threads} threads for {waiting} waiting leases"
+                );
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn waiting_leases_share_a_bounded_number_of_threads() {
+    let name = "waiting_leases_share_a_bounded_number_of_threads";
+    let pool = own_pool(name, 2);
+    let held = [(); 2].map(|()| pool.lease().expect("a held lease"));
+    let mut processes = ["8", "1", "1", "1", "1"].map(|leases| {
+        Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["waiting_leases", "--exact", "--ignored", "--nocapture"])
+            .env(KILLED_HOLDER_DIR, pool_dir(name))
+            .env(WAITING_LEASES, leases)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("a waiting process")
+    });
+    let mut outputs = processes
+        .each_mut()
+        .map(|process| BufReader::new(process.stdout.take().expect("the piped output")).lines());
+    let waited = outputs
+        .each_mut()
+        .map(|lines| lines.any(|line| line.is_ok_and(|line| line == "waiting")));
+    drop(held);
+    let ended =
+        processes.map(|mut process| process.wait().expect("the waiting process ends").success());
+    pool.stop_idle().expect("the clusters stop");
+    assert_eq!(waited, [true; 5], "the processes that waited");
+    assert_eq!(ended, [true; 5], "the processes granted every lease");
 }
 
 #[test]

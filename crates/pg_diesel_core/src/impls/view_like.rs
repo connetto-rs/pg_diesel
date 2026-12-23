@@ -2,7 +2,7 @@
 
 use sql_traits::{
     errors::{LookupError, ObjectKind},
-    structs::ViewCheckOption,
+    structs::{ExtensionGrant, ViewCheckOption},
     traits::{DatabaseLike, Metadata, ViewLike},
 };
 use sqlparser::ast::{Action, Query};
@@ -10,7 +10,7 @@ use sqlparser::ast::{Action, Query};
 use super::extension_like::owning_extension;
 use crate::{
     PgDieselDatabase,
-    model_metadata::{PgExtensionEntry, PgViewDefinition},
+    model_metadata::{PgExtensionEntry, PgExtensionGrant, PgViewDefinition},
 };
 
 impl Metadata for PgViewDefinition {
@@ -66,6 +66,14 @@ impl ViewLike for PgViewDefinition {
         database: &'db Self::DB,
     ) -> Result<Option<&'db PgExtensionEntry>, LookupError> {
         owning_extension(held(self, database)?.extension_name(), database)
+    }
+
+    fn extension_privileges<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<impl Iterator<Item = ExtensionGrant<'db>>, LookupError> {
+        let grants = held(self, database)?.extension_grants();
+        Ok(grants.iter().map(PgExtensionGrant::as_extension_grant))
     }
 
     fn owner_privileges<'db>(
