@@ -192,13 +192,15 @@ impl Pool {
     }
 
     /// Takes a cluster no other lease holds, starting it when it is down and
-    /// dropping whatever an earlier holder left on it.
+    /// dropping whatever an earlier holder left on it. A cluster that cannot
+    /// be started, reached or reset is discarded for a new one.
     ///
     /// # Errors
     ///
     /// Returns [`TestDbError::Timeout`] when no cluster comes free within the
     /// lease timeout, [`TestDbError::UnsupportedMajor`] when the cluster runs
-    /// another major than [`MAJOR`], and the error of a failed start or reset.
+    /// another major than [`MAJOR`], and the error of a failed discard or of
+    /// a new cluster's failed start or reset.
     pub fn lease(&self) -> Result<Lease, TestDbError> {
         std::fs::create_dir_all(&self.root).map_err(|source| TestDbError::Io {
             action: "creating",
@@ -207,18 +209,23 @@ impl Pool {
         })?;
         let (index, lock) = self.lock_slot()?;
         self.discard_clone(index)?;
-        let (endpoint, mut admin) = if let Ok(connected) = self.connect_running(index) {
-            connected
-        } else {
-            // The idle cluster may be stopping itself. The second start reports what else fails.
-            let _ = cluster::stop(&self.source, &self.root, index);
-            self.connect_running(index)?
+        let kept = self
+            .connect_running(index)
+            .or_else(|_| {
+                // The idle cluster may be stopping itself. The second start reports what else fails.
+                let _ = cluster::stop(&self.source, &self.root, index);
+                self.connect_running(index)
+            })
+            .and_then(Self::reset_supported);
+        let endpoint = match kept {
+            Ok(endpoint) => endpoint,
+            Err(error @ TestDbError::UnsupportedMajor { .. }) => return Err(error),
+            Err(_) => {
+                cluster::discard(&self.source, &self.root, index)?;
+                self.connect_running(index)
+                    .and_then(Self::reset_supported)?
+            }
         };
-        let found = ServerVersion::load(&mut admin)?.major();
-        if found != MAJOR {
-            return Err(TestDbError::UnsupportedMajor { found });
-        }
-        reset::run(endpoint, admin)?;
         Ok(Lease {
             pool: self.clone(),
             index,
@@ -242,6 +249,19 @@ impl Pool {
             cluster::RUNNING_LOCK
         ))?;
         Ok((endpoint, admin))
+    }
+
+    /// Resets the cluster at `endpoint` through `admin`, refusing one of
+    /// another major than [`MAJOR`].
+    fn reset_supported(
+        (endpoint, mut admin): (Endpoint, PgConnection),
+    ) -> Result<Endpoint, TestDbError> {
+        let found = ServerVersion::load(&mut admin)?.major();
+        if found != MAJOR {
+            return Err(TestDbError::UnsupportedMajor { found });
+        }
+        reset::run(endpoint, admin)?;
+        Ok(endpoint)
     }
 
     /// The file marking slot `index` as holding a promoted clone, which

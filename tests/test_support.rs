@@ -319,6 +319,35 @@ fn a_lease_leaves_nothing_for_the_next_holder() {
     pool.stop_idle().expect("the clusters stop");
 }
 
+#[test]
+fn a_cluster_missing_a_database_initdb_made_serves_the_next_lease() {
+    let pool = own_pool(
+        "a_cluster_missing_a_database_initdb_made_serves_the_next_lease",
+        1,
+    );
+    for (missing, connected) in [("postgres", "template1"), ("template1", "postgres")] {
+        let lease = pool.lease().expect("a lease");
+        let mut connection =
+            PgConnection::establish(&lease.url(connected)).expect("the other database");
+        // `DROP DATABASE` refuses to share a query string with another statement.
+        for statement in [
+            format!("ALTER DATABASE {missing} IS_TEMPLATE false"),
+            format!("DROP DATABASE {missing} WITH (FORCE)"),
+        ] {
+            connection
+                .batch_execute(&statement)
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        drop(connection);
+        drop(lease);
+        let lease = pool
+            .lease()
+            .unwrap_or_else(|error| panic!("the lease without {missing}: {error}"));
+        assert_pristine(&lease);
+    }
+    pool.stop_idle().expect("the clusters stop");
+}
+
 /// The holder the test below kills, running only when that test sets
 /// [`KILLED_HOLDER_DIR`].
 #[test]
