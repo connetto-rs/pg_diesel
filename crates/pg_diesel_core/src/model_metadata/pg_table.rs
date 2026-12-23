@@ -303,9 +303,10 @@ impl PgTable {
         version: crate::database::ServerVersion,
         denylist_types: &[String],
         cache: &crate::database::CatalogCache,
+        shared: &mut crate::database::PgSharedObjects,
     ) -> Result<crate::models::LoadedTable, crate::models::TableMetadataError> {
         self.model
-            .metadata(self, rows, version, denylist_types, cache)
+            .metadata(self, rows, version, denylist_types, cache, shared)
     }
 }
 

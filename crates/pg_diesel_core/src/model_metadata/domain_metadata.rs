@@ -8,7 +8,7 @@ use crate::model_metadata::PgFunction;
 /// The functions the calls of a domain's default and checks may reach,
 /// resolved under the search path `pg_get_expr` printed them under, and the
 /// `COMMENT ON` text documenting the domain and each check.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DomainMetadata {
     /// The call record of the default expression.
     default_calls: ExpressionCalls<PgFunction>,

@@ -23,7 +23,8 @@ use crate::{
     PgDieselDatabase,
     database::{
         AclColumnGrant, AclSchemaGrant, AclTableGrant, CatalogCache, CatalogDomain,
-        FIRST_NORMAL_OBJECT_ID, PgCatalogMetadata, PgDatabaseBuildError, ServerVersion,
+        FIRST_NORMAL_OBJECT_ID, PgCatalogMetadata, PgDatabaseBuildError, PgSharedObjects,
+        ServerVersion,
         catalog_cache::CatalogCacheRows,
         type_facts::{PgTypeCatalog, TypeFactsRows},
     },
@@ -472,11 +473,31 @@ fn view_facts_for(
 impl TryFrom<PgCatalogRows> for PgDieselDatabase {
     type Error = PgDatabaseBuildError;
 
+    fn try_from(rows: PgCatalogRows) -> Result<Self, Self::Error> {
+        rows.assemble(&mut PgSharedObjects::default())
+    }
+}
+
+impl PgCatalogRows {
+    /// Assembles the database these rows describe, with no connection,
+    /// holding every object `shared` holds unchanged from the last read
+    /// assembled with it.
+    ///
+    /// The database is the one [`PgDieselDatabase::try_from`] answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgDatabaseBuildError::RowFormatVersion`] when the rows have
+    /// another format than [`CATALOG_ROWS_FORMAT_VERSION`], and another
+    /// [`PgDatabaseBuildError`] when a row cannot be represented.
     #[expect(
         clippy::too_many_lines,
         reason = "assembly adds every kind of catalog object to one builder in dependency order"
     )]
-    fn try_from(rows: PgCatalogRows) -> Result<Self, Self::Error> {
+    pub fn assemble(
+        self,
+        shared: &mut PgSharedObjects,
+    ) -> Result<PgDieselDatabase, PgDatabaseBuildError> {
         let PgCatalogRows {
             header,
             selection,
@@ -509,13 +530,14 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
             schema_grants,
             column_grants,
             stored,
-        } = rows;
+        } = self;
         if header.format_version != CATALOG_ROWS_FORMAT_VERSION {
             return Err(PgDatabaseBuildError::RowFormatVersion {
                 found: header.format_version,
                 expected: CATALOG_ROWS_FORMAT_VERSION,
             });
         }
+        shared.begin_read();
         let version = header.server_version;
         let mut generic_builder = GenericDBBuilder::new(selection.catalog.clone(), PostgresDialect);
         for schema in schemas {
@@ -524,7 +546,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
         let mut table_rows = TableRows::from_rows(table_rows);
         let mut view_facts =
             view_facts_by_name(view_facts, version, header.temporary_schema.as_deref());
-        let cache = CatalogCache::from_rows(cache);
+        let cache = CatalogCache::from_rows(cache, shared);
 
         let owned_search_path: Vec<(String, bool)> = header
             .search_path
@@ -536,7 +558,10 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
             .map(|(schema, quoted)| (schema.as_str(), *quoted))
             .collect();
 
-        let roles: Vec<Arc<PgRole>> = roles.into_iter().map(Arc::new).collect();
+        let roles: Vec<Arc<PgRole>> = roles
+            .into_iter()
+            .map(|role| shared.share(role.oid, role))
+            .collect();
 
         // Functions come first: other objects reference them.
         let mut function_acls = functions.execute_grants.into_iter().fold(
@@ -597,7 +622,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 let parsed = parse_argument_defaults(&pg_function, printed)?;
                 pg_function = pg_function.with_argument_defaults(parsed);
             }
-            loaded.push((Arc::new(pg_function), metadata));
+            loaded.push((shared.share(pg_function.oid(), pg_function), metadata));
         }
         let functions: Vec<Arc<PgFunction>> = loaded
             .iter()
@@ -624,10 +649,11 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 ),
                 None => metadata,
             };
+            let metadata = shared.share(function.oid(), metadata);
             generic_builder = generic_builder.add_function(function, metadata);
         }
         let (operators, casts, types) = {
-            let mut objects = CatalogObjects::new(&cache, &functions);
+            let mut objects = CatalogObjects::new(&cache, &functions, shared);
             (
                 PgOperatorEntry::from_models(operators, &mut objects)?,
                 PgCastEntry::from_models(casts, &mut objects)?,
@@ -636,7 +662,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
         };
         let sequences: Vec<Arc<PgSequenceEntry>> = PgSequenceEntry::from_rows(sequences)
             .into_iter()
-            .map(Arc::new)
+            .map(|sequence| shared.share(sequence.oid(), sequence))
             .collect();
         let identity_sequences = PgSequenceEntry::identity_sequences(&sequences);
         let mut relation_descriptions: HashMap<u32, String> =
@@ -654,21 +680,27 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 .facts
                 .get(&oid)
                 .ok_or(diesel::result::Error::NotFound)?;
-            loaded_tables.push(Arc::new(PgTable::new(row, facts)?));
+            loaded_tables.push((oid, shared.share(oid, PgTable::new(row, facts)?)));
         }
 
-        loaded_tables.sort_by(|left, right| {
+        loaded_tables.sort_by(|(_, left), (_, right)| {
             (left.schema(), left.name()).cmp(&(right.schema(), right.name()))
         });
 
         let mut policies_by_role: HashMap<String, Vec<Arc<PgPolicy>>> = HashMap::new();
 
-        for table in loaded_tables {
+        for (table_oid, table) in loaded_tables {
             let LoadedTable {
                 metadata: table_metadata,
                 foreign_keys,
                 policies,
-            } = table.metadata(&mut table_rows, version, &selection.denylist_types, &cache)?;
+            } = table.metadata(
+                &mut table_rows,
+                version,
+                &selection.denylist_types,
+                &cache,
+                shared,
+            )?;
 
             for column in table_metadata.column_arcs() {
                 let metadata = table_metadata
@@ -700,17 +732,21 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                             ))
                             .map(|sequence| Arc::clone(sequence)),
                     );
+                let metadata = shared.share((table_oid, column.column_name()), metadata);
                 generic_builder = generic_builder.add_column(Arc::clone(column), metadata);
             }
 
             for check_constraint in table_metadata.check_constraint_arcs() {
                 let metadata =
                     check_constraint.metadata(&table_metadata, &functions_by_name, &search_path);
+                let metadata = shared.share((table_oid, check_constraint.name()), metadata);
                 generic_builder =
                     generic_builder.add_check_constraint(Arc::clone(check_constraint), metadata);
             }
 
             for (foreign_key, metadata) in foreign_keys {
+                let metadata =
+                    shared.share((table_oid, &foreign_key.model().constraint_name), metadata);
                 generic_builder = generic_builder.add_foreign_key(foreign_key, metadata);
             }
 
@@ -718,6 +754,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 let description = relation_descriptions.remove(&index.oid());
                 let metadata =
                     index_metadata(index, &table, description, &functions_by_name, &search_path);
+                let metadata = shared.share(index.oid(), metadata);
                 generic_builder = generic_builder.add_unique_index(Arc::clone(index), metadata);
             }
 
@@ -725,6 +762,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 let description = relation_descriptions.remove(&index.oid());
                 let metadata =
                     index_metadata(index, &table, description, &functions_by_name, &search_path);
+                let metadata = shared.share(index.oid(), metadata);
                 generic_builder = generic_builder.add_exclusion_index(Arc::clone(index), metadata);
             }
 
@@ -732,6 +770,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 let description = relation_descriptions.remove(&index.oid());
                 let metadata =
                     index_metadata(index, &table, description, &functions_by_name, &search_path);
+                let metadata = shared.share(index.oid(), metadata);
                 generic_builder = generic_builder.add_index(Arc::clone(index), metadata);
             }
 
@@ -765,9 +804,11 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                     roles,
                 );
 
+                let metadata = shared.share(policy.oid(), metadata);
                 generic_builder = generic_builder.add_policy(policy, metadata);
             }
 
+            let table_metadata = shared.share(table_oid, table_metadata);
             generic_builder = generic_builder.add_table(table, table_metadata)?;
         }
 
@@ -777,8 +818,10 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 view.schemaname.as_deref(),
                 view.viewname.as_deref(),
             );
-            generic_builder =
-                generic_builder.add_view(Arc::new(PgViewDefinition::plain(view, facts)?), ());
+            generic_builder = generic_builder.add_view(
+                shared.share_value(PgViewDefinition::plain(view, facts)?),
+                (),
+            );
         }
         let mut loaded_materialized_views = Vec::new();
         for view in materialized_views {
@@ -788,8 +831,10 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 view.matviewname.as_deref(),
             );
             let oid = oid.ok_or(diesel::result::Error::NotFound)?;
-            loaded_materialized_views
-                .push((oid, Arc::new(PgViewDefinition::materialized(view, facts)?)));
+            loaded_materialized_views.push((
+                oid,
+                shared.share(oid, PgViewDefinition::materialized(view, facts)?),
+            ));
         }
         let (mut view_attributes, mut view_indices) = materialized_view_indexes.into_maps();
         for (oid, view) in loaded_materialized_views {
@@ -801,8 +846,9 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 let description = relation_descriptions.remove(&index.oid());
                 let metadata =
                     index_metadata(&index, &view, description, &functions_by_name, &search_path);
-                generic_builder =
-                    generic_builder.add_materialized_view_index(Arc::new(index), metadata);
+                let metadata = shared.share(index.oid(), metadata);
+                let index = shared.share(index.oid(), index);
+                generic_builder = generic_builder.add_materialized_view_index(index, metadata);
             }
             generic_builder = generic_builder.add_materialized_view(view, ());
         }
@@ -813,16 +859,15 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
         }
 
         for row in rules {
-            generic_builder = generic_builder.add_rule(
-                Arc::new(PgRuleEntry::new(row, header.temporary_schema.as_deref())?),
-                (),
-            );
+            let rule = PgRuleEntry::new(row, header.temporary_schema.as_deref())?;
+            generic_builder = generic_builder.add_rule(shared.share(rule.oid(), rule), ());
         }
 
         for mut row in triggers {
             let description = row.description.take();
-            generic_builder =
-                generic_builder.add_trigger(Arc::new(TriggerMetadata::new(row)?), description);
+            let trigger = TriggerMetadata::new(row)?;
+            let trigger = shared.share(trigger.oid, trigger);
+            generic_builder = generic_builder.add_trigger(trigger, description);
         }
 
         for extension in extensions {
@@ -857,9 +902,10 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 .schemas
                 .iter()
                 .any(|schema| schema == domain.schema());
-            let entry = Arc::new(domain);
+            let entry = shared.share(domain.oid(), domain);
             let unlisted = if listed {
-                generic_builder = generic_builder.add_domain(Arc::clone(&entry), metadata);
+                generic_builder = generic_builder
+                    .add_domain(Arc::clone(&entry), shared.share(entry.oid(), metadata));
                 None
             } else {
                 Some(metadata)
@@ -873,8 +919,8 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
 
         for user_defined_type in PgUserDefinedType::from_rows(user_defined_types, &cache)? {
             let description = type_descriptions.remove(&user_defined_type.oid());
-            generic_builder =
-                generic_builder.add_user_defined_type(Arc::new(user_defined_type), description);
+            let user_defined_type = shared.share(user_defined_type.oid(), user_defined_type);
+            generic_builder = generic_builder.add_user_defined_type(user_defined_type, description);
         }
 
         let mut role_memberships: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -901,6 +947,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 .unwrap_or_default();
 
             let metadata = crate::model_metadata::RoleMetadata::new(member_of, policies);
+            let metadata = shared.share(role_oid, metadata);
             generic_builder = generic_builder.add_role(Arc::clone(role_rc), metadata);
         }
 
@@ -947,7 +994,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                     None,
                     rows.iter().all(|row| row.is_grantable),
                 );
-                generic_builder = generic_builder.add_table_grant(Arc::new(grant), ());
+                generic_builder = generic_builder.add_table_grant(shared.share_value(grant), ());
                 continue;
             }
             for row in rows {
@@ -965,7 +1012,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                     Some(action),
                     row.is_grantable,
                 );
-                generic_builder = generic_builder.add_table_grant(Arc::new(grant), ());
+                generic_builder = generic_builder.add_table_grant(shared.share_value(grant), ());
             }
         }
 
@@ -986,7 +1033,7 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 Some(action),
                 row.is_grantable,
             );
-            generic_builder = generic_builder.add_table_grant(Arc::new(grant), ());
+            generic_builder = generic_builder.add_table_grant(shared.share_value(grant), ());
         }
 
         for row in column_grants {
@@ -1008,17 +1055,17 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
                 action,
                 row.is_grantable,
             );
-            generic_builder = generic_builder.add_column_grant(Arc::new(grant), ());
+            generic_builder = generic_builder.add_column_grant(shared.share_value(grant), ());
         }
 
         Ok(generic_builder
             .with_search_path(owned_search_path)
             .into_database(Some(Arc::new(PgCatalogMetadata {
-                operators: operators.into(),
-                casts: casts.into(),
+                operators: shared.share((), operators),
+                casts: shared.share((), casts),
                 types,
                 domains: catalog_domains.into(),
-                stored: crate::model_metadata::StoredExpressions::from_rows(stored, &cache),
+                stored: crate::model_metadata::StoredExpressions::from_rows(stored, &cache, shared),
                 cache,
                 server: Some(version),
             }))))

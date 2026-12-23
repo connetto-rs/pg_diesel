@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use sql_traits::structs::TargetName;
 
-use crate::database::CatalogCache;
+use crate::database::{CatalogCache, PgSharedObjects};
 
 use super::PgFunction;
 
@@ -34,11 +34,17 @@ pub(crate) struct CatalogObjects<'a> {
     types: HashMap<u32, Arc<CatalogIdentity>>,
     /// The exact loaded functions, by OID.
     functions: HashMap<u32, &'a Arc<PgFunction>>,
+    /// The objects of the last read.
+    pub(crate) shared: &'a mut PgSharedObjects,
 }
 
 impl<'a> CatalogObjects<'a> {
     /// Indexes loaded functions for operator and cast resolution.
-    pub(crate) fn new(cache: &'a CatalogCache, functions: &'a [Arc<PgFunction>]) -> Self {
+    pub(crate) fn new(
+        cache: &'a CatalogCache,
+        functions: &'a [Arc<PgFunction>],
+        shared: &'a mut PgSharedObjects,
+    ) -> Self {
         Self {
             cache,
             namespaces: HashMap::new(),
@@ -47,6 +53,7 @@ impl<'a> CatalogObjects<'a> {
                 .iter()
                 .map(|function| (function.oid(), function))
                 .collect(),
+            shared,
         }
     }
 
@@ -66,10 +73,14 @@ impl<'a> CatalogObjects<'a> {
             return Some(Arc::clone(identity));
         }
         let model = self.cache.pg_type(oid)?;
-        let identity = Arc::new(CatalogIdentity {
-            schema: self.namespace(model.typnamespace)?,
-            name: model.typname.clone(),
-        });
+        let schema = self.namespace(model.typnamespace)?;
+        let identity = self.shared.share(
+            oid,
+            CatalogIdentity {
+                schema,
+                name: model.typname.clone(),
+            },
+        );
         self.types.insert(oid, Arc::clone(&identity));
         Some(identity)
     }

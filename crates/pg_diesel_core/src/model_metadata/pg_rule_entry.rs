@@ -97,6 +97,12 @@ pub struct PgRuleEntry {
 }
 
 impl PgRuleEntry {
+    /// Returns the OID of the rule.
+    #[must_use]
+    pub(crate) fn oid(&self) -> u32 {
+        self.oid
+    }
+
     /// Returns the name of the rule.
     #[must_use]
     pub fn name(&self) -> &str {

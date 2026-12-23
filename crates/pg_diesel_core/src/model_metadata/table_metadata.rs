@@ -67,7 +67,7 @@ pub struct TableMetadataDetails {
     pub replica_identity: ReplicaIdentitySetting,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 /// Rich metadata about a `PostgreSQL` table.
 pub struct TableMetadata {
     /// The underlying table metadata.

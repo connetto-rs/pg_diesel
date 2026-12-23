@@ -10,7 +10,7 @@ use sqlparser::{
 };
 
 use crate::{
-    database::{CatalogCache, KeyColumnUsageMetadata, ServerVersion},
+    database::{CatalogCache, KeyColumnUsageMetadata, PgSharedObjects, ServerVersion},
     impls::string_to_action,
     model_metadata::{
         CheckDefinitionError, ColumnExpression, ColumnMetadata, IndexDefinitionError,
@@ -293,6 +293,7 @@ impl Table {
         version: ServerVersion,
         denylist_types: &[String],
         cache: &CatalogCache,
+        shared: &mut PgSharedObjects,
     ) -> Result<LoadedTable, TableMetadataError> {
         let oid = rows.oid(self).ok_or(diesel::result::Error::NotFound)?;
         let facts = rows
@@ -349,15 +350,18 @@ impl Table {
                 attribute.name.clone(),
                 ColumnMetadata::new(Arc::clone(table), description, collation),
             );
-            sql_metadata.add_column(Arc::new(PgColumn::new(
-                self, attribute, data_type, not_null, serial, identity, expression,
-            )));
+            sql_metadata.add_column(shared.share(
+                (oid, attribute.number),
+                PgColumn::new(
+                    self, attribute, data_type, not_null, serial, identity, expression,
+                ),
+            ));
         }
         for check_constraint in PgCheckConstraint::from_rows(
             table,
             rows.check_constraints.remove(&oid).unwrap_or_default(),
         )? {
-            sql_metadata.add_check_constraint(Arc::new(check_constraint));
+            sql_metadata.add_check_constraint(shared.share_value(check_constraint));
         }
         let mut foreign_key_constraints = rows
             .foreign_key_constraints
@@ -374,7 +378,7 @@ impl Table {
             let Some(constraint) = foreign_key_constraints.remove(&usage.constraint_name) else {
                 continue;
             };
-            let foreign_key = Arc::new(PgForeignKey::new(
+            let foreign_key = shared.share_value(PgForeignKey::new(
                 usage,
                 constraint.referenced_schema,
                 constraint.referenced_name,
@@ -397,24 +401,25 @@ impl Table {
             if row.constraint_backed {
                 let constraint = rows.index_constraints.remove(&row.index.indexrelid);
                 let exclusion = row.index.indisexclusion;
-                let index = Arc::new(PgIndexEntry::from_catalog(
-                    row,
-                    self.table_schema.clone(),
-                    &attributes,
-                    constraint,
-                )?);
+                let index = shared.share(
+                    row.index.indexrelid,
+                    PgIndexEntry::from_catalog(
+                        row,
+                        self.table_schema.clone(),
+                        &attributes,
+                        constraint,
+                    )?,
+                );
                 if exclusion {
                     sql_metadata.add_exclusion_index(index);
                 } else {
                     sql_metadata.add_unique_index(index);
                 }
             } else {
-                sql_metadata.add_index(Arc::new(PgIndexEntry::from_catalog(
-                    row,
-                    self.table_schema.clone(),
-                    &attributes,
-                    None,
-                )?));
+                sql_metadata.add_index(shared.share(
+                    row.index.indexrelid,
+                    PgIndexEntry::from_catalog(row, self.table_schema.clone(), &attributes, None)?,
+                ));
             }
         }
         let mut primary_key_columns = Vec::new();
@@ -438,14 +443,17 @@ impl Table {
                 .filter_map(|oid| cache.role(*oid))
                 .map(ToOwned::to_owned)
                 .collect();
-            let policy = Arc::new(PgPolicy::new(
+            let policy = shared.share(
                 row.oid,
-                row.name,
-                &row.command,
-                row.permissive,
-                &row.roles,
-                Arc::clone(table),
-            ));
+                PgPolicy::new(
+                    row.oid,
+                    row.name,
+                    &row.command,
+                    row.permissive,
+                    &row.roles,
+                    Arc::clone(table),
+                ),
+            );
             policies.push(Arc::clone(&policy));
             policy_definitions.push((
                 policy,

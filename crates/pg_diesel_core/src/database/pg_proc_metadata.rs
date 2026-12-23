@@ -81,7 +81,7 @@ pub enum ExecuteHolder {
     Role(u32),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 /// Struct collecting metadata about a `PostgreSQL` function represented by a
 /// [`PgProc`] entry.
 pub struct PgProcMetadata {

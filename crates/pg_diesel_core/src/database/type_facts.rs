@@ -22,13 +22,13 @@ use super::CatalogCache;
 #[derive(Debug, Default)]
 pub(super) struct PgTypeCatalog {
     /// Entries sharing their identities with operator and cast signatures.
-    entries: Box<[PgTypeFacts]>,
+    entries: Arc<Vec<Arc<PgTypeFacts>>>,
     /// The reading session's temporary schema, when allocated.
     temporary_schema: Option<Arc<str>>,
 }
 
 /// A domain's flattened base and inherited type modifier.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct PgDomainFacts {
     /// The first base that is not a domain.
     base: Arc<CatalogIdentity>,
@@ -37,7 +37,7 @@ struct PgDomainFacts {
 }
 
 /// Owned identities and scalar conversion facts for one catalog row.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct PgTypeFacts {
     /// The OID `pg_type` records the type under.
     oid: u32,
@@ -101,7 +101,7 @@ impl PgTypeCatalog {
             let [category] = row.typcategory.as_bytes() else {
                 return Err(Error::DeserializationError("invalid type category".into()));
             };
-            entries.push(PgTypeFacts {
+            let facts = PgTypeFacts {
                 oid: row.oid,
                 identity: objects.type_identity(row.oid).ok_or(Error::NotFound)?,
                 kind: match row.typtype.as_str() {
@@ -125,11 +125,12 @@ impl PgTypeCatalog {
                 array_type: (row.typarray != 0)
                     .then(|| objects.type_identity(row.typarray).ok_or(Error::NotFound))
                     .transpose()?,
-            });
+            };
+            entries.push(objects.shared.share(row.oid, facts));
         }
         entries.sort_unstable_by(|left, right| left.identity.cmp(&right.identity));
         Ok(Self {
-            entries: entries.into_boxed_slice(),
+            entries: objects.shared.share((), entries),
             temporary_schema: objects.namespace(temporary_namespace),
         })
     }
@@ -181,7 +182,7 @@ impl PgTypeCatalog {
                         .then_with(|| entry.identity.name.as_str().cmp(written.as_ref()))
                 })
                 .ok()?;
-            Some(&self.entries[index])
+            Some(self.entries[index].as_ref())
         };
         if let Some(schema) = name.schema() {
             return qualified(schema, name.schema_is_quoted());

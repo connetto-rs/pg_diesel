@@ -33,7 +33,7 @@ const TYPE_TRUNCATE: i16 = 32;
 /// The trigger runs instead of the statement that fires it.
 const TYPE_INSTEAD: i16 = 64;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 /// A `pg_trigger` row with the facts its `tgtype` mask and `tgattr` record.
 pub struct TriggerMetadata {
     /// The OID of the trigger.
