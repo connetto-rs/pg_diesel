@@ -58,19 +58,18 @@ impl PgExtensionGrant {
         let mut grants: HashMap<u32, Vec<Self>> = HashMap::new();
         for row in rows {
             let action = installed_action(&row)?;
+            let grantable = row.is_grantable.then(|| action.clone());
             let object = grants.entry(row.object_oid).or_default();
-            if object.last().is_none_or(|last| last.holder != row.grantee) {
-                object.push(Self {
-                    holder: row.grantee,
-                    privileges: Vec::new(),
-                    grantable: Vec::new(),
-                });
-            }
-            if let Some(grant) = object.last_mut() {
-                if row.is_grantable {
-                    grant.grantable.push(action.clone());
+            match object.last_mut() {
+                Some(grant) if grant.holder == row.grantee => {
+                    grant.privileges.push(action);
+                    grant.grantable.extend(grantable);
                 }
-                grant.privileges.push(action);
+                _ => object.push(Self {
+                    holder: row.grantee,
+                    privileges: vec![action],
+                    grantable: grantable.into_iter().collect(),
+                }),
             }
         }
         Ok(grants)
