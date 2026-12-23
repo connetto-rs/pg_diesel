@@ -11,9 +11,10 @@ use pg_diesel::{
     database::{PgCatalogRows, PgDieselDatabaseBuilder, PgSharedObjects},
     model_metadata::PgTable,
 };
-use sql_traits::traits::{DatabaseLike, FunctionLike, TableLike};
+use sql_traits::traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike};
+use sqlparser::ast::Expr;
 use testcontainers::{
-    GenericImage, ImageExt,
+    ContainerAsync, GenericImage, ImageExt,
     core::{IntoContainerPort, WaitFor},
     runners::AsyncRunner,
 };
@@ -46,8 +47,19 @@ fn columns(database: &PgDieselDatabase, name: &str) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
-async fn consecutive_reads_hold_unchanged_objects_once() {
+/// The `USING` tree of the policy `name` of `database`.
+fn using<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database Expr {
+    database
+        .policies()
+        .find(|policy| policy.name() == name)
+        .expect("the policy is read")
+        .using_expression(database)
+        .expect("the policy is in the database")
+        .expect("the policy has a USING clause")
+}
+
+/// A `PostgreSQL` server of its own and a connection to it.
+async fn server() -> (ContainerAsync<GenericImage>, PgConnection) {
     let container = GenericImage::new("postgres", "18.7")
         .with_exposed_port(5432.tcp())
         .with_wait_for(WaitFor::message_on_stderr(
@@ -61,10 +73,62 @@ async fn consecutive_reads_hold_unchanged_objects_once() {
         .get_host_port_ipv4(5432)
         .await
         .expect("published port");
-    let mut connection = PgConnection::establish(&format!(
+    let connection = PgConnection::establish(&format!(
         "postgres://postgres:password@localhost:{port}/postgres"
     ))
     .expect("connection");
+    (container, connection)
+}
+
+#[tokio::test]
+async fn policies_of_one_text_hold_one_tree() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.one (amount int);
+             CREATE TABLE app.two (amount int);
+             CREATE POLICY first ON app.one USING (amount > 1) WITH CHECK (amount > 1);
+             CREATE POLICY second ON app.two USING (amount > 1);
+             CREATE POLICY rewritten ON app.two USING (amount > 1);",
+        )
+        .expect("the schema is created");
+
+    let mut shared = PgSharedObjects::default();
+    let before = rows(&mut connection)
+        .assemble(&mut shared)
+        .expect("the first read assembles");
+    let tree = using(&before, "first");
+    assert_eq!(tree.to_string(), "(amount > 1)");
+    assert!(ptr::eq(tree, using(&before, "second")));
+    let check = before
+        .policies()
+        .find(|policy| policy.name() == "first")
+        .expect("the policy is read")
+        .check_expression(&before)
+        .expect("the policy is in the database")
+        .expect("the policy has a WITH CHECK clause");
+    assert!(ptr::eq(tree, check));
+
+    connection
+        .batch_execute(
+            "ALTER POLICY first ON app.one TO pg_monitor;
+             ALTER POLICY rewritten ON app.two USING (amount > 2);",
+        )
+        .expect("the policies change");
+    let after = rows(&mut connection)
+        .assemble(&mut shared)
+        .expect("the second read assembles");
+    // `first` applies to another role now, yet its text is the one read before.
+    assert!(ptr::eq(tree, using(&after, "first")));
+    assert!(ptr::eq(tree, using(&after, "second")));
+    assert_eq!(using(&after, "rewritten").to_string(), "(amount > 2)");
+    assert_eq!(using(&before, "rewritten").to_string(), "(amount > 1)");
+}
+
+#[tokio::test]
+async fn consecutive_reads_hold_unchanged_objects_once() {
+    let (_container, mut connection) = server().await;
     connection
         .batch_execute(
             "CREATE SCHEMA app;

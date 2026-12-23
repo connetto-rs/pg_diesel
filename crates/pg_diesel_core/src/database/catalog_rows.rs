@@ -794,12 +794,14 @@ impl PgCatalogRows {
             }
 
             for (policy, definition) in policies {
-                let parse_expr = |sql: Option<String>| -> Option<Expr> {
-                    Parser::new(&PostgreSqlDialect {})
-                        .try_with_sql(&sql?)
-                        .ok()?
-                        .parse_expr()
-                        .ok()
+                let mut parse_expr = |printed: Option<String>| {
+                    shared.expression(printed?, |sql| {
+                        Parser::new(&PostgreSqlDialect {})
+                            .try_with_sql(sql)
+                            .ok()?
+                            .parse_expr()
+                            .ok()
+                    })
                 };
 
                 let using_expression = parse_expr(definition.using);
@@ -816,8 +818,16 @@ impl PgCatalogRows {
                 }
 
                 let metadata = crate::model_metadata::PolicyMetadata::new(
-                    expression_calls(using_expression.as_ref(), &functions_by_name, &search_path),
-                    expression_calls(check_expression.as_ref(), &functions_by_name, &search_path),
+                    expression_calls(
+                        using_expression.as_deref(),
+                        &functions_by_name,
+                        &search_path,
+                    ),
+                    expression_calls(
+                        check_expression.as_deref(),
+                        &functions_by_name,
+                        &search_path,
+                    ),
                     using_expression,
                     check_expression,
                     roles,
