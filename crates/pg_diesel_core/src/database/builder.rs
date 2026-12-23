@@ -25,12 +25,12 @@ use crate::{
     model_metadata::{
         DomainDefinitionError, DomainRows, IndexDefinitionError, PgCastEntry, PgExtensionEntry,
         PgOperatorEntry, PgRuleEntry, PgSchema, PgTableError, PgUserDefinedType,
-        RuleDefinitionError, SequenceRows, StoredExpressionRows, TriggerDefinitionError,
+        RuleDefinitionError, RuleRow, SequenceRows, StoredExpressionRows, TriggerDefinitionError,
         TriggerMetadata, UserDefinedTypeError, ViewDefinitionError,
     },
     models::{
-        PgDbRoleSetting, PgMatview, PgProc, PgRole, PgView, RelationIndexRows, RoleSettingError,
-        Table, TableCatalogRows, TableMetadataError,
+        BoundDefinitionRow, PgDbRoleSetting, PgMatview, PgProc, PgRole, PgView, RelationIndexRows,
+        RoleSettingError, Table, TableCatalogRows, TableMetadataError,
     },
 };
 
@@ -79,6 +79,26 @@ fn under_empty_search_path<T>(
     let rolled_back = Transactions::rollback_transaction(connection);
     let rows = rows?;
     rolled_back.map(|()| rows)
+}
+
+/// The rows whose definitions the server prints under an empty
+/// `search_path`, and the reach of a table selection, which those of the
+/// functions depend on.
+struct QualifiedRows {
+    /// What `pg_class` records about each view and materialized view.
+    view_facts: Vec<ViewFactsRow>,
+    /// The views of the schemas read.
+    views: Vec<PgView>,
+    /// The materialized views of the schemas read.
+    materialized_views: Vec<PgMatview>,
+    /// The rules of the relations read.
+    rules: Vec<RuleRow>,
+    /// What a table selection reaches, `None` when every table is read.
+    reach: Option<CatalogReach>,
+    /// The OIDs of the functions in `reach`.
+    function_filter: Option<Vec<u32>>,
+    /// The definitions of the functions whose body `PostgreSQL` bound.
+    bound_definitions: Vec<BoundDefinitionRow>,
 }
 
 /// The `pg_depend` rows of the rewrite rules of the `pg_class` row.
@@ -396,29 +416,59 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             }
         };
         let table_rows = TableCatalogRows::fetch(&tables, version, connection)?;
+        let table_oids: Option<Vec<u32>> = match &self.tables {
+            Some(_) => Some(
+                tables
+                    .iter()
+                    .map(|table| table_rows.oid(table).ok_or(diesel::result::Error::NotFound))
+                    .collect::<Result<_, _>>()?,
+            ),
+            None => None,
+        };
         // A definition read under the session's path leaves bare whatever
         // the path reaches, which a stored definition would bind to the
         // default schema.
-        let (view_facts, views, materialized_views) =
-            under_empty_search_path(connection, |connection| {
-                Ok((
-                    view_facts(connection, &schemas)?,
-                    PgView::load_all(&schemas, connection)?,
-                    PgMatview::load_all(&schemas, connection)?,
-                ))
-            })?;
-
-        // A selection reads the functions and operators its relations reach
-        // instead of the whole catalog.
-        let reach = if self.tables.is_some() {
-            let relations: Vec<u32> = table_rows
-                .relation_oids()
-                .chain(view_facts.iter().map(|row| row.0))
-                .collect();
-            Some(CatalogReach::load(connection, &relations)?)
-        } else {
-            None
-        };
+        let QualifiedRows {
+            view_facts,
+            views,
+            materialized_views,
+            rules,
+            reach,
+            function_filter,
+            bound_definitions,
+        } = under_empty_search_path(connection, |connection| {
+            let view_facts = view_facts(connection, &schemas)?;
+            // A selection reads the functions and operators its relations
+            // reach instead of the whole catalog.
+            let reach = if self.tables.is_some() {
+                let relations: Vec<u32> = table_rows
+                    .relation_oids()
+                    .chain(view_facts.iter().map(|row| row.0))
+                    .collect();
+                Some(CatalogReach::load(connection, &relations)?)
+            } else {
+                None
+            };
+            let function_filter: Option<Vec<u32>> = reach.as_ref().map(|reach| {
+                reach
+                    .functions
+                    .iter()
+                    .map(|function| function.oid)
+                    .collect()
+            });
+            Ok(QualifiedRows {
+                views: PgView::load_all(&schemas, connection)?,
+                materialized_views: PgMatview::load_all(&schemas, connection)?,
+                rules: PgRuleEntry::load_filtered(&schemas, table_oids.as_deref(), connection)?,
+                bound_definitions: PgProc::load_bound_definitions(
+                    connection,
+                    function_filter.as_deref(),
+                )?,
+                view_facts,
+                reach,
+                function_filter,
+            })
+        })?;
         let reached_types: Vec<u32> = reach.as_ref().map_or_else(Vec::new, |reach| {
             table_rows
                 .attribute_type_oids()
@@ -444,15 +494,10 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             Some(reach) => (Some(reach.functions), Some(reach.operators)),
             None => (None, None),
         };
-        let function_filter: Option<Vec<u32>> = reached_functions
-            .as_ref()
-            .map(|functions| functions.iter().map(|function| function.oid).collect());
         let function_filter = function_filter.as_deref();
         let functions = FunctionRows {
             execute_grants: PgProc::load_execute_grants(connection, function_filter)?,
-            bound_definitions: under_empty_search_path(connection, |connection| {
-                PgProc::load_bound_definitions(connection, function_filter)
-            })?,
+            bound_definitions,
             argument_defaults: PgProc::load_argument_defaults(connection, function_filter)?,
             bound_dependencies: PgProc::load_bound_dependencies(connection, function_filter)?,
             aggregate_kinds: PgProc::load_aggregate_kinds(connection, function_filter)?,
@@ -465,15 +510,6 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             },
         };
 
-        let table_oids: Option<Vec<u32>> = match &self.tables {
-            Some(_) => Some(
-                tables
-                    .iter()
-                    .map(|table| table_rows.oid(table).ok_or(diesel::result::Error::NotFound))
-                    .collect::<Result<_, _>>()?,
-            ),
-            None => None,
-        };
         let materialized_view_oids: Vec<u32> = materialized_views
             .iter()
             .filter_map(|view| {
@@ -526,9 +562,7 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
                 connection,
             )?,
             materialized_views,
-            rules: under_empty_search_path(connection, |connection| {
-                PgRuleEntry::load_filtered(&schemas, table_oids.as_deref(), connection)
-            })?,
+            rules,
             triggers: TriggerMetadata::load_filtered(&schemas, table_oids.as_deref(), connection)?,
             extensions: PgExtensionEntry::load_all(connection)?,
             domains: DomainRows::fetch(connection)?,
