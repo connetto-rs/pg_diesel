@@ -40,6 +40,11 @@ impl<On: IndexedRelation> IndexLike for PgIndexEntry<On> {
         true
     }
 
+    fn is_valid(&self, database: &Self::DB) -> Result<bool, LookupError> {
+        let _ = metadata(self, database)?;
+        Ok(PgIndexEntry::is_valid(self))
+    }
+
     fn schema(&self) -> Option<&str> {
         Some(PgIndexEntry::schema(self))
     }

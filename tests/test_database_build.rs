@@ -18,10 +18,10 @@ use parking_lot::Mutex;
 use pg_diesel::dialect::PostgresDialect;
 use pg_diesel::sqlparser::{
     ast::{
-        ArgMode, ConstraintReferenceMatchKind, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArguments, FunctionCalledOnNull, FunctionSecurity, GeneratedExpressionMode,
-        InTarget, ReferentialAction, SelectItem, SetExpr, Statement, TriggerEvent, TriggerObject,
-        TriggerObjectKind, TriggerPeriod,
+        ArgMode, ConstraintReferenceMatchKind, DataType, Expr, Function, FunctionArg,
+        FunctionArgExpr, FunctionArguments, FunctionCalledOnNull, FunctionSecurity,
+        GeneratedExpressionMode, InTarget, ReferentialAction, SelectItem, SetExpr, Statement,
+        TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -36,8 +36,9 @@ use pg_diesel::{
     sql_traits::{
         errors::{LookupError, ObjectKind},
         structs::{
-            AggregateKind, ConstraintDeferral, FunctionKind, IdentifierCase, PrivilegeHolder,
-            SequenceType, TargetName, TransitionTable, TriggerRow, WrittenCall, WrittenRelation,
+            AggregateKind, ConstraintDeferral, Deployment, FunctionKind, HelperArm, IdentifierCase,
+            PrivilegeHolder, SequenceType, SessionSetting, SettingValue, TargetName,
+            TransitionTable, TriggerRow, WrittenCall, WrittenRelation,
         },
         traits::{
             CheckConstraintLike, ColumnCollation, ColumnGrantLike, ColumnLike, DataTypeLike,
@@ -2356,6 +2357,85 @@ async fn a_role_named_public_is_not_the_pseudo_role() {
             )],
             "PostgreSQL {major}"
         );
+    }
+}
+
+/// An index answers `pg_index.indisvalid`, and a unique index whose
+/// concurrent build failed on repeated keys is no key of its table.
+#[tokio::test]
+async fn index_validity() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "index_validity";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE ROLE reader NOLOGIN BYPASSRLS;
+            CREATE SCHEMA app;
+            GRANT USAGE ON SCHEMA app TO reader;
+            CREATE TABLE app.docs (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL);
+            CREATE TABLE app.failed (doc_id TEXT NOT NULL);
+            CREATE TABLE app.built (doc_id TEXT NOT NULL);
+            GRANT SELECT ON app.docs, app.failed, app.built TO reader;
+            INSERT INTO app.failed VALUES ('a'), ('a');
+            CREATE UNIQUE INDEX built_key ON app.built (doc_id);
+            CREATE FUNCTION app.docs_without_failed() RETURNS SETOF TEXT
+                LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app AS $$
+                SELECT id FROM docs WHERE owner_id = current_setting('app.user_id', true)
+                    AND NOT EXISTS (SELECT 1 FROM failed WHERE failed.doc_id = docs.id) $$;
+            CREATE FUNCTION app.docs_without_built() RETURNS SETOF TEXT
+                LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app AS $$
+                SELECT id FROM docs WHERE owner_id = current_setting('app.user_id', true)
+                    AND NOT EXISTS (SELECT 1 FROM built WHERE built.doc_id = docs.id) $$;
+            ALTER FUNCTION app.docs_without_failed() OWNER TO reader;
+            ALTER FUNCTION app.docs_without_built() OWNER TO reader;
+            ",
+        )
+        .expect("the fixture applies");
+        conn.batch_execute("CREATE UNIQUE INDEX CONCURRENTLY failed_key ON app.failed (doc_id)")
+            .expect_err("two rows repeat the key");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("app")
+            .try_into()
+            .expect("the app schema loads");
+        let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+            .expect("a custom setting name");
+        let deployment = Deployment::new("web", ["web"], [caller]).expect("a valid deployment");
+
+        for (name, valid) in [("failed", false), ("built", true)] {
+            let index = table(&database, name)
+                .indices(&database)
+                .expect("in database")
+                .next()
+                .expect("the index is read");
+            assert_eq!(
+                index.is_valid(&database),
+                Ok(valid),
+                "PostgreSQL {major}: {name}"
+            );
+
+            let helper = function(&database, "app", &format!("docs_without_{name}"), &[]);
+            let set = helper
+                .helper_set(&[], &deployment, None, &database, &[])
+                .expect("the helper reads");
+            let [HelperArm::Grant(grant)] = set.arms() else {
+                panic!("PostgreSQL {major}: {name}: one grant arm");
+            };
+            let [blocked] = grant.anti_joins() else {
+                panic!("PostgreSQL {major}: {name}: one anti join");
+            };
+            assert_eq!(
+                blocked.is_keyed(),
+                valid,
+                "PostgreSQL {major}: only a valid index keys {name}"
+            );
+        }
     }
 }
 

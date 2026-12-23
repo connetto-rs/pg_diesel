@@ -15,6 +15,9 @@ pub(crate) struct PgIndex {
     pub(crate) indisunique: bool,
     /// `true` if the index enforces an exclusion constraint.
     pub(crate) indisexclusion: bool,
+    /// `false` if the index may miss rows or hold repeated keys, as one
+    /// whose concurrent build failed does.
+    pub(crate) indisvalid: bool,
     /// `true` if the index is the table's replica identity, which
     /// `ALTER TABLE ... REPLICA IDENTITY USING INDEX` chose.
     pub(crate) indisreplident: bool,

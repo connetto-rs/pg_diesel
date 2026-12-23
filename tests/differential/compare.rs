@@ -1562,6 +1562,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                 format!("{:?}", index.deferral(database)),
             );
             self.text(
+                format!("{index_subject} / valid"),
+                index.is_valid(database)?.to_string(),
+            );
+            self.text(
                 format!("{index_subject} / constraint index schema"),
                 self.index_schema(index),
             );
@@ -1652,6 +1656,10 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
         self.text(
             format!("{index_subject} / schema"),
             self.index_schema(index),
+        );
+        self.text(
+            format!("{index_subject} / valid"),
+            index.is_valid(database)?.to_string(),
         );
         self.text(
             format!("{index_subject} / nulls distinct"),

@@ -47,7 +47,7 @@ use crate::{
 
 /// The version of the shape of [`PgCatalogRows`], which a row set carries in
 /// its header and assembly requires to match.
-pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 8;
+pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 9;
 
 /// Where a row set was read from and in which shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
