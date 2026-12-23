@@ -6,7 +6,7 @@ mod source_qualifier;
 pub(crate) use source_qualifier::visible_sources;
 mod stored_expression;
 mod stored_operations;
-pub(crate) use stored_expression::{StoredExpressionRows, StoredExpressions};
+pub(crate) use stored_expression::{StoredExpressionRows, StoredExpressions, StoredTypeRow};
 mod constraint_deferral;
 pub(crate) use constraint_deferral::decode_deferral;
 mod pg_cast_entry;

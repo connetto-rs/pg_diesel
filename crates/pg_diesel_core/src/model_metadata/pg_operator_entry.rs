@@ -9,7 +9,10 @@ use sql_traits::{
 };
 
 use crate::{
-    PgDieselDatabase, database::catalog_origin, model_metadata::PgFunction, models::PgOperator,
+    PgDieselDatabase,
+    database::{RowScope, catalog_origin},
+    model_metadata::PgFunction,
+    models::PgOperator,
 };
 
 use super::catalog_identity::{CatalogIdentity, CatalogObjects};
@@ -52,17 +55,19 @@ impl PgOperatorEntry {
         self.oid
     }
 
-    /// Reads every `pg_operator` row, ordered by OID.
+    /// Reads the `pg_operator` rows of `scope`, ordered by OID.
     ///
     /// # Errors
     ///
     /// Returns an error if the catalog query fails.
     pub(crate) fn fetch_models(
         connection: &mut PgConnection,
+        scope: RowScope,
     ) -> Result<Vec<PgOperator>, diesel::result::Error> {
         use crate::schema::pg_catalog::pg_operator::pg_operator;
 
         pg_operator::table
+            .filter(scope.holds("pg_operator.oid"))
             .order(pg_operator::oid)
             .select(PgOperator::as_select())
             .load::<PgOperator>(connection)

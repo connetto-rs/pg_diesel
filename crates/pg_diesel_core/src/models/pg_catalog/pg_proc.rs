@@ -2,6 +2,8 @@
 
 use diesel::{PgConnection, Queryable, QueryableByName, Selectable};
 
+use crate::database::RowScope;
+
 mod cached_queries;
 pub(crate) use cached_queries::aggregate_kind;
 pub use cached_queries::{BoundDefinitionRow, ProcAclEntry};
@@ -78,7 +80,20 @@ impl PgProc {
     ///
     /// * If the database query fails.
     pub fn load_all(conn: &mut PgConnection) -> Result<Vec<PgProc>, diesel::result::Error> {
-        cached_queries::load_all(conn)
+        Self::load_scope(conn, RowScope::All)
+    }
+
+    /// Loads the `pg_proc` rows of `scope` except the procedures, ordered by
+    /// name and OID.
+    ///
+    /// # Errors
+    ///
+    /// * If the database query fails.
+    pub(crate) fn load_scope(
+        conn: &mut PgConnection,
+        scope: RowScope,
+    ) -> Result<Vec<PgProc>, diesel::result::Error> {
+        cached_queries::load_scope(conn, scope)
     }
 
     /// Loads one entry per `EXECUTE` grant `pg_proc.proacl` records, for
@@ -160,7 +175,20 @@ impl PgProc {
         conn: &mut PgConnection,
         functions: Option<&[u32]>,
     ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
-        cached_queries::load_descriptions(conn, functions)
+        cached_queries::load_descriptions(conn, functions, RowScope::All)
+    }
+
+    /// Loads `(function, description)` pairs, one per function of `scope` a
+    /// `COMMENT ON` documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `diesel::result::Error` if the query fails.
+    pub(crate) fn load_scope_descriptions(
+        conn: &mut PgConnection,
+        scope: RowScope,
+    ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
+        cached_queries::load_descriptions(conn, None, scope)
     }
 
     /// Loads `(function, aggkind, aggnumdirectargs)` triples, one per

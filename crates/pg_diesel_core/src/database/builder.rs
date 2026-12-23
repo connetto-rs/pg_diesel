@@ -13,8 +13,9 @@ use crate::cached_sql::{cached_sql, namespace_name, visible_source_names, visibl
 use crate::{
     PgDieselDatabase,
     database::{
-        AclColumnGrant, AclExtensionGrant, AclSchemaGrant, AclTableGrant, ServerVersion,
-        VersionCatalog,
+        AclColumnGrant, AclExtensionGrant, AclSchemaGrant, AclTableGrant, PgSharedObjects,
+        RowScope, ServerVersion, VersionCatalog,
+        builtin_rows::{BuiltinRows, with_builtin},
         catalog_cache::{CatalogCacheRows, TypeReach},
         catalog_reach::CatalogReach,
         catalog_rows::{
@@ -364,11 +365,42 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
     /// the server's major version is compiled in, and
     /// [`PgDatabaseBuildError::Diesel`] when a query fails or a selected
     /// table has no OID.
+    pub fn fetch(self) -> Result<PgCatalogRows, PgDatabaseBuildError> {
+        self.fetch_beside(None)
+    }
+
+    /// Runs the catalog queries as [`Self::fetch`] does and returns the same
+    /// rows, taking those of `PostgreSQL`'s own objects from `shared` as
+    /// long as the server still holds them unchanged.
+    ///
+    /// A changed one, such as a built-in function a `GRANT` names, has them
+    /// all read again. A read of selected tables takes nothing from
+    /// `shared`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors [`Self::fetch`] does.
+    pub fn fetch_shared(
+        self,
+        shared: &mut PgSharedObjects,
+    ) -> Result<PgCatalogRows, PgDatabaseBuildError> {
+        self.fetch_beside(Some(shared))
+    }
+
+    /// Runs every catalog query, but those of the built-in rows `shared`
+    /// still answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors [`Self::fetch`] does.
     #[expect(
         clippy::too_many_lines,
         reason = "the fetch runs every catalog query of one read in sequence"
     )]
-    pub fn fetch(self) -> Result<PgCatalogRows, PgDatabaseBuildError> {
+    fn fetch_beside(
+        self,
+        shared: Option<&mut PgSharedObjects>,
+    ) -> Result<PgCatalogRows, PgDatabaseBuildError> {
         let connection = self
             .connection
             .ok_or(PgDatabaseBuildError::MissingAttribute("connection"))?;
@@ -389,6 +421,13 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             });
         }
         let header = PgCatalogRowsHeader::fetch(connection, version)?;
+        let builtin = match shared {
+            Some(shared) if self.tables.is_none() => {
+                Some(BuiltinRows::refresh(&mut shared.builtin, connection)?)
+            }
+            _ => None,
+        };
+        let scope = RowScope::beside(builtin);
         let schema_rows = PgSchema::load_all(&catalog, &schemas, connection)?;
 
         let schema_names: Vec<&str> = schemas.iter().map(String::as_str).collect();
@@ -489,6 +528,7 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
                 types: &reached_types,
                 schemas: &schemas,
             }),
+            builtin.map(|rows| &rows.cache),
         )?;
         let (reached_functions, reached_operators) = match reach {
             Some(reach) => (Some(reach.functions), Some(reach.operators)),
@@ -503,10 +543,27 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             aggregate_kinds: PgProc::load_aggregate_kinds(connection, function_filter)?,
             extension_memberships: PgProc::load_extension_memberships(connection, function_filter)?,
             extension_grants: AclExtensionGrant::load_functions(function_filter, connection)?,
-            descriptions: PgProc::load_descriptions(connection, function_filter)?,
-            functions: match reached_functions {
-                Some(functions) => functions,
-                None => PgProc::load_all(connection)?,
+            descriptions: match function_filter {
+                Some(_) => PgProc::load_descriptions(connection, function_filter)?,
+                None => with_builtin(
+                    builtin.map(|rows| &rows.function_descriptions),
+                    PgProc::load_scope_descriptions(connection, scope)?,
+                ),
+            },
+            functions: if let Some(functions) = reached_functions {
+                functions
+            } else {
+                let mut functions = with_builtin(
+                    builtin.map(|rows| &rows.functions),
+                    PgProc::load_scope(connection, scope)?,
+                );
+                if builtin.is_some() {
+                    // The two ordered runs merge into one.
+                    functions.sort_by(|left, right| {
+                        (&left.proname, left.oid).cmp(&(&right.proname, right.oid))
+                    });
+                }
+                functions
             },
         };
 
@@ -544,7 +601,10 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             functions,
             operators: match reached_operators {
                 Some(operators) => operators,
-                None => PgOperatorEntry::fetch_models(connection)?,
+                None => with_builtin(
+                    builtin.map(|rows| &rows.operators),
+                    PgOperatorEntry::fetch_models(connection, scope)?,
+                ),
             },
             casts: PgCastEntry::fetch_models(connection)?,
             type_facts: TypeFactsRows::fetch(connection)?,
@@ -583,7 +643,13 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
                 table_oids.as_deref(),
                 connection,
             )?,
-            stored: StoredExpressionRows::fetch(connection)?,
+            stored: {
+                let types = with_builtin(
+                    builtin.map(|rows| &rows.stored_types),
+                    StoredExpressionRows::fetch_types(connection, scope)?,
+                );
+                StoredExpressionRows::fetch(connection, types)?
+            },
             header,
             tables,
             table_rows,

@@ -14,7 +14,7 @@ use sqlparser_expr_eval::Type;
 use crate::cached_sql::cached_sql;
 use crate::{
     PgDieselDatabase,
-    database::{CatalogCache, PgSharedObjects},
+    database::{CatalogCache, PgSharedObjects, RowScope},
     node_tree,
 };
 
@@ -53,7 +53,7 @@ pub(crate) struct StoredExpressions {
 /// The `pg_type` columns a stored expression's type identity reads, the
 /// OID, namespace, name, element, domain base, base modifier and the
 /// domain default's node tree.
-type StoredTypeRow = (u32, u32, String, u32, u32, i32, Option<String>);
+pub(crate) type StoredTypeRow = (u32, u32, String, u32, u32, i32, Option<String>);
 
 /// The catalog rows [`StoredExpressions`] index, as the server returned them.
 #[derive(Debug, Clone, Default)]
@@ -71,27 +71,42 @@ pub(crate) struct StoredExpressionRows {
 }
 
 impl StoredExpressionRows {
-    /// Reads the stored nodes and the identities they name.
-    pub(crate) fn fetch(connection: &mut PgConnection) -> Result<Self, diesel::result::Error> {
+    /// Reads the identity row of each type of `scope`.
+    pub(crate) fn fetch_types(
+        connection: &mut PgConnection,
+        scope: RowScope,
+    ) -> Result<Vec<StoredTypeRow>, diesel::result::Error> {
+        use crate::schema::pg_catalog::pg_type::pg_type;
+
+        pg_type::table
+            .filter(scope.holds("pg_type.oid"))
+            .select((
+                pg_type::oid,
+                pg_type::typnamespace,
+                pg_type::typname,
+                pg_type::typelem,
+                pg_type::typbasetype,
+                pg_type::typtypmod,
+                cached_sql::<Nullable<Text>>("typdefaultbin::text"),
+            ))
+            .load::<StoredTypeRow>(connection)
+    }
+
+    /// Reads the stored nodes and the identities they name beside `types`,
+    /// the identity row of every type.
+    pub(crate) fn fetch(
+        connection: &mut PgConnection,
+        types: Vec<StoredTypeRow>,
+    ) -> Result<Self, diesel::result::Error> {
         use crate::{
-            schema::pg_catalog::{pg_attrdef::pg_attrdef, pg_type::pg_type},
+            schema::pg_catalog::pg_attrdef::pg_attrdef,
             shared::schema::pg_catalog::{pg_attribute, pg_class, pg_constraint},
         };
         Ok(Self {
             relations: pg_class::table
                 .select((pg_class::oid, pg_class::relnamespace, pg_class::relname))
                 .load::<(u32, u32, String)>(connection)?,
-            types: pg_type::table
-                .select((
-                    pg_type::oid,
-                    pg_type::typnamespace,
-                    pg_type::typname,
-                    pg_type::typelem,
-                    pg_type::typbasetype,
-                    pg_type::typtypmod,
-                    cached_sql::<Nullable<Text>>("typdefaultbin::text"),
-                ))
-                .load::<StoredTypeRow>(connection)?,
+            types,
             checks: pg_constraint::table
                 .filter(pg_constraint::contype.eq("c"))
                 .order(pg_constraint::oid)
