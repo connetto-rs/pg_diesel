@@ -8,6 +8,8 @@ use std::{
     sync::Arc,
 };
 
+use sqlparser::ast::Expr;
+
 /// The Rust type of an object, and the hash of what identifies it among the
 /// objects of that type.
 type ObjectKey = (TypeId, u64);
@@ -27,12 +29,37 @@ pub struct PgSharedObjects {
     previous: HashMap<ObjectKey, Arc<dyn Any + Send + Sync>>,
     /// The objects of the current read.
     current: HashMap<ObjectKey, Arc<dyn Any + Send + Sync>>,
+    /// The expressions of the read before by the text they were parsed from,
+    /// less those the current one took over.
+    previous_expressions: HashMap<String, Arc<Expr>>,
+    /// The expressions of the current read by the text they were parsed from.
+    current_expressions: HashMap<String, Arc<Expr>>,
 }
 
 impl PgSharedObjects {
     /// Starts a read, whose objects are compared with those of the last one.
     pub(super) fn begin_read(&mut self) {
         self.previous = mem::take(&mut self.current);
+        self.previous_expressions = mem::take(&mut self.current_expressions);
+    }
+
+    /// Returns the expression this read or the last one parsed from
+    /// `printed`, and what `parse` answers for it otherwise.
+    pub(super) fn expression(
+        &mut self,
+        printed: String,
+        parse: impl FnOnce(&str) -> Option<Expr>,
+    ) -> Option<Arc<Expr>> {
+        if let Some(held) = self.current_expressions.get(&printed) {
+            return Some(Arc::clone(held));
+        }
+        let expression = match self.previous_expressions.remove(&printed) {
+            Some(held) => held,
+            None => Arc::new(parse(&printed)?),
+        };
+        self.current_expressions
+            .insert(printed, Arc::clone(&expression));
+        Some(expression)
     }
 
     /// Returns the last read's object under `key` when it equals `object`,

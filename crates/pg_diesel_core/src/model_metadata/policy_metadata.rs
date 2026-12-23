@@ -1,5 +1,7 @@
 //! `PolicyMetadata` struct.
 
+use std::sync::Arc;
+
 use sql_traits::structs::metadata::ExpressionCalls;
 use sqlparser::ast::{Expr, Owner};
 
@@ -13,10 +15,10 @@ pub struct PolicyMetadata {
     pub using_calls: ExpressionCalls<PgFunction>,
     /// The functions each call of the WITH CHECK expression may reach.
     pub check_calls: ExpressionCalls<PgFunction>,
-    /// Parsed USING expression.
-    pub using_expression: Option<Expr>,
-    /// Parsed WITH CHECK expression.
-    pub check_expression: Option<Expr>,
+    /// Parsed USING expression, shared by the policies of the same text.
+    pub using_expression: Option<Arc<Expr>>,
+    /// Parsed WITH CHECK expression, shared the same way.
+    pub check_expression: Option<Arc<Expr>>,
     /// Roles the policy applies to.
     pub roles: Vec<Owner>,
 }
@@ -27,8 +29,8 @@ impl PolicyMetadata {
     pub fn new(
         using_calls: ExpressionCalls<PgFunction>,
         check_calls: ExpressionCalls<PgFunction>,
-        using_expression: Option<Expr>,
-        check_expression: Option<Expr>,
+        using_expression: Option<Arc<Expr>>,
+        check_expression: Option<Arc<Expr>>,
         roles: Vec<Owner>,
     ) -> Self {
         Self {
@@ -65,13 +67,13 @@ impl PolicyMetadata {
     /// Returns the using expression.
     #[must_use]
     pub fn using_expression(&self) -> Option<&Expr> {
-        self.using_expression.as_ref()
+        self.using_expression.as_deref()
     }
 
     /// Returns the check expression.
     #[must_use]
     pub fn check_expression(&self) -> Option<&Expr> {
-        self.check_expression.as_ref()
+        self.check_expression.as_deref()
     }
 
     /// Returns the roles.
