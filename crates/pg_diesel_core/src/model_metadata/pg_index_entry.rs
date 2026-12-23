@@ -328,6 +328,14 @@ impl<On> PgIndexEntry<On> {
         self.model.indisunique
     }
 
+    /// Returns whether the index is valid, `false` for one whose concurrent
+    /// build failed and for one on a partitioned table that a partition has
+    /// no index attached to.
+    #[must_use]
+    pub(crate) fn is_valid(&self) -> bool {
+        self.model.indisvalid
+    }
+
     /// Returns whether the index is its table's replica identity, as
     /// `ALTER TABLE ... REPLICA IDENTITY USING INDEX` chose it.
     #[must_use]
@@ -425,6 +433,7 @@ mod tests {
                 indrelid: 2,
                 indisunique: false,
                 indisexclusion: false,
+                indisvalid: true,
                 indisreplident: false,
                 indkey: vec![1],
                 indnkeyatts: 1,
@@ -529,6 +538,7 @@ mod tests {
                     indrelid: 2,
                     indisunique: false,
                     indisexclusion: false,
+                    indisvalid: true,
                     indisreplident: false,
                     indkey: vec![1],
                     indnkeyatts: 1,
