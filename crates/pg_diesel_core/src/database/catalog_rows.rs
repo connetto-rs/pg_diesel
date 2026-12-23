@@ -324,17 +324,12 @@ impl PgCatalogRows {
     }
 }
 
-/// The privileges `GRANT ALL` on a view, materialized view or foreign table
-/// hands over, the full set the server materializes for it.
-const VIEW_ALL_PRIVILEGES: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "DELETE"];
-
 /// The full privilege set a `GRANT ALL` on a relation of kind `relkind`
 /// materializes on a server of `version`, empty when the kind is no relation
 /// the grant reaches.
 fn all_privileges_for(relkind: &str, version: ServerVersion) -> &'static [&'static str] {
     match relkind {
-        "r" | "p" => version.table_privileges(),
-        "v" | "m" | "f" => &VIEW_ALL_PRIVILEGES,
+        "r" | "p" | "v" | "m" | "f" => version.table_privileges(),
         "S" => &PgSequenceEntry::ALL_PRIVILEGES,
         _ => &[],
     }

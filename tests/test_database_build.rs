@@ -38,7 +38,7 @@ use pg_diesel::{
         structs::{
             AggregateKind, ConstraintDeferral, Deployment, ExtensionGrant, FunctionKind, HelperArm,
             IdentifierCase, PrivilegeHolder, SequenceType, SessionSetting, SettingValue,
-            TargetName, TransitionTable, TriggerRow, WrittenCall, WrittenRelation,
+            TablePrivileges, TargetName, TransitionTable, TriggerRow, WrittenCall, WrittenRelation,
         },
         traits::{
             CheckConstraintLike, ColumnCollation, ColumnGrantLike, ColumnLike, DataTypeLike,
@@ -1040,6 +1040,111 @@ async fn view_privileges() {
         assert!(
             owner.insert.on_table() && owner.update.on_table() && owner.delete,
             "the owner holds its own entry on PostgreSQL {major}"
+        );
+    }
+}
+
+/// Returns the keywords of the privileges `held` answers on the whole
+/// relation.
+fn whole_relation_privileges<Column: PartialEq>(
+    held: &TablePrivileges<Column>,
+) -> Vec<&'static str> {
+    [
+        ("SELECT", held.select.on_table()),
+        ("INSERT", held.insert.on_table()),
+        ("UPDATE", held.update.on_table()),
+        ("DELETE", held.delete),
+        ("TRUNCATE", held.truncate),
+        ("REFERENCES", held.references.on_table()),
+        ("TRIGGER", held.trigger),
+        ("MAINTAIN", held.maintain),
+    ]
+    .into_iter()
+    .filter_map(|(keyword, holds)| holds.then_some(keyword))
+    .collect()
+}
+
+#[tokio::test]
+async fn grant_all_on_views_and_foreign_tables() {
+    for &major in COMPILED_MAJORS {
+        let database_name = "grant_all_relations";
+        let docker = reference_docker(major, database_name)
+            .await
+            .expect("the database starts");
+        let mut conn: PgConnection =
+            establish_connection(docker.port, database_name).expect("the connection opens");
+        conn.batch_execute(
+            "
+            CREATE ROLE writer;
+            CREATE ROLE holder;
+            CREATE EXTENSION file_fdw;
+            CREATE SERVER files FOREIGN DATA WRAPPER file_fdw;
+            CREATE SCHEMA app;
+            CREATE TABLE app.base (id INT PRIMARY KEY);
+            CREATE VIEW app.shown AS SELECT id FROM app.base;
+            CREATE MATERIALIZED VIEW app.stored AS SELECT id FROM app.base;
+            CREATE FOREIGN TABLE app.remote (id INT)
+                SERVER files OPTIONS (filename '/dev/null');
+            GRANT SELECT, INSERT, UPDATE, DELETE
+                ON app.shown, app.stored, app.remote TO writer;
+            GRANT ALL ON app.shown, app.stored, app.remote TO holder;
+            ",
+        )
+        .expect("the grant fixture applies");
+
+        let database: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut conn)
+            .catalog(database_name)
+            .schema("app")
+            .try_into()
+            .expect("the app schema loads");
+        let role = |name: &str| database.role(name).expect("the role is recorded");
+
+        let view_answers = database
+            .views()
+            .chain(database.materialized_views())
+            .map(|view| {
+                let held = |name: &str| {
+                    whole_relation_privileges(
+                        &view.privileges(role(name), &database).expect("in database"),
+                    )
+                };
+                (view.view_name(), held("writer"), held("holder"))
+            });
+        let table_answers = database.foreign_tables().map(|table| {
+            let held = |name: &str| {
+                whole_relation_privileges(
+                    &table
+                        .privileges(role(name), &database)
+                        .expect("in database"),
+                )
+            };
+            (table.table_name(), held("writer"), held("holder"))
+        });
+        let mut relations = BTreeSet::new();
+        for (name, writer, holder) in view_answers.chain(table_answers) {
+            assert_eq!(
+                writer,
+                ["SELECT", "INSERT", "UPDATE", "DELETE"],
+                "only the granted privileges are held on {name} on PostgreSQL {major}"
+            );
+            assert!(
+                ["TRUNCATE", "REFERENCES", "TRIGGER"]
+                    .iter()
+                    .all(|keyword| holder.contains(keyword)),
+                "`GRANT ALL` hands every privilege on {name} on PostgreSQL {major}"
+            );
+            relations.insert(name);
+        }
+        assert_eq!(relations, BTreeSet::from(["remote", "shown", "stored"]));
+
+        let folded = database
+            .table_grants()
+            .filter(|grant| grant.is_all_privileges())
+            .count();
+        assert_eq!(
+            folded, 3,
+            "each `GRANT ALL` reads back as one grant on PostgreSQL {major}"
         );
     }
 }
