@@ -13,6 +13,7 @@ use sqlparser::ast::{
     FunctionSecurity,
 };
 
+use super::extension_like::owning_extension;
 use crate::{
     PgDieselDatabase,
     database::{ExecuteHolder, PgProcMetadata, catalog_origin},
@@ -249,14 +250,7 @@ impl FunctionLike for PgFunction {
         &self,
         database: &'db Self::DB,
     ) -> Result<Option<&'db PgExtensionEntry>, LookupError> {
-        let Some(name) = metadata(self, database)?.extension() else {
-            return Ok(None);
-        };
-        database
-            .extensions()
-            .find(|extension| extension.name() == name)
-            .map(Some)
-            .ok_or_else(|| ObjectKind::Extension.not_in_database(name))
+        owning_extension(metadata(self, database)?.extension(), database)
     }
 
     fn returns_null_on_null_argument(&self, database: &Self::DB, index: usize) -> bool {

@@ -39,6 +39,8 @@ pub struct PgViewDefinition {
     owner_privileges: Vec<Action>,
     /// The `COMMENT ON` text documenting the view.
     description: Option<String>,
+    /// The name of the extension the view is a member of.
+    extension: Option<String>,
     /// The parsed defining query, boxed to keep the struct small.
     definition: Box<Query>,
 }
@@ -55,6 +57,8 @@ pub struct ViewFacts {
     pub owner_privileges: Vec<Action>,
     /// The `COMMENT ON` text documenting the view.
     pub description: Option<String>,
+    /// The name of the extension the view is a member of.
+    pub extension: Option<String>,
     /// Each relation the definition reads that the path it was printed
     /// under makes visible, which `pg_get_viewdef` may name without its
     /// schema, as a `(name, schema)` pair.
@@ -173,6 +177,7 @@ impl PgViewDefinition {
             check_option: recorded_check_option(&facts.options),
             owner_privileges: facts.owner_privileges,
             description: facts.description,
+            extension: facts.extension,
             definition,
         })
     }
@@ -201,6 +206,7 @@ impl PgViewDefinition {
             check_option: None,
             owner_privileges: facts.owner_privileges,
             description: facts.description,
+            extension: facts.extension,
             definition,
         })
     }
@@ -234,6 +240,13 @@ impl PgViewDefinition {
     #[must_use]
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
+    }
+
+    /// Returns the name of the extension the view is a member of, `None` when
+    /// no extension owns it.
+    #[must_use]
+    pub fn extension_name(&self) -> Option<&str> {
+        self.extension.as_deref()
     }
 
     /// Returns whether the view holds a stored snapshot.

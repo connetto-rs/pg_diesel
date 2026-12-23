@@ -9,7 +9,7 @@ use diesel::{
 use sql_traits::structs::AggregateKind;
 
 use crate::cached_sql::{cached_sql, visible_source_names, visible_source_schemas};
-use crate::models::PgProc;
+use crate::{model_metadata::PgExtensionEntry, models::PgProc};
 
 /// A function's OID, the definition `pg_get_functiondef` prints for its body
 /// `PostgreSQL` bound at creation, the relations the definition names that
@@ -178,18 +178,7 @@ pub(super) fn load_extension_memberships(
     conn: &mut PgConnection,
     functions: Option<&[u32]>,
 ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
-    use crate::schema::pg_catalog::{pg_depend::pg_depend, pg_extension::pg_extension};
-    let mut query = pg_depend::table
-        .inner_join(pg_extension::table.on(pg_extension::oid.eq(pg_depend::refobjid)))
-        .filter(pg_depend::classid.eq(cached_sql::<Oid>("'pg_proc'::regclass")))
-        .filter(pg_depend::refclassid.eq(cached_sql::<Oid>("'pg_extension'::regclass")))
-        .filter(pg_depend::deptype.eq("e"))
-        .select((pg_depend::objid, pg_extension::extname))
-        .into_boxed();
-    if let Some(functions) = functions {
-        query = query.filter(pg_depend::objid.eq_any(functions));
-    }
-    query.load(conn)
+    PgExtensionEntry::load_members("pg_proc", functions, conn)
 }
 
 /// Loads the `COMMENT ON` text of every documented `pg_proc` row among

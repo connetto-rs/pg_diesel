@@ -12,9 +12,10 @@ use sql_traits::{
 };
 use sqlparser::ast::Action;
 
+use super::extension_like::owning_extension;
 use crate::{
     PgDieselDatabase,
-    model_metadata::{PgTable, ReplicaIdentitySetting, TableMetadata},
+    model_metadata::{PgExtensionEntry, PgTable, ReplicaIdentitySetting, TableMetadata},
 };
 
 impl Metadata for PgTable {
@@ -69,6 +70,13 @@ impl TableLike for PgTable {
 
     fn owner<'db>(&self, database: &'db Self::DB) -> Result<Option<&'db str>, LookupError> {
         Ok(metadata(self, database)?.owner())
+    }
+
+    fn extension<'db>(
+        &self,
+        database: &'db Self::DB,
+    ) -> Result<Option<&'db PgExtensionEntry>, LookupError> {
+        owning_extension(metadata(self, database)?.extension(), database)
     }
 
     fn columns<'db>(
