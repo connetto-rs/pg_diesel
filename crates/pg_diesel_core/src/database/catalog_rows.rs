@@ -22,9 +22,9 @@ use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
     PgDieselDatabase,
     database::{
-        AclColumnGrant, AclSchemaGrant, AclTableGrant, CatalogCache, CatalogDomain,
-        FIRST_NORMAL_OBJECT_ID, PgCatalogMetadata, PgDatabaseBuildError, PgSharedObjects,
-        ServerVersion,
+        AclColumnGrant, AclExtensionGrant, AclSchemaGrant, AclTableGrant, CatalogCache,
+        CatalogDomain, FIRST_NORMAL_OBJECT_ID, PgCatalogMetadata, PgDatabaseBuildError,
+        PgSharedObjects, ServerVersion,
         catalog_cache::CatalogCacheRows,
         type_facts::{PgTypeCatalog, TypeFactsRows},
     },
@@ -32,12 +32,12 @@ use crate::{
     impls::string_to_action,
     model_metadata::{
         BoundBody, BoundBodyError, DomainMetadata, DomainRows, IndexMetadata, IndexedRelation,
-        MembershipGrant, PgCastEntry, PgColumnGrant, PgDomainEntry, PgExtensionEntry, PgFunction,
-        PgIndexEntry, PgOperatorEntry, PgPolicy, PgRoleMembership, PgRuleEntry, PgSchema,
-        PgSequenceEntry, PgTable, PgTableGrant, PgUserDefinedType, PgViewDefinition, RuleRow,
-        SequenceRows, StoredExpressionRows, TriggerMetadata, TriggerRow, UserDefinedTypeMetadata,
-        UserDefinedTypeRow, ViewFacts, catalog_identity::CatalogObjects, parse_printed_expressions,
-        visible_sources,
+        MembershipGrant, PgCastEntry, PgColumnGrant, PgDomainEntry, PgExtensionEntry,
+        PgExtensionGrant, PgFunction, PgIndexEntry, PgOperatorEntry, PgPolicy, PgRoleMembership,
+        PgRuleEntry, PgSchema, PgSequenceEntry, PgTable, PgTableGrant, PgUserDefinedType,
+        PgViewDefinition, RuleRow, SequenceRows, StoredExpressionRows, TriggerMetadata, TriggerRow,
+        UserDefinedTypeMetadata, UserDefinedTypeRow, ViewFacts, catalog_identity::CatalogObjects,
+        parse_printed_expressions, visible_sources,
     },
     models::{
         BoundDefinitionRow, LoadedTable, PgCast, PgDbRoleSetting, PgMatview, PgOperator, PgProc,
@@ -48,7 +48,7 @@ use crate::{
 
 /// The version of the shape of [`PgCatalogRows`], which a row set carries in
 /// its header and assembly requires to match.
-pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 8;
+pub const CATALOG_ROWS_FORMAT_VERSION: u32 = 10;
 
 /// Where a row set was read from and in which shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +196,9 @@ pub(super) struct FunctionRows {
     /// One `(function, extension name)` pair per function an extension's
     /// install script created.
     pub(super) extension_memberships: Vec<(u32, String)>,
+    /// The privileges each holder had on an extension's function once the
+    /// extension was installed.
+    pub(super) extension_grants: Vec<AclExtensionGrant>,
     /// One `(function, description)` pair per documented function.
     pub(super) descriptions: Vec<(u32, String)>,
 }
@@ -262,6 +265,9 @@ pub struct PgCatalogRows {
     /// The name of the extension each member relation belongs to, by the
     /// relation's OID.
     pub(super) relation_extensions: Vec<(u32, String)>,
+    /// The privileges each holder had on an extension's table or view, or on
+    /// a column of it, once the extension was installed.
+    pub(super) relation_extension_grants: Vec<AclExtensionGrant>,
     /// The name of the extension each member type belongs to, by the type's
     /// OID.
     pub(super) type_extensions: Vec<(u32, String)>,
@@ -435,10 +441,12 @@ type ViewFactsByName = HashMap<(String, String), (u32, ViewFacts)>;
 /// each relation under, with the owner's privileges in the order a server
 /// of `version` lists table privileges, read by a session whose temporary
 /// schema is `temporary_schema`. The extension of each member view is taken
-/// out of `extensions`.
+/// out of `extensions`, and the privileges it was installed with out of
+/// `extension_grants`.
 fn view_facts_by_name(
     rows: Vec<ViewFactsRow>,
     extensions: &mut HashMap<u32, String>,
+    extension_grants: &mut HashMap<u32, Vec<PgExtensionGrant>>,
     version: ServerVersion,
     temporary_schema: Option<&str>,
 ) -> ViewFactsByName {
@@ -457,6 +465,7 @@ fn view_facts_by_name(
                     owner_privileges,
                     description,
                     extension: extensions.remove(&oid),
+                    extension_grants: extension_grants.remove(&oid).unwrap_or_default(),
                     unqualified_sources: visible_sources(source_names, &source_schemas),
                     temporary_schema: temporary_schema.clone(),
                 };
@@ -526,6 +535,7 @@ impl PgCatalogRows {
             type_descriptions,
             constraint_descriptions,
             relation_extensions,
+            relation_extension_grants,
             type_extensions,
             views,
             materialized_views,
@@ -558,10 +568,12 @@ impl PgCatalogRows {
         let mut table_rows = TableRows::from_rows(table_rows);
         let mut relation_extensions: HashMap<u32, String> =
             relation_extensions.into_iter().collect();
+        let mut relation_extension_grants = PgExtensionGrant::by_object(relation_extension_grants)?;
         let mut type_extensions: HashMap<u32, String> = type_extensions.into_iter().collect();
         let mut view_facts = view_facts_by_name(
             view_facts,
             &mut relation_extensions,
+            &mut relation_extension_grants,
             version,
             header.temporary_schema.as_deref(),
         );
@@ -614,6 +626,8 @@ impl PgCatalogRows {
         // PostgreSQL lets a function belong to one extension at most.
         let mut extension_memberships: HashMap<u32, String> =
             functions.extension_memberships.into_iter().collect();
+        let mut function_extension_grants =
+            PgExtensionGrant::by_object(functions.extension_grants)?;
         let mut descriptions: HashMap<u32, String> = functions.descriptions.into_iter().collect();
         let mut loaded = Vec::with_capacity(functions.functions.len());
         for function in functions.functions {
@@ -621,6 +635,11 @@ impl PgCatalogRows {
             let metadata = crate::database::PgProcMetadata::new(&function, &cache, acls.as_deref())
                 .with_aggregate_kind(aggregate_kinds.remove(&function.oid))
                 .with_extension(extension_memberships.remove(&function.oid))
+                .with_extension_grants(
+                    function_extension_grants
+                        .remove(&function.oid)
+                        .unwrap_or_default(),
+                )
                 .with_description(descriptions.remove(&function.oid));
             let schema = cache
                 .namespace(function.pronamespace)
@@ -827,8 +846,13 @@ impl PgCatalogRows {
                 generic_builder = generic_builder.add_policy(policy, metadata);
             }
 
-            let table_metadata =
-                table_metadata.with_extension(relation_extensions.remove(&table_oid));
+            let table_metadata = table_metadata
+                .with_extension(relation_extensions.remove(&table_oid))
+                .with_extension_grants(
+                    relation_extension_grants
+                        .remove(&table_oid)
+                        .unwrap_or_default(),
+                );
             let table_metadata = shared.share(table_oid, table_metadata);
             generic_builder = generic_builder.add_table(table, table_metadata)?;
         }

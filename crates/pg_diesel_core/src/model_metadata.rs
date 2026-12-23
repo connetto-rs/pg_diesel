@@ -67,6 +67,8 @@ pub(crate) use pg_rule_entry::RuleRow;
 pub use pg_rule_entry::{PgRuleEntry, RuleDefinitionError};
 mod pg_extension_entry;
 pub use pg_extension_entry::PgExtensionEntry;
+mod pg_extension_grant;
+pub use pg_extension_grant::PgExtensionGrant;
 mod pg_domain_entry;
 pub(crate) use pg_domain_entry::DomainRows;
 pub use pg_domain_entry::{DomainDefinitionError, PgDomainCheck, PgDomainEntry};
