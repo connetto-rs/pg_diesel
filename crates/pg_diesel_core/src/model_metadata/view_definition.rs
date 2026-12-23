@@ -9,7 +9,7 @@ use sqlparser::{
     parser::Parser,
 };
 
-use super::source_qualifier::qualify_sources;
+use super::{PgExtensionGrant, source_qualifier::qualify_sources};
 use crate::models::{PgMatview, PgView};
 
 /// A view with the [`Query`] its `pg_get_viewdef` text parses into.
@@ -41,6 +41,9 @@ pub struct PgViewDefinition {
     description: Option<String>,
     /// The name of the extension the view is a member of.
     extension: Option<String>,
+    /// The privileges each holder had once the extension was installed, empty
+    /// for a view no extension owns.
+    extension_grants: Vec<PgExtensionGrant>,
     /// The parsed defining query, boxed to keep the struct small.
     definition: Box<Query>,
 }
@@ -59,6 +62,9 @@ pub struct ViewFacts {
     pub description: Option<String>,
     /// The name of the extension the view is a member of.
     pub extension: Option<String>,
+    /// The privileges each holder had once the extension was installed, empty
+    /// for a view no extension owns.
+    pub extension_grants: Vec<PgExtensionGrant>,
     /// Each relation the definition reads that the path it was printed
     /// under makes visible, which `pg_get_viewdef` may name without its
     /// schema, as a `(name, schema)` pair.
@@ -178,6 +184,7 @@ impl PgViewDefinition {
             owner_privileges: facts.owner_privileges,
             description: facts.description,
             extension: facts.extension,
+            extension_grants: facts.extension_grants,
             definition,
         })
     }
@@ -207,6 +214,7 @@ impl PgViewDefinition {
             owner_privileges: facts.owner_privileges,
             description: facts.description,
             extension: facts.extension,
+            extension_grants: facts.extension_grants,
             definition,
         })
     }
@@ -247,6 +255,13 @@ impl PgViewDefinition {
     #[must_use]
     pub fn extension_name(&self) -> Option<&str> {
         self.extension.as_deref()
+    }
+
+    /// Returns the privileges each holder had once the extension owning the
+    /// view was installed, none for a view no extension owns.
+    #[must_use]
+    pub fn extension_grants(&self) -> &[PgExtensionGrant] {
+        &self.extension_grants
     }
 
     /// Returns whether the view holds a stored snapshot.

@@ -4,7 +4,9 @@ use std::borrow::Cow;
 
 use sql_traits::{
     errors::{LookupError, ObjectKind},
-    structs::{AggregateKind, FunctionBody, FunctionKind, PrivilegeHolder, TargetName},
+    structs::{
+        AggregateKind, ExtensionGrant, FunctionBody, FunctionKind, PrivilegeHolder, TargetName,
+    },
     traits::{CatalogOrigin, DatabaseLike, FunctionLike, Metadata, RoleLike},
     utils::{identifier_resolution::SearchPath, postgres_null_returning_arguments},
 };
@@ -17,7 +19,7 @@ use super::extension_like::owning_extension;
 use crate::{
     PgDieselDatabase,
     database::{ExecuteHolder, PgProcMetadata, catalog_origin},
-    model_metadata::{BoundBody, PgDataType, PgExtensionEntry, PgFunction},
+    model_metadata::{BoundBody, PgDataType, PgExtensionEntry, PgExtensionGrant, PgFunction},
 };
 
 impl Metadata for PgFunction {
@@ -251,6 +253,14 @@ impl FunctionLike for PgFunction {
         database: &'db Self::DB,
     ) -> Result<Option<&'db PgExtensionEntry>, LookupError> {
         owning_extension(metadata(self, database)?.extension(), database)
+    }
+
+    fn extension_privileges<'db>(
+        &'db self,
+        database: &'db Self::DB,
+    ) -> Result<impl Iterator<Item = ExtensionGrant<'db>>, LookupError> {
+        let grants = metadata(self, database)?.extension_grants();
+        Ok(grants.iter().map(PgExtensionGrant::as_extension_grant))
     }
 
     fn returns_null_on_null_argument(&self, database: &Self::DB, index: usize) -> bool {

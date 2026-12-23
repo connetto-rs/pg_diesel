@@ -15,6 +15,7 @@ use diesel::{
     QueryDsl, RunQueryDsl, SelectableHelper,
 };
 
+use super::PgSharedObjects;
 use crate::cached_sql::{cached_sql, namespace_name};
 use crate::models::PgType;
 
@@ -71,26 +72,26 @@ pub(crate) struct TypeReach<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct CatalogCache {
     /// Every type, by the OID `pg_type` records it under.
-    types: HashMap<u32, PgType>,
+    types: Arc<HashMap<u32, Arc<PgType>>>,
     /// The name `format_type` resolves each type to in the reading session,
     /// by OID.
-    type_names: HashMap<u32, String>,
+    type_names: Arc<HashMap<u32, String>>,
     /// Every role name, by the OID `pg_roles` records it under.
-    roles: HashMap<u32, String>,
+    roles: Arc<HashMap<u32, String>>,
     /// Every schema name, by the OID `pg_namespace` records it under.
-    namespaces: HashMap<u32, String>,
+    namespaces: Arc<HashMap<u32, String>>,
     /// Every language name, by the OID `pg_language` records it under.
-    languages: HashMap<u32, String>,
+    languages: Arc<HashMap<u32, String>>,
     /// Whether a collation compares deterministically, by schema and then
     /// name.
-    collations: HashMap<String, HashMap<String, bool>>,
+    collations: Arc<HashMap<String, HashMap<String, bool>>>,
     /// The subtype a range or multirange type holds, by the OID
     /// `pg_range` records the range or the multirange under.
-    range_subtypes: HashMap<u32, u32>,
+    range_subtypes: Arc<HashMap<u32, u32>>,
     /// Every composite relation's live attributes in `attnum` order.
-    composite_attributes: HashMap<u32, Vec<Arc<CompositeAttribute>>>,
+    composite_attributes: Arc<HashMap<u32, Arc<Vec<Arc<CompositeAttribute>>>>>,
     /// Every enum's labels in catalog sort order.
-    enum_labels: HashMap<u32, Arc<[String]>>,
+    enum_labels: Arc<HashMap<u32, Arc<[String]>>>,
 }
 
 /// The composite relations a read covered beside their live attributes, each
@@ -329,11 +330,13 @@ impl CatalogCache {
     ///
     /// * If one of the catalogs cannot be read.
     pub fn load(conn: &mut PgConnection) -> Result<Self, diesel::result::Error> {
-        CatalogCacheRows::fetch(conn, None).map(Self::from_rows)
+        CatalogCacheRows::fetch(conn, None)
+            .map(|rows| Self::from_rows(rows, &mut PgSharedObjects::default()))
     }
 
-    /// Indexes the fetched `rows` by OID.
-    pub(crate) fn from_rows(rows: CatalogCacheRows) -> Self {
+    /// Indexes the fetched `rows` by OID, holding what `shared` holds
+    /// unchanged.
+    pub(crate) fn from_rows(rows: CatalogCacheRows, shared: &mut PgSharedObjects) -> Self {
         let CatalogCacheRows {
             types,
             type_names,
@@ -359,7 +362,7 @@ impl CatalogCache {
             }
         }
         // A range type and the multirange it brings both hold the subtype.
-        let range_subtypes = ranges
+        let range_subtypes: HashMap<u32, u32> = ranges
             .into_iter()
             .flat_map(|(range, subtype, multirange)| [(range, subtype), (multirange, subtype)])
             .collect();
@@ -386,34 +389,44 @@ impl CatalogCache {
         for row in types.iter().filter(|row| row.typtype == "e") {
             enum_labels.entry(row.oid).or_insert_with(|| Arc::from([]));
         }
+        let types: HashMap<u32, Arc<PgType>> = types
+            .into_iter()
+            .map(|pg_type| (pg_type.oid, shared.share(pg_type.oid, pg_type)))
+            .collect();
+        let type_names: HashMap<u32, String> = type_names.into_iter().collect();
+        let roles: HashMap<u32, String> = roles
+            .into_iter()
+            .filter_map(|(oid, name)| Some((oid?, name?)))
+            .collect();
+        let languages: HashMap<u32, String> = languages.into_iter().collect();
+        let composite_attributes: HashMap<u32, Arc<Vec<Arc<CompositeAttribute>>>> =
+            composite_attributes
+                .into_iter()
+                .map(|(relation, attributes)| (relation, shared.share(relation, attributes)))
+                .collect();
+        // Several of the maps are of one Rust type, so a name tells them apart.
         Self {
-            types: types
-                .into_iter()
-                .map(|pg_type| (pg_type.oid, pg_type))
-                .collect(),
-            type_names: type_names.into_iter().collect(),
-            roles: roles
-                .into_iter()
-                .filter_map(|(oid, name)| Some((oid?, name?)))
-                .collect(),
-            namespaces,
-            languages: languages.into_iter().collect(),
-            collations: collations_by_schema,
-            range_subtypes,
-            composite_attributes,
-            enum_labels,
+            types: shared.share("types", types),
+            type_names: shared.share("type names", type_names),
+            roles: shared.share("roles", roles),
+            namespaces: shared.share("namespaces", namespaces),
+            languages: shared.share("languages", languages),
+            collations: shared.share("collations", collations_by_schema),
+            range_subtypes: shared.share("range subtypes", range_subtypes),
+            composite_attributes: shared.share("composite attributes", composite_attributes),
+            enum_labels: shared.share("enum labels", enum_labels),
         }
     }
 
     /// Returns the type recorded under `oid`.
     #[must_use]
     pub fn pg_type(&self, oid: u32) -> Option<&PgType> {
-        self.types.get(&oid)
+        self.types.get(&oid).map(AsRef::as_ref)
     }
 
     /// Iterates every cached type row.
     pub(super) fn types(&self) -> impl ExactSizeIterator<Item = &PgType> {
-        self.types.values()
+        self.types.values().map(AsRef::as_ref)
     }
 
     /// Returns the name `format_type` resolves the type under `oid` to in
@@ -485,7 +498,9 @@ impl CatalogCache {
     /// Returns a composite relation's live attributes in `attnum` order.
     #[must_use]
     pub fn composite_attributes(&self, oid: u32) -> Option<&[Arc<CompositeAttribute>]> {
-        self.composite_attributes.get(&oid).map(Vec::as_slice)
+        self.composite_attributes
+            .get(&oid)
+            .map(|attributes| attributes.as_slice())
     }
 
     /// Returns shared enum labels, including an empty slice for an empty enum.
@@ -497,7 +512,7 @@ impl CatalogCache {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_type(mut self, pg_type: PgType) -> Self {
-        self.types.insert(pg_type.oid, pg_type);
+        Arc::make_mut(&mut self.types).insert(pg_type.oid, Arc::new(pg_type));
         self
     }
 }

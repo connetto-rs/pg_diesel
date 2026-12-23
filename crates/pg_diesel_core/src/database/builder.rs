@@ -13,7 +13,8 @@ use crate::cached_sql::{cached_sql, namespace_name, visible_source_names, visibl
 use crate::{
     PgDieselDatabase,
     database::{
-        AclColumnGrant, AclSchemaGrant, AclTableGrant, ServerVersion, VersionCatalog,
+        AclColumnGrant, AclExtensionGrant, AclSchemaGrant, AclTableGrant, ServerVersion,
+        VersionCatalog,
         catalog_cache::{CatalogCacheRows, TypeReach},
         catalog_reach::CatalogReach,
         catalog_rows::{
@@ -456,6 +457,7 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             bound_dependencies: PgProc::load_bound_dependencies(connection, function_filter)?,
             aggregate_kinds: PgProc::load_aggregate_kinds(connection, function_filter)?,
             extension_memberships: PgProc::load_extension_memberships(connection, function_filter)?,
+            extension_grants: AclExtensionGrant::load_functions(function_filter, connection)?,
             descriptions: PgProc::load_descriptions(connection, function_filter)?,
             functions: match reached_functions {
                 Some(functions) => functions,
@@ -515,6 +517,7 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             type_descriptions: catalog_descriptions(connection, "pg_type")?,
             constraint_descriptions: catalog_descriptions(connection, "pg_constraint")?,
             relation_extensions: PgExtensionEntry::load_members("pg_class", None, connection)?,
+            relation_extension_grants: AclExtensionGrant::load_relations(connection)?,
             type_extensions: PgExtensionEntry::load_members("pg_type", None, connection)?,
             views,
             materialized_view_indexes: RelationIndexRows::fetch(

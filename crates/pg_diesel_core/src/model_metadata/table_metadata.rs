@@ -7,7 +7,8 @@ use sqlparser::ast::Action;
 
 use crate::{
     model_metadata::{
-        ColumnMetadata, PgCheckConstraint, PgColumn, PgForeignKey, PgIndexEntry, PgPolicy, PgTable,
+        ColumnMetadata, PgCheckConstraint, PgColumn, PgExtensionGrant, PgForeignKey, PgIndexEntry,
+        PgPolicy, PgTable,
     },
     models::PgDescription,
 };
@@ -67,7 +68,7 @@ pub struct TableMetadataDetails {
     pub replica_identity: ReplicaIdentitySetting,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 /// Rich metadata about a `PostgreSQL` table.
 pub struct TableMetadata {
     /// The underlying table metadata.
@@ -90,6 +91,9 @@ pub struct TableMetadata {
     replica_identity: ReplicaIdentitySetting,
     /// The name of the extension the table is a member of.
     extension: Option<String>,
+    /// The privileges each holder had once the extension was installed, empty
+    /// for a table no extension owns.
+    extension_grants: Vec<PgExtensionGrant>,
 }
 
 impl TableMetadata {
@@ -110,6 +114,7 @@ impl TableMetadata {
             owner_privileges: details.owner_privileges,
             replica_identity: details.replica_identity,
             extension: None,
+            extension_grants: Vec::new(),
         }
     }
 
@@ -126,6 +131,21 @@ impl TableMetadata {
     #[must_use]
     pub fn extension(&self) -> Option<&str> {
         self.extension.as_deref()
+    }
+
+    /// Records the privileges each holder had once the extension owning the
+    /// table was installed.
+    #[must_use]
+    pub fn with_extension_grants(mut self, extension_grants: Vec<PgExtensionGrant>) -> Self {
+        self.extension_grants = extension_grants;
+        self
+    }
+
+    /// Returns the privileges each holder had once the extension owning the
+    /// table was installed, none for a table no extension owns.
+    #[must_use]
+    pub fn extension_grants(&self) -> &[PgExtensionGrant] {
+        &self.extension_grants
     }
 
     /// Returns the metadata recorded for the column of the given name.

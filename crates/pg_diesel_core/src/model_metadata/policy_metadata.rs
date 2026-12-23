@@ -5,7 +5,7 @@ use sqlparser::ast::{Expr, Owner};
 
 use crate::model_metadata::PgFunction;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 /// Metadata for a policy.
 pub struct PolicyMetadata {
     /// The functions each call of the USING expression may reach, resolved
