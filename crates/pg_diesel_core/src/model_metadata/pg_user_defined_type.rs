@@ -55,6 +55,41 @@ pub enum UserDefinedTypeError {
     Query(#[from] diesel::result::Error),
 }
 
+/// What the catalog records about a user-defined type beyond its definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserDefinedTypeMetadata {
+    /// The `COMMENT ON` text documenting the type.
+    description: Option<String>,
+    /// The name of the extension the type is a member of.
+    extension: Option<String>,
+}
+
+impl UserDefinedTypeMetadata {
+    /// Creates the metadata of a type `description` documents, a member of
+    /// the extension named `extension`.
+    #[must_use]
+    pub fn new(description: Option<String>, extension: Option<String>) -> Self {
+        Self {
+            description,
+            extension,
+        }
+    }
+
+    /// Returns the `COMMENT ON` text documenting the type, `None` when none
+    /// does.
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    /// Returns the name of the extension the type is a member of, `None` when
+    /// no extension owns it.
+    #[must_use]
+    pub fn extension(&self) -> Option<&str> {
+        self.extension.as_deref()
+    }
+}
+
 /// A user-defined type read from `pg_type`, beside the form it takes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PgUserDefinedType {

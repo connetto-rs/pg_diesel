@@ -514,6 +514,8 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             relation_descriptions: catalog_descriptions(connection, "pg_class")?,
             type_descriptions: catalog_descriptions(connection, "pg_type")?,
             constraint_descriptions: catalog_descriptions(connection, "pg_constraint")?,
+            relation_extensions: PgExtensionEntry::load_members("pg_class", None, connection)?,
+            type_extensions: PgExtensionEntry::load_members("pg_type", None, connection)?,
             views,
             materialized_view_indexes: RelationIndexRows::fetch(
                 &materialized_view_oids,

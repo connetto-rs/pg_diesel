@@ -88,6 +88,8 @@ pub struct TableMetadata {
     owner_privileges: Vec<Action>,
     /// The replica identity `pg_class.relreplident` records.
     replica_identity: ReplicaIdentitySetting,
+    /// The name of the extension the table is a member of.
+    extension: Option<String>,
 }
 
 impl TableMetadata {
@@ -107,7 +109,23 @@ impl TableMetadata {
             column_metadata: details.column_metadata,
             owner_privileges: details.owner_privileges,
             replica_identity: details.replica_identity,
+            extension: None,
         }
+    }
+
+    /// Records the name of the extension the table is a member of, `None`
+    /// when no extension owns it.
+    #[must_use]
+    pub fn with_extension(mut self, extension: Option<String>) -> Self {
+        self.extension = extension;
+        self
+    }
+
+    /// Returns the name of the extension the table is a member of, `None`
+    /// when no extension owns it.
+    #[must_use]
+    pub fn extension(&self) -> Option<&str> {
+        self.extension.as_deref()
     }
 
     /// Returns the metadata recorded for the column of the given name.
