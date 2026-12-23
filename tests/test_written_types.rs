@@ -3,10 +3,14 @@
 
 #![cfg(feature = "postgres-18")]
 
+#[path = "test_utils/plain_server.rs"]
+mod plain_server;
+
 use std::borrow::Cow;
 
-use diesel::{Connection, PgConnection, connection::SimpleConnection};
+use diesel::{PgConnection, connection::SimpleConnection};
 use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder};
+use plain_server::server;
 use sql_traits::{
     structs::TargetName,
     traits::{ColumnCollation, DataTypeLike, DatabaseLike, NamedColumnCollation, TypeModifier},
@@ -15,11 +19,6 @@ use sqlparser::{
     ast::{DataType, ObjectName},
     dialect::PostgreSqlDialect,
     parser::Parser,
-};
-use testcontainers::{
-    ContainerAsync, GenericImage, ImageExt,
-    core::{IntoContainerPort, WaitFor},
-    runners::AsyncRunner,
 };
 
 /// The node `PostgreSQL` statement text writes as `sql`.
@@ -36,28 +35,6 @@ fn written_name(sql: &str) -> ObjectName {
         .try_with_sql(sql)
         .and_then(|mut parser| parser.parse_object_name(false))
         .expect("a PostgreSQL name")
-}
-
-/// A started `PostgreSQL` 18 server beside a connection to it.
-async fn server() -> (ContainerAsync<GenericImage>, PgConnection) {
-    let container = GenericImage::new("postgres", "18.7")
-        .with_exposed_port(5432.tcp())
-        .with_wait_for(WaitFor::message_on_stderr(
-            "database system is ready to accept connections",
-        ))
-        .with_env_var("POSTGRES_PASSWORD", "password")
-        .start()
-        .await
-        .expect("PostgreSQL starts");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("published port");
-    let connection = PgConnection::establish(&format!(
-        "postgres://postgres:password@localhost:{port}/postgres"
-    ))
-    .expect("connection");
-    (container, connection)
 }
 
 #[tokio::test]

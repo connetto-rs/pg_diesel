@@ -2,44 +2,27 @@
 
 #![cfg(feature = "postgres-18")]
 
-use diesel::{Connection, PgConnection, connection::SimpleConnection};
+#[path = "test_utils/plain_server.rs"]
+mod plain_server;
+
+use diesel::connection::SimpleConnection;
 use pg_diesel::{
     PgDieselDatabase,
     database::{PgDatabaseBuildError, PgDieselDatabaseBuilder},
     model_metadata::CheckDefinitionError,
     models::TableMetadataError,
 };
+use plain_server::server;
 use sql_traits::{
     structs::{IdentifierCase, TargetName},
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, DomainLike, TableLike},
-};
-use testcontainers::{
-    GenericImage, ImageExt,
-    core::{IntoContainerPort, WaitFor},
-    runners::AsyncRunner,
 };
 
 /// A check `pg_get_expr` prints in a form `sqlparser` does not read fails the
 /// load with the constraint and its printed expression.
 #[tokio::test]
 async fn unreadable_check_fails_the_load() {
-    let container = GenericImage::new("postgres", "18.7")
-        .with_exposed_port(5432.tcp())
-        .with_wait_for(WaitFor::message_on_stderr(
-            "database system is ready to accept connections",
-        ))
-        .with_env_var("POSTGRES_PASSWORD", "password")
-        .start()
-        .await
-        .expect("PostgreSQL starts");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("published port");
-    let mut connection = PgConnection::establish(&format!(
-        "postgres://postgres:password@localhost:{port}/postgres"
-    ))
-    .expect("connection");
+    let (_container, mut connection) = server().await;
     connection
         .batch_execute(
             "CREATE TABLE documents (body xml CONSTRAINT whole CHECK (body IS DOCUMENT));",
@@ -78,23 +61,7 @@ async fn unreadable_check_fails_the_load() {
 
 #[tokio::test]
 async fn stored_checks_defaults_and_generated_columns_have_bindings() {
-    let container = GenericImage::new("postgres", "18.7")
-        .with_exposed_port(5432.tcp())
-        .with_wait_for(WaitFor::message_on_stderr(
-            "database system is ready to accept connections",
-        ))
-        .with_env_var("POSTGRES_PASSWORD", "password")
-        .start()
-        .await
-        .expect("PostgreSQL starts");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("published port");
-    let mut connection = PgConnection::establish(&format!(
-        "postgres://postgres:password@localhost:{port}/postgres"
-    ))
-    .expect("connection");
+    let (_container, mut connection) = server().await;
     connection.batch_execute(
         "CREATE DOMAIN positive AS integer CHECK (VALUE > 0);
          CREATE TABLE bound_values (

@@ -3,21 +3,20 @@
 
 #![cfg(feature = "postgres-18")]
 
+#[path = "test_utils/plain_server.rs"]
+mod plain_server;
+
 use std::ptr;
 
-use diesel::{Connection, PgConnection, connection::SimpleConnection};
+use diesel::{PgConnection, connection::SimpleConnection};
 use pg_diesel::{
     PgDieselDatabase,
     database::{PgCatalogRows, PgDieselDatabaseBuilder, PgSharedObjects},
     model_metadata::PgTable,
 };
+use plain_server::server;
 use sql_traits::traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike};
 use sqlparser::ast::Expr;
-use testcontainers::{
-    ContainerAsync, GenericImage, ImageExt,
-    core::{IntoContainerPort, WaitFor},
-    runners::AsyncRunner,
-};
 
 /// The catalog rows of the `app` schema.
 fn rows(connection: &mut PgConnection) -> PgCatalogRows {
@@ -56,28 +55,6 @@ fn using<'database>(database: &'database PgDieselDatabase, name: &str) -> &'data
         .using_expression(database)
         .expect("the policy is in the database")
         .expect("the policy has a USING clause")
-}
-
-/// A `PostgreSQL` server of its own and a connection to it.
-async fn server() -> (ContainerAsync<GenericImage>, PgConnection) {
-    let container = GenericImage::new("postgres", "18.7")
-        .with_exposed_port(5432.tcp())
-        .with_wait_for(WaitFor::message_on_stderr(
-            "database system is ready to accept connections",
-        ))
-        .with_env_var("POSTGRES_PASSWORD", "password")
-        .start()
-        .await
-        .expect("PostgreSQL starts");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("published port");
-    let connection = PgConnection::establish(&format!(
-        "postgres://postgres:password@localhost:{port}/postgres"
-    ))
-    .expect("connection");
-    (container, connection)
 }
 
 #[tokio::test]
