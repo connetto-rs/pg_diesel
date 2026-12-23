@@ -1140,7 +1140,7 @@ async fn grant_all_on_views_and_foreign_tables() {
 
         let folded = database
             .table_grants()
-            .filter(|grant| grant.is_all_privileges())
+            .filter(GrantLike::is_all_privileges)
             .count();
         assert_eq!(
             folded, 3,
