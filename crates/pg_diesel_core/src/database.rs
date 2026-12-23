@@ -27,6 +27,8 @@ mod catalog_reach;
 pub(crate) use catalog_cache::catalog_origin;
 pub use catalog_cache::{CatalogCache, CompositeAttribute, FIRST_NORMAL_OBJECT_ID};
 mod server_version;
+mod shared_objects;
+pub use shared_objects::PgSharedObjects;
 mod type_facts;
 mod written_collation;
 mod written_type;
@@ -43,9 +45,9 @@ pub use catalog_rows::{CATALOG_ROWS_FORMAT_VERSION, PgCatalogRows, PgCatalogRows
 #[derive(Debug, Default)]
 pub struct PgCatalogMetadata {
     /// The operator signatures loaded from `pg_operator`.
-    operators: Box<[PgOperatorEntry]>,
+    operators: Arc<Vec<PgOperatorEntry>>,
     /// The casts loaded from `pg_cast`.
-    casts: Box<[PgCastEntry]>,
+    casts: Arc<Vec<PgCastEntry>>,
     /// The conversion facts loaded from `pg_type`.
     types: type_facts::PgTypeCatalog,
     /// Every domain a type may name, sorted by schema and name.

@@ -1,6 +1,6 @@
 //! Catalog identities captured in stored expressions.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
@@ -12,10 +12,14 @@ use sqlparser::ast::Expr;
 use sqlparser_expr_eval::Type;
 
 use crate::cached_sql::cached_sql;
-use crate::{PgDieselDatabase, database::CatalogCache, node_tree};
+use crate::{
+    PgDieselDatabase,
+    database::{CatalogCache, PgSharedObjects},
+    node_tree,
+};
 
 /// A type's exact stored identity and array element.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct StoredType {
     /// The namespace name.
     schema: String,
@@ -33,17 +37,17 @@ struct StoredType {
 #[derive(Debug, Default)]
 pub(crate) struct StoredExpressions {
     /// Relation and domain OIDs indexed by namespace and name.
-    objects: BTreeMap<String, BTreeMap<String, u32>>,
+    objects: BTreeMap<String, Arc<BTreeMap<String, u32>>>,
     /// Table checks indexed by relation OID and constraint name.
-    checks: BTreeMap<u32, BTreeMap<String, String>>,
+    checks: BTreeMap<u32, Arc<BTreeMap<String, String>>>,
     /// Column defaults and generated expressions indexed by relation and name.
-    columns: BTreeMap<u32, BTreeMap<String, String>>,
+    columns: BTreeMap<u32, Arc<BTreeMap<String, String>>>,
     /// Domain checks in creation order.
-    domains: BTreeMap<u32, Vec<String>>,
+    domains: Arc<BTreeMap<u32, Vec<String>>>,
     /// Domain default expressions.
-    defaults: BTreeMap<u32, String>,
+    defaults: Arc<BTreeMap<u32, String>>,
     /// Stored type identities indexed by OID.
-    types: BTreeMap<u32, StoredType>,
+    types: Arc<BTreeMap<u32, Arc<StoredType>>>,
 }
 
 /// The `pg_type` columns a stored expression's type identity reads, the
@@ -116,13 +120,22 @@ impl StoredExpressionRows {
 
 impl StoredExpressions {
     /// Indexes the stored nodes of `rows` without resolving their printed
-    /// names, naming namespaces as `cache` holds them.
-    pub(crate) fn from_rows(rows: StoredExpressionRows, cache: &CatalogCache) -> Self {
-        let mut stored = Self::default();
+    /// names, naming namespaces as `cache` holds them and
+    /// holding what `shared` holds unchanged.
+    pub(crate) fn from_rows(
+        rows: StoredExpressionRows,
+        cache: &CatalogCache,
+        shared: &mut PgSharedObjects,
+    ) -> Self {
+        let mut objects: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+        let mut checks: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
+        let mut columns: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
+        let mut domains: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        let mut defaults: BTreeMap<u32, String> = BTreeMap::new();
+        let mut types: BTreeMap<u32, Arc<StoredType>> = BTreeMap::new();
         for (oid, namespace, name) in rows.relations {
             if let Some(schema) = cache.namespace(namespace) {
-                stored
-                    .objects
+                objects
                     .entry(schema.to_owned())
                     .or_default()
                     .insert(name, oid);
@@ -130,48 +143,63 @@ impl StoredExpressions {
         }
         for (oid, namespace, name, element, base, modifier, default) in rows.types {
             if let Some(schema) = cache.namespace(namespace) {
-                stored
-                    .objects
+                objects
                     .entry(schema.to_owned())
                     .or_default()
                     .entry(name.clone())
                     .or_insert(oid);
-                stored.types.insert(
+                types.insert(
                     oid,
-                    StoredType {
-                        schema: schema.to_owned(),
-                        name,
-                        element,
-                        base,
-                        modifier,
-                    },
+                    shared.share(
+                        oid,
+                        StoredType {
+                            schema: schema.to_owned(),
+                            name,
+                            element,
+                            base,
+                            modifier,
+                        },
+                    ),
                 );
                 if let Some(default) = default {
-                    stored.defaults.insert(oid, default);
+                    defaults.insert(oid, default);
                 }
             }
         }
         for (relation, domain, name, tree) in rows.checks {
             if let Some(tree) = tree {
                 if domain == 0 {
-                    stored
-                        .checks
-                        .entry(relation)
-                        .or_default()
-                        .insert(name, tree);
+                    checks.entry(relation).or_default().insert(name, tree);
                 } else {
-                    stored.domains.entry(domain).or_default().push(tree);
+                    domains.entry(domain).or_default().push(tree);
                 }
             }
         }
         for (relation, name, tree) in rows.column_defaults {
-            stored
-                .columns
-                .entry(relation)
-                .or_default()
-                .insert(name, tree);
+            columns.entry(relation).or_default().insert(name, tree);
         }
-        stored
+        let mut by_relation = |kind: &str, trees: BTreeMap<u32, BTreeMap<String, String>>| {
+            trees
+                .into_iter()
+                .map(|(relation, trees)| (relation, shared.share((kind, relation), trees)))
+                .collect()
+        };
+        let checks = by_relation("checks", checks);
+        let columns = by_relation("columns", columns);
+        Self {
+            objects: objects
+                .into_iter()
+                .map(|(schema, objects)| {
+                    let objects = shared.share(&schema, objects);
+                    (schema, objects)
+                })
+                .collect(),
+            checks,
+            columns,
+            domains: shared.share("domains", domains),
+            defaults: shared.share("defaults", defaults),
+            types: shared.share("types", types),
+        }
     }
 
     /// Finds a table check's stored node tree.

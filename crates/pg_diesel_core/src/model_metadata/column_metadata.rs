@@ -10,7 +10,7 @@ use crate::{
     models::PgDescription,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 /// Rich metadata about a `PostgreSQL` table column.
 pub struct ColumnMetadata {
     /// The table the column belongs to.

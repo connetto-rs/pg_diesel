@@ -3,7 +3,7 @@
 use crate::{model_metadata::PgPolicy, models::PgRole};
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 /// Metadata for a role.
 pub struct RoleMetadata {
     /// Roles that this role is a member of (roles granted to this role).

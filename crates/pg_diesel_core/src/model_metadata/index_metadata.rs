@@ -9,7 +9,7 @@ use crate::model_metadata::{IndexedRelation, OnTable, PgFunction};
 
 /// The relation an index is built on, the functions the calls of its key
 /// and predicate may reach, and the `COMMENT ON INDEX` text documenting it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IndexMetadata<On: IndexedRelation = OnTable> {
     /// The relation the index is built on.
     relation: Arc<On::Relation>,

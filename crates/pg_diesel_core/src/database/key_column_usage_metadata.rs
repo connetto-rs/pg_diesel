@@ -6,7 +6,7 @@ use sql_traits::structs::ConstraintDeferral;
 
 use crate::{model_metadata::PgTable, models::ReferentialConstraint};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 /// Struct collecting metadata about a foreign key represented by a
 /// [`PgForeignKey`](crate::model_metadata::PgForeignKey) entry.
 pub struct KeyColumnUsageMetadata {
