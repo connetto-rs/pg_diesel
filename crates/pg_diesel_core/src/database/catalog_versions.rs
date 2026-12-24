@@ -515,7 +515,7 @@ fn read_list(
     Ok(OwnerList::Owners(owners))
 }
 
-/// The catalogs whose rows name objects, as [`NameClash`] reads them.
+/// The catalogs whose rows name objects, as [`name_clashes`] reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum NamedCatalog {
     /// `pg_class`.
