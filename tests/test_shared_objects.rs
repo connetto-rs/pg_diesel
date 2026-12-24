@@ -392,7 +392,8 @@ async fn owned_objects_answer_the_relation_they_belong_to() {
              CREATE MATERIALIZED VIEW app.z AS SELECT 1 AS n;
              CREATE MATERIALIZED VIEW extra.a AS SELECT 1 AS n;
              CREATE INDEX z_probe ON app.z (n);
-             CREATE INDEX a_probe ON extra.a (n);",
+             CREATE INDEX a_probe ON extra.a (n);
+             GRANT SELECT ON app.docs TO pg_monitor;",
         )
         .expect("the schema is created");
     let mut shared = PgSharedObjects::default();
@@ -420,10 +421,11 @@ async fn owned_objects_answer_the_relation_they_belong_to() {
         ]
         .map(|(kind, name, relation)| (kind, name.to_owned(), relation.to_owned()))
     };
-    assert_eq!(
-        owners(&read(&mut connection)),
-        expected("app.docs", "app.z")
-    );
+    let before = read(&mut connection);
+    assert_eq!(owners(&before), expected("app.docs", "app.z"));
+    // A grant belongs to no relation, so grants stay in the order granted.
+    let grant = before.table_grants().next().expect("the grant is read");
+    assert_eq!(PgDieselProfile::owner(OwnedObject::TableGrant(grant)), None);
     connection
         .batch_execute(
             "ALTER TABLE app.docs RENAME TO papers;
