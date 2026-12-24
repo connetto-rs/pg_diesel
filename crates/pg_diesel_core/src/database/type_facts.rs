@@ -19,7 +19,7 @@ use crate::{
 use super::CatalogCache;
 
 /// Conversion facts sorted by schema and stored type name.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct PgTypeCatalog {
     /// Entries sharing their identities with operator and cast signatures.
     entries: Arc<Vec<Arc<PgTypeFacts>>>,

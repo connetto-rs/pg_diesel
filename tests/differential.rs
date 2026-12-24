@@ -34,6 +34,8 @@ mod operator_fixtures;
 mod operator_resolution;
 #[path = "differential/operators.rs"]
 mod operators;
+#[path = "differential/partial_read.rs"]
+mod partial_read;
 #[path = "differential/server.rs"]
 mod server;
 #[path = "differential/table_filter.rs"]
@@ -176,6 +178,26 @@ fn extension_members(connection: &mut PgConnection) -> BTreeSet<(String, String)
         .collect()
 }
 
+/// Returns the scope a document is compared in, every schema but the
+/// system ones under the session's current schema.
+fn document_scope(connection: &mut PgConnection) -> Scope {
+    let default_schema: String = diesel::select(sql::<Text>("current_schema()"))
+        .get_result(connection)
+        .expect("the session has a current schema");
+    let schemas: Vec<String> = pg_namespace::table
+        .filter(pg_namespace::nspname.not_like("pg\\_%"))
+        .filter(pg_namespace::nspname.ne("information_schema"))
+        .select(pg_namespace::nspname)
+        .load(connection)
+        .expect("the schemas are listed");
+    Scope {
+        default_schema,
+        schemas,
+        ignored_roles: vec![SUPERUSER.to_owned()],
+        extension_members: extension_members(connection),
+    }
+}
+
 /// Why the server could not answer what it knows about a document.
 #[derive(Debug, thiserror::Error)]
 enum ServerFactsError {
@@ -315,21 +337,7 @@ fn compare_document(port: u16, database: &str, ddl: &str, server_major: u32) -> 
             };
         }
     };
-    let default_schema: String = diesel::select(sql::<Text>("current_schema()"))
-        .get_result(&mut connection)
-        .expect("the session has a current schema");
-    let schemas: Vec<String> = pg_namespace::table
-        .filter(pg_namespace::nspname.not_like("pg\\_%"))
-        .filter(pg_namespace::nspname.ne("information_schema"))
-        .select(pg_namespace::nspname)
-        .load(&mut connection)
-        .expect("the schemas are listed");
-    let scope = Scope {
-        default_schema,
-        schemas,
-        ignored_roles: vec![SUPERUSER.to_owned()],
-        extension_members: extension_members(&mut connection),
-    };
+    let scope = document_scope(&mut connection);
     let live: PgDieselDatabase = match PgDieselDatabaseBuilder::default()
         .connection(&mut connection)
         .catalog(database)

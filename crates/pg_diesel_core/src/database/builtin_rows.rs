@@ -1,10 +1,7 @@
 //! The rows of the objects `initdb` creates, which one read hands to the
 //! next.
 
-use diesel::{
-    PgConnection, RunQueryDsl,
-    sql_types::{Bool, Text},
-};
+use diesel::{PgConnection, sql_types::Bool};
 
 use super::{
     FIRST_NORMAL_OBJECT_ID,
@@ -49,18 +46,6 @@ impl RowScope {
     }
 }
 
-/// Each catalog [`BuiltinRows`] reads, beside its column with the OID of the
-/// object a row describes. `pg_namespace` names the schema of a collation.
-const CATALOGS: [(&str, &str); 7] = [
-    ("pg_proc", "oid"),
-    ("pg_description", "objoid"),
-    ("pg_type", "oid"),
-    ("pg_attribute", "attrelid"),
-    ("pg_operator", "oid"),
-    ("pg_collation", "oid"),
-    ("pg_namespace", "oid"),
-];
-
 /// The rows of the objects `initdb` creates, as one server's database held
 /// them at one time.
 ///
@@ -83,8 +68,9 @@ pub(super) struct BuiltinRows {
 }
 
 impl BuiltinRows {
-    /// Returns the rows `held` keeps when the server behind `connection`
-    /// still holds them, and reads them into it otherwise.
+    /// Returns the rows `held` keeps when they carry `fingerprint`, which
+    /// tells the rows the server behind `connection` holds, and reads them
+    /// into it otherwise.
     ///
     /// The fingerprint is read ahead of the rows, so a change made between
     /// the two makes the next read differ from it.
@@ -94,9 +80,9 @@ impl BuiltinRows {
     /// Returns a `diesel::result::Error` if a query fails.
     pub(super) fn refresh<'held>(
         held: &'held mut Option<Self>,
+        fingerprint: String,
         connection: &mut PgConnection,
     ) -> Result<&'held Self, diesel::result::Error> {
-        let fingerprint = Self::read_fingerprint(connection)?;
         let rows = match held.take() {
             Some(rows) if rows.fingerprint == fingerprint => rows,
             _ => Self {
@@ -112,31 +98,6 @@ impl BuiltinRows {
             },
         };
         Ok(held.insert(rows))
-    }
-
-    /// Reads which server and database `connection` reaches and which
-    /// version of each built-in row it sees there.
-    ///
-    /// Every change of a row stores another version of it, which `xmin` and
-    /// `ctid` tell from the one before, a version of a transaction or a
-    /// savepoint that is rolled back included.
-    fn read_fingerprint(connection: &mut PgConnection) -> Result<String, diesel::result::Error> {
-        let versions: Vec<String> = CATALOGS
-            .iter()
-            .map(|(catalog, oid)| {
-                format!(
-                    "(SELECT concat_ws(':', count(*), \
-                     sum(hashtidextended(ctid, xmin::text::bigint))) \
-                     FROM pg_catalog.{catalog} WHERE {oid} < {FIRST_NORMAL_OBJECT_ID})"
-                )
-            })
-            .collect();
-        diesel::select(cached_sql::<Text>(format!(
-            "concat_ws(' ', extract(epoch FROM pg_postmaster_start_time()), \
-             (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()), {})",
-            versions.join(", ")
-        )))
-        .get_result(connection)
     }
 }
 

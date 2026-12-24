@@ -21,7 +21,9 @@ use crate::{
         catalog_rows::{
             FunctionRows, PgCatalogRows, PgCatalogRowsHeader, RowSelection, ViewFactsRow,
         },
+        catalog_versions::{CatalogVersions, OwnerLists},
         extension_grant_rows::{FunctionExtensionGrantSources, FunctionExtensionGrants},
+        partial_read::{self, HeldRead, ReadKey},
         type_facts::TypeFactsRows,
     },
     model_metadata::{
@@ -42,7 +44,7 @@ use crate::{
 /// # Errors
 ///
 /// Returns a `diesel::result::Error` if the query fails.
-fn catalog_descriptions(
+pub(super) fn catalog_descriptions(
     connection: &mut PgConnection,
     catalog: &'static str,
 ) -> Result<Vec<(u32, String)>, diesel::result::Error> {
@@ -68,7 +70,7 @@ fn catalog_descriptions(
 /// # Errors
 ///
 /// Returns a `diesel::result::Error` if a query fails.
-fn under_empty_search_path<T>(
+pub(super) fn under_empty_search_path<T>(
     connection: &mut PgConnection,
     read: impl FnOnce(&mut PgConnection) -> Result<T, diesel::result::Error>,
 ) -> Result<T, diesel::result::Error> {
@@ -120,7 +122,7 @@ macro_rules! view_rules {
 /// # Errors
 ///
 /// Returns a `diesel::result::Error` if the query fails.
-fn view_facts(
+pub(super) fn view_facts(
     connection: &mut PgConnection,
     schemas: &[String],
 ) -> Result<Vec<ViewFactsRow>, diesel::result::Error> {
@@ -370,22 +372,88 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
         self.fetch_beside(None)
     }
 
-    /// Runs the catalog queries as [`Self::fetch`] does and returns the same
-    /// rows, taking those of `PostgreSQL`'s own objects from `shared` as
-    /// long as the server still holds them unchanged.
+    /// Reads the database as [`Self::fetch`] and [`PgDieselDatabase::try_from`]
+    /// do, holding every object `shared` holds unchanged from the read
+    /// before.
     ///
-    /// A changed one, such as a built-in function a `GRANT` names, has them
-    /// all read again. A read of selected tables takes nothing from
-    /// `shared`.
+    /// After a read of the same schemas through a session of the same
+    /// path, role and temporary schema, only the relations, functions and
+    /// types whose catalog rows changed are read again, beside the objects
+    /// depending on them, and the database is the one of the read before
+    /// with those objects replaced. Any other read, a read of selected
+    /// tables included, reads the whole catalog, as does every read after
+    /// one that failed.
     ///
     /// # Errors
     ///
-    /// Returns the errors [`Self::fetch`] does.
-    pub fn fetch_shared(
+    /// Returns the errors [`Self::fetch`] and [`PgDieselDatabase::try_from`]
+    /// do.
+    pub fn read_shared(
         self,
         shared: &mut PgSharedObjects,
-    ) -> Result<PgCatalogRows, PgDatabaseBuildError> {
-        self.fetch_beside(Some(shared))
+    ) -> Result<PgDieselDatabase, PgDatabaseBuildError> {
+        let read = self.read_beside(shared);
+        if read.is_err() {
+            shared.held = None;
+        }
+        read
+    }
+
+    /// Reads the database as [`Self::read_shared`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors [`Self::read_shared`] does.
+    fn read_beside(
+        mut self,
+        shared: &mut PgSharedObjects,
+    ) -> Result<PgDieselDatabase, PgDatabaseBuildError> {
+        let held = shared.held.take();
+        if self.tables.is_some() {
+            let rows = self.fetch_beside(None)?;
+            return rows.assemble(shared).map(|(database, _)| database);
+        }
+        let connection = self
+            .connection
+            .as_deref_mut()
+            .ok_or(PgDatabaseBuildError::MissingAttribute("connection"))?;
+        let catalog = self
+            .catalog
+            .clone()
+            .ok_or(PgDatabaseBuildError::MissingAttribute("catalog"))?;
+        if self.schemas.is_empty() {
+            return Err(PgDatabaseBuildError::MissingAttribute("schemas"));
+        }
+        let version = supported_version::<C>(connection)?;
+        let key = ReadKey {
+            header: PgCatalogRowsHeader::fetch(connection, version)?,
+            catalog,
+            schemas: self.schemas.clone(),
+            denylist_types: self.denylist_types.clone(),
+        };
+        let versions = CatalogVersions::read(connection)?;
+        if let Some(held) = held
+            && held.key == key
+            && held.versions.same_server(&versions)
+            && let Some(read) =
+                partial_read::read_again(held, versions.clone(), connection, shared)?
+        {
+            let database = read.database.clone();
+            shared.held = Some(read);
+            shared.sweep();
+            return Ok(database);
+        }
+        let lists = OwnerLists::read(connection)?;
+        let rows = self.fetch_beside(Some((shared, versions.builtin_fingerprint())))?;
+        let (database, units) = rows.assemble(shared)?;
+        shared.held = Some(HeldRead {
+            key,
+            versions,
+            lists,
+            units,
+            database: database.clone(),
+        });
+        Ok(database)
     }
 
     /// Runs every catalog query, but those of the built-in rows `shared`
@@ -400,7 +468,7 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
     )]
     fn fetch_beside(
         self,
-        shared: Option<&mut PgSharedObjects>,
+        shared: Option<(&mut PgSharedObjects, String)>,
     ) -> Result<PgCatalogRows, PgDatabaseBuildError> {
         let connection = self
             .connection
@@ -413,18 +481,15 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
         }
         let schemas = self.schemas;
 
-        let version = ServerVersion::load(connection)?;
-        let compiled = C::MAJORS;
-        if !compiled.contains(&version.major()) {
-            return Err(PgDatabaseBuildError::UnsupportedServerVersion {
-                server: version.major(),
-                compiled,
-            });
-        }
+        let version = supported_version::<C>(connection)?;
         let header = PgCatalogRowsHeader::fetch(connection, version)?;
         let (builtin, held_extension_grants) = match shared {
-            Some(shared) if self.tables.is_none() => (
-                Some(BuiltinRows::refresh(&mut shared.builtin, connection)?),
+            Some((shared, fingerprint)) if self.tables.is_none() => (
+                Some(BuiltinRows::refresh(
+                    &mut shared.builtin,
+                    fingerprint,
+                    connection,
+                )?),
                 Some(&mut shared.function_extension_grants),
             ),
             _ => (None, None),
@@ -676,6 +741,28 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             cache,
         })
     }
+}
+
+/// Returns the version of the server behind `connection`, one whose
+/// catalog `C` compiles in.
+///
+/// # Errors
+///
+/// Returns [`PgDatabaseBuildError::UnsupportedServerVersion`] when no catalog
+/// of the server's major version is compiled in, and
+/// [`PgDatabaseBuildError::Diesel`] when the query fails.
+fn supported_version<C: VersionCatalog>(
+    connection: &mut PgConnection,
+) -> Result<ServerVersion, PgDatabaseBuildError> {
+    let version = ServerVersion::load(connection)?;
+    let compiled = C::MAJORS;
+    if !compiled.contains(&version.major()) {
+        return Err(PgDatabaseBuildError::UnsupportedServerVersion {
+            server: version.major(),
+            compiled,
+        });
+    }
+    Ok(version)
 }
 
 impl<'a, C: VersionCatalog> TryFrom<PgDieselDatabaseBuilder<'a, C>> for PgDieselDatabase {

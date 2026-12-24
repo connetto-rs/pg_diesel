@@ -1,48 +1,39 @@
 //! The rows a catalog read fetches, which assemble into a
 //! [`PgDieselDatabase`] with no connection.
 
-use std::{collections::HashMap, convert::Infallible, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use diesel::{
     PgConnection, RunQueryDsl,
     sql_types::{Array, Nullable, Text},
 };
-use sql_traits::structs::{
-    AggregateKind, IdentifierCase,
-    generic_db::GenericDBBuilder,
-    metadata::{ExpressionCalls, FunctionsByName},
-};
-use sqlparser::{
-    ast::{Action, Expr, Ident, Owner},
-    dialect::PostgreSqlDialect,
-    parser::Parser,
-};
+use sql_traits::structs::{generic_db::GenericDBBuilder, metadata::FunctionsByName};
 
 use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
     PgDieselDatabase,
     database::{
         AclColumnGrant, AclExtensionGrant, AclSchemaGrant, AclTableGrant, CatalogCache,
-        CatalogDomain, FIRST_NORMAL_OBJECT_ID, PgCatalogMetadata, PgDatabaseBuildError,
-        PgSharedObjects, ServerVersion,
+        FIRST_NORMAL_OBJECT_ID, PgCatalogMetadata, PgDatabaseBuildError, PgSharedObjects,
+        ServerVersion,
+        assembly::{
+            self, Context, HeldUnits, RelationExtras, Sequences, TableInputs, TypeDescriptions,
+        },
         catalog_cache::CatalogCacheRows,
         type_facts::{PgTypeCatalog, TypeFactsRows},
     },
     dialect::PostgresDialect,
     impls::string_to_action,
     model_metadata::{
-        BoundBody, BoundBodyError, DomainMetadata, DomainRows, IndexMetadata, IndexedRelation,
-        MembershipGrant, PgCastEntry, PgColumnGrant, PgDomainEntry, PgExtensionEntry,
-        PgExtensionGrant, PgFunction, PgIndexEntry, PgOperatorEntry, PgPolicy, PgRoleMembership,
-        PgRuleEntry, PgSchema, PgSequenceEntry, PgTable, PgTableGrant, PgUserDefinedType,
-        PgViewDefinition, PrintedDefinition, RuleRow, SequenceRows, StoredExpressionRows,
-        TriggerMetadata, TriggerRow, UserDefinedTypeMetadata, UserDefinedTypeRow, ViewFacts,
-        catalog_identity::CatalogObjects, parse_printed_expressions, visible_sources,
+        DomainRows, MembershipGrant, PgCastEntry, PgDomainEntry, PgExtensionEntry,
+        PgExtensionGrant, PgFunction, PgOperatorEntry, PgRoleMembership, PgSchema, PgSequenceEntry,
+        PgUserDefinedType, RuleRow, SequenceRows, StoredExpressionRows, StoredExpressions,
+        TriggerRow, UserDefinedTypeRow, ViewFacts, catalog_identity::CatalogObjects,
+        visible_sources,
     },
     models::{
-        BoundDefinitionRow, LoadedTable, PgCast, PgDbRoleSetting, PgMatview, PgOperator, PgProc,
-        PgRole, PgView, ProcAclEntry, RelationIndexRows, Table, TableCatalogRows, TableRows,
-        aggregate_kind,
+        BoundDefinitionRow, PgCast, PgDbRoleSetting, PgMatview, PgOperator, PgProc, PgRole, PgView,
+        ProcAclEntry, RelationIndexRows, Table, TableCatalogRows, TableRows,
     },
 };
 
@@ -324,113 +315,9 @@ impl PgCatalogRows {
     }
 }
 
-/// The full privilege set a `GRANT ALL` on a relation of kind `relkind`
-/// materializes on a server of `version`, empty when the kind is no relation
-/// the grant reaches.
-fn all_privileges_for(relkind: &str, version: ServerVersion) -> &'static [&'static str] {
-    match relkind {
-        "r" | "p" | "v" | "m" | "f" => version.table_privileges(),
-        "S" => &PgSequenceEntry::ALL_PRIVILEGES,
-        _ => &[],
-    }
-}
-
-/// The action a schema privilege `aclexplode` lists names, or `None` for one
-/// the AST has no action for.
-fn schema_action(privilege: &str) -> Option<Action> {
-    match privilege {
-        "USAGE" => Some(Action::Usage),
-        "CREATE" => Some(Action::Create { obj_type: None }),
-        _ => None,
-    }
-}
-
-/// Returns `expression`'s calls resolved against `functions` under
-/// `search_path`, or no calls for an absent expression.
-fn expression_calls(
-    expression: Option<&Expr>,
-    functions: &FunctionsByName<PgFunction>,
-    search_path: &[(&str, bool)],
-) -> ExpressionCalls<PgFunction> {
-    expression.map_or_else(ExpressionCalls::default, |expression| {
-        ExpressionCalls::resolve(
-            expression,
-            functions,
-            search_path,
-            IdentifierCase::AsWritten,
-        )
-    })
-}
-
-/// Returns the metadata of `index`, defined on `relation` and documented by
-/// `description`, with the calls of its key and predicate resolved against
-/// `functions` under `search_path`.
-fn index_metadata<On: IndexedRelation>(
-    index: &PgIndexEntry<On>,
-    relation: &Arc<On::Relation>,
-    description: Option<String>,
-    functions: &FunctionsByName<PgFunction>,
-    search_path: &[(&str, bool)],
-) -> IndexMetadata<On> {
-    let key_calls = expression_calls(Some(index.expression()), functions, search_path);
-    let predicate_calls = expression_calls(index.predicate(), functions, search_path);
-    IndexMetadata::new(Arc::clone(relation))
-        .with_calls(key_calls, predicate_calls)
-        .with_description(description)
-}
-
-/// Returns the pinned functions the calls of the bound body `body` reach,
-/// resolved against `functions` under the empty path `pg_get_functiondef`
-/// printed its definition under.
-///
-/// # Errors
-///
-/// Returns why no body was read from a definition that holds none.
-fn bound_calls(
-    body: &BoundBody,
-    functions: &FunctionsByName<PgFunction>,
-) -> Result<Vec<u32>, BoundBodyError> {
-    let calls = match body {
-        BoundBody::Return(expression) => {
-            ExpressionCalls::resolve(&**expression, functions, &[], IdentifierCase::AsWritten)
-        }
-        BoundBody::Atomic(statements) => {
-            ExpressionCalls::resolve(statements, functions, &[], IdentifierCase::AsWritten)
-        }
-        BoundBody::Unread { error, .. } => return Err(error.clone()),
-    };
-    let mut pinned: Vec<u32> = Vec::new();
-    for function in calls.functions() {
-        if function.oid() < FIRST_NORMAL_OBJECT_ID && !pinned.contains(&function.oid()) {
-            pinned.push(function.oid());
-        }
-    }
-    Ok(pinned)
-}
-
-/// Returns the defaults of `function`'s trailing input arguments from
-/// `printed`, the list `pg_get_expr` prints for its `proargdefaults`.
-///
-/// # Errors
-///
-/// Returns [`PgDatabaseBuildError::UnparsableArgumentDefaults`] when
-/// `printed` is no comma-separated list of expressions.
-fn parse_argument_defaults(
-    function: &PgFunction,
-    printed: impl AsRef<str> + Into<String>,
-) -> Result<Vec<Expr>, PgDatabaseBuildError> {
-    parse_printed_expressions(printed.as_ref()).map_err(|source| {
-        PgDatabaseBuildError::UnparsableArgumentDefaults {
-            function: format!("{}.{}", function.schema(), function.model().proname),
-            printed: printed.into(),
-            source,
-        }
-    })
-}
-
 /// The OID and the facts of each view and materialized view, by the schema
 /// and name `pg_class` records the relation under.
-type ViewFactsByName = HashMap<(String, String), (u32, ViewFacts)>;
+pub(super) type ViewFactsByName = HashMap<(String, String), (u32, ViewFacts)>;
 
 /// Indexes the view facts `rows` by the schema and name `pg_class` records
 /// each relation under, with the owner's privileges in the order a server
@@ -438,7 +325,7 @@ type ViewFactsByName = HashMap<(String, String), (u32, ViewFacts)>;
 /// schema is `temporary_schema`. The extension of each member view is taken
 /// out of `extensions`, and the privileges it was installed with out of
 /// `extension_grants`.
-fn view_facts_by_name(
+pub(super) fn view_facts_by_name(
     rows: Vec<ViewFactsRow>,
     extensions: &mut HashMap<u32, String>,
     extension_grants: &mut HashMap<u32, Vec<PgExtensionGrant>>,
@@ -472,7 +359,7 @@ fn view_facts_by_name(
 /// Takes the OID and what `pg_class` records about the relation of the
 /// given schema and name out of `facts`, no OID and no facts when it
 /// recorded no such relation.
-fn view_facts_for(
+pub(super) fn view_facts_for(
     facts: &mut ViewFactsByName,
     schema: Option<&str>,
     name: Option<&str>,
@@ -488,13 +375,49 @@ impl TryFrom<PgCatalogRows> for PgDieselDatabase {
 
     fn try_from(rows: PgCatalogRows) -> Result<Self, Self::Error> {
         rows.assemble(&mut PgSharedObjects::default())
+            .map(|(database, _)| database)
     }
+}
+
+/// Returns the path `search_path` names, each schema quoted.
+pub(super) fn quoted_path(search_path: &[String]) -> Vec<(String, bool)> {
+    search_path
+        .iter()
+        .map(|schema| (schema.clone(), true))
+        .collect()
+}
+
+/// Returns `path` with borrowed schema names.
+pub(super) fn borrowed_path(path: &[(String, bool)]) -> Vec<(&str, bool)> {
+    path.iter()
+        .map(|(schema, quoted)| (schema.as_str(), *quoted))
+        .collect()
+}
+
+/// Returns the functions of `loaded` split at [`FIRST_NORMAL_OBJECT_ID`],
+/// those `initdb` creates first, each map by OID.
+pub(super) fn split_functions(
+    loaded: &[assembly::LoadedFunction],
+) -> (HashMap<u32, Arc<PgFunction>>, HashMap<u32, Arc<PgFunction>>) {
+    let mut builtin = HashMap::new();
+    let mut declared = HashMap::new();
+    for loaded in loaded {
+        let function = loaded.function();
+        let functions = if function.oid() < FIRST_NORMAL_OBJECT_ID {
+            &mut builtin
+        } else {
+            &mut declared
+        };
+        functions.insert(function.oid(), Arc::clone(function));
+    }
+    (builtin, declared)
 }
 
 impl PgCatalogRows {
     /// Assembles the database these rows describe, with no connection,
     /// holding every object `shared` holds unchanged from the last read
-    /// assembled with it.
+    /// assembled with it, beside the objects it lists by what a partial read
+    /// finds them under.
     ///
     /// The database is the one [`PgDieselDatabase::try_from`] answers.
     ///
@@ -507,10 +430,10 @@ impl PgCatalogRows {
         clippy::too_many_lines,
         reason = "assembly adds every kind of catalog object to one builder in dependency order"
     )]
-    pub fn assemble(
+    pub(super) fn assemble(
         self,
         shared: &mut PgSharedObjects,
-    ) -> Result<PgDieselDatabase, PgDatabaseBuildError> {
+    ) -> Result<(PgDieselDatabase, HeldUnits), PgDatabaseBuildError> {
         let PgCatalogRows {
             header,
             selection,
@@ -554,153 +477,51 @@ impl PgCatalogRows {
             });
         }
         shared.begin_read();
+        let mut held = HeldUnits::default();
         let version = header.server_version;
         let temporary_schema: Option<Arc<str>> = header.temporary_schema.map(Arc::from);
-        let mut generic_builder = GenericDBBuilder::new(selection.catalog.clone(), PostgresDialect);
+        let mut builder = GenericDBBuilder::new(selection.catalog.clone(), PostgresDialect);
         for schema in schemas {
-            generic_builder = generic_builder.add_schema(Arc::new(schema), ());
+            builder = builder.add_schema(Arc::new(schema), ());
         }
         let mut table_rows = TableRows::from_rows(table_rows);
-        let mut relation_extensions: HashMap<u32, String> =
-            relation_extensions.into_iter().collect();
-        let mut relation_extension_grants = PgExtensionGrant::by_object(relation_extension_grants)?;
-        let mut type_extensions: HashMap<u32, String> = type_extensions.into_iter().collect();
+        let mut extras = RelationExtras {
+            descriptions: relation_descriptions.into_iter().collect(),
+            extensions: relation_extensions.into_iter().collect(),
+            extension_grants: PgExtensionGrant::by_object(relation_extension_grants)?,
+        };
         let mut view_facts = view_facts_by_name(
             view_facts,
-            &mut relation_extensions,
-            &mut relation_extension_grants,
+            &mut extras.extensions,
+            &mut extras.extension_grants,
             version,
             temporary_schema.as_ref(),
         );
         let cache = CatalogCache::from_rows(cache, shared);
-
-        let owned_search_path: Vec<(String, bool)> = header
-            .search_path
-            .into_iter()
-            .map(|schema| (schema, true))
-            .collect();
-        let search_path: Vec<(&str, bool)> = owned_search_path
-            .iter()
-            .map(|(schema, quoted)| (schema.as_str(), *quoted))
-            .collect();
-
-        let roles: Vec<Arc<PgRole>> = roles
-            .into_iter()
-            .map(|role| shared.share(role.oid, role))
-            .collect();
+        let owned_search_path = quoted_path(&header.search_path);
+        let search_path = borrowed_path(&owned_search_path);
+        let context = Context {
+            version,
+            search_path: &search_path,
+            cache: &cache,
+            denylist_types: &selection.denylist_types,
+            schemas: &selection.schemas,
+        };
 
         // Functions come first: other objects reference them.
-        let mut function_acls = functions.execute_grants.into_iter().fold(
-            HashMap::<u32, Vec<crate::models::ProcAclEntry>>::new(),
-            |mut acls, entry| {
-                acls.entry(entry.function_oid).or_default().push(entry);
-                acls
-            },
-        );
-        let mut bound_definitions: HashMap<u32, (String, Vec<String>, Vec<String>)> = functions
-            .bound_definitions
-            .into_iter()
-            .map(|(function, definition, names, schemas)| (function, (definition, names, schemas)))
-            .collect();
-        let mut argument_defaults: HashMap<u32, String> =
-            functions.argument_defaults.into_iter().collect();
-        let mut bound_dependencies = functions.bound_dependencies.into_iter().fold(
-            HashMap::<u32, Vec<u32>>::new(),
-            |mut reached, (function, called)| {
-                reached.entry(function).or_default().push(called);
-                reached
-            },
-        );
-        let mut aggregate_kinds: HashMap<u32, AggregateKind> = functions
-            .aggregate_kinds
-            .into_iter()
-            .map(|(function, kind, direct_arguments)| {
-                (function, aggregate_kind(&kind, direct_arguments))
-            })
-            .collect();
-        // PostgreSQL lets a function belong to one extension at most.
-        let mut extension_memberships: HashMap<u32, String> =
-            functions.extension_memberships.into_iter().collect();
-        let mut function_extension_grants =
-            PgExtensionGrant::by_object(functions.extension_grants)?;
-        let mut descriptions: HashMap<u32, String> = functions.descriptions.into_iter().collect();
-        let mut loaded = Vec::with_capacity(functions.functions.len());
-        for function in functions.functions {
-            let acls = function_acls.remove(&function.oid);
-            let metadata = crate::database::PgProcMetadata::new(&function, &cache, acls.as_deref())
-                .with_aggregate_kind(aggregate_kinds.remove(&function.oid))
-                .with_extension(extension_memberships.remove(&function.oid))
-                .with_extension_grants(
-                    function_extension_grants
-                        .remove(&function.oid)
-                        .unwrap_or_default(),
-                )
-                .with_description(descriptions.remove(&function.oid));
-            let schema = cache
-                .namespace(function.pronamespace)
-                .unwrap_or_default()
-                .to_owned();
-            let language = cache.language(function.prolang).map(ToOwned::to_owned);
-            let definition = bound_definitions.remove(&function.oid);
-            let defaults = argument_defaults.remove(&function.oid);
-            let mut pg_function = PgFunction::new(function, schema, language);
-            if let Some((definition, names, schemas)) = definition {
-                let printed = PrintedDefinition {
-                    text: definition,
-                    sources: visible_sources(names, &schemas),
-                    temporary_schema: temporary_schema.clone(),
-                };
-                let Ok(body) = shared.bound_bodies.parsed(printed, |printed| {
-                    Ok::<_, Infallible>(BoundBody::read(printed))
-                });
-                pg_function = pg_function.with_bound_body(body);
-            }
-            if let Some(printed) = defaults {
-                let parsed = shared
-                    .argument_defaults
-                    .parsed_or_error(printed, |printed| {
-                        parse_argument_defaults(&pg_function, printed.as_str())
-                    })?;
-                pg_function = pg_function.with_shared_argument_defaults(parsed);
-            }
-            loaded.push((shared.share(pg_function.oid(), pg_function), metadata));
-        }
-        let functions = shared.share(
-            (),
-            loaded
-                .iter()
-                .map(|(function, _)| (function.oid(), Arc::clone(function)))
-                .collect::<HashMap<u32, Arc<PgFunction>>>(),
-        );
+        let loaded =
+            assembly::load_functions(functions, &cache, temporary_schema.as_ref(), shared)?;
+        let (builtin_functions, declared_functions) = split_functions(&loaded);
+        held.builtin_functions = shared.share(FIRST_NORMAL_OBJECT_ID - 1, builtin_functions);
+        held.functions = declared_functions;
         let functions_by_name: FunctionsByName<PgFunction> = loaded
             .iter()
-            .map(|(function, _)| Arc::clone(function))
+            .map(|loaded| Arc::clone(loaded.function()))
             .collect();
-        for (function, metadata) in loaded {
-            let recorded = bound_dependencies
-                .remove(&function.oid())
-                .unwrap_or_default();
-            let metadata = match function.bound_body() {
-                Some(body) => metadata.with_bound_functions(
-                    bound_calls(body, &functions_by_name)
-                        .map(|pinned| {
-                            let mut reached = recorded;
-                            for oid in pinned {
-                                if !reached.contains(&oid) {
-                                    reached.push(oid);
-                                }
-                            }
-                            reached
-                        })
-                        .map_err(|error| error.to_string()),
-                ),
-                None => metadata,
-            };
-            let metadata = shared.share(function.oid(), metadata);
-            generic_builder = generic_builder.add_function(function, metadata);
-        }
+        builder = assembly::add_functions(builder, loaded, &functions_by_name, shared);
         let (operators, casts, types) = {
-            let mut objects = CatalogObjects::new(&cache, &functions, shared);
+            let mut objects =
+                CatalogObjects::new(&cache, [&held.builtin_functions, &held.functions], shared);
             (
                 PgOperatorEntry::from_models(operators, &mut objects)?,
                 PgCastEntry::from_models(casts, &mut objects)?,
@@ -711,182 +532,33 @@ impl PgCatalogRows {
             .into_iter()
             .map(|sequence| shared.share(sequence.oid(), sequence))
             .collect();
-        let identity_sequences = PgSequenceEntry::identity_sequences(&sequences);
-        let mut relation_descriptions: HashMap<u32, String> =
-            relation_descriptions.into_iter().collect();
-        let mut type_descriptions: HashMap<u32, String> = type_descriptions.into_iter().collect();
-        let mut constraint_descriptions: HashMap<u32, String> =
-            constraint_descriptions.into_iter().collect();
+        let drawn = Sequences::new(&sequences);
+        let inputs = TableInputs {
+            context: &context,
+            functions: &functions_by_name,
+            sequences: &drawn,
+        };
 
-        let mut loaded_tables = Vec::with_capacity(tables.len());
-        for row in tables {
-            let oid = table_rows
-                .oid(&row)
-                .ok_or(diesel::result::Error::NotFound)?;
-            let facts = table_rows
-                .facts
-                .get(&oid)
-                .ok_or(diesel::result::Error::NotFound)?;
-            loaded_tables.push((oid, shared.share(oid, PgTable::new(row, facts)?)));
-        }
-
-        loaded_tables.sort_by(|(_, left), (_, right)| {
-            (left.schema(), left.name()).cmp(&(right.schema(), right.name()))
-        });
-
-        let mut policies_by_role: HashMap<String, Vec<Arc<PgPolicy>>> = HashMap::new();
-
-        for (table_oid, table) in loaded_tables {
-            let LoadedTable {
-                metadata: table_metadata,
-                foreign_keys,
-                policies,
-            } = table.metadata(
-                &mut table_rows,
-                version,
-                &selection.denylist_types,
-                &cache,
-                shared,
-            )?;
-
-            for column in table_metadata.column_arcs() {
-                let metadata = table_metadata
-                    .column_metadata(column.column_name())
-                    .expect("a column of the table carries the metadata read with it")
-                    .clone()
-                    .with_calls(
-                        expression_calls(
-                            column.default_expression(),
-                            &functions_by_name,
-                            &search_path,
-                        ),
-                        expression_calls(
-                            column.generation_expression(),
-                            &functions_by_name,
-                            &search_path,
-                        ),
-                    )
-                    .with_drawn_sequences(PgSequenceEntry::drawn_by(
-                        column.default_expression(),
-                        &sequences,
-                    ))
-                    .with_identity_sequence(
-                        identity_sequences
-                            .get(&(
-                                column.table_schema(),
-                                column.table_name(),
-                                column.column_name(),
-                            ))
-                            .map(|sequence| Arc::clone(sequence)),
-                    );
-                let metadata = shared.share((table_oid, column.column_name()), metadata);
-                generic_builder = generic_builder.add_column(Arc::clone(column), metadata);
-            }
-
-            for check_constraint in table_metadata.check_constraint_arcs() {
-                let metadata =
-                    check_constraint.metadata(&table_metadata, &functions_by_name, &search_path);
-                let metadata = shared.share((table_oid, check_constraint.name()), metadata);
-                generic_builder =
-                    generic_builder.add_check_constraint(Arc::clone(check_constraint), metadata);
-            }
-
-            for (foreign_key, metadata) in foreign_keys {
-                let metadata =
-                    shared.share((table_oid, &foreign_key.model().constraint_name), metadata);
-                generic_builder = generic_builder.add_foreign_key(foreign_key, metadata);
-            }
-
-            for index in table_metadata.unique_index_arcs() {
-                let description = relation_descriptions.remove(&index.oid());
-                let metadata =
-                    index_metadata(index, &table, description, &functions_by_name, &search_path);
-                let metadata = shared.share(index.oid(), metadata);
-                generic_builder = generic_builder.add_unique_index(Arc::clone(index), metadata);
-            }
-
-            for index in table_metadata.exclusion_index_arcs() {
-                let description = relation_descriptions.remove(&index.oid());
-                let metadata =
-                    index_metadata(index, &table, description, &functions_by_name, &search_path);
-                let metadata = shared.share(index.oid(), metadata);
-                generic_builder = generic_builder.add_exclusion_index(Arc::clone(index), metadata);
-            }
-
-            for index in table_metadata.index_arcs() {
-                let description = relation_descriptions.remove(&index.oid());
-                let metadata =
-                    index_metadata(index, &table, description, &functions_by_name, &search_path);
-                let metadata = shared.share(index.oid(), metadata);
-                generic_builder = generic_builder.add_index(Arc::clone(index), metadata);
-            }
-
-            for (policy, definition) in policies {
-                let mut parse_expr = |printed: Option<String>| {
-                    shared
-                        .policy_expressions
-                        .parsed(printed?, |sql| {
-                            Parser::new(&PostgreSqlDialect {})
-                                .try_with_sql(sql)?
-                                .parse_expr()
-                        })
-                        .ok()
-                };
-
-                let using_expression = parse_expr(definition.using);
-                let check_expression = parse_expr(definition.check);
-
-                let mut roles = Vec::with_capacity(definition.roles.len());
-                for role in definition.roles {
-                    policies_by_role
-                        .entry(role.clone())
-                        .or_default()
-                        .push(Arc::clone(&policy));
-                    // A stored name, quoted so that folding cannot rename it.
-                    roles.push(Owner::Ident(Ident::with_quote('"', role)));
-                }
-
-                let metadata = crate::model_metadata::PolicyMetadata::new(
-                    expression_calls(
-                        using_expression.as_deref(),
-                        &functions_by_name,
-                        &search_path,
-                    ),
-                    expression_calls(
-                        check_expression.as_deref(),
-                        &functions_by_name,
-                        &search_path,
-                    ),
-                    using_expression,
-                    check_expression,
-                    roles,
-                );
-
-                let metadata = shared.share(policy.oid(), metadata);
-                generic_builder = generic_builder.add_policy(policy, metadata);
-            }
-
-            let table_metadata = table_metadata
-                .with_extension(relation_extensions.remove(&table_oid))
-                .with_extension_grants(
-                    relation_extension_grants
-                        .remove(&table_oid)
-                        .unwrap_or_default(),
-                );
-            let table_metadata = shared.share(table_oid, table_metadata);
-            generic_builder = generic_builder.add_table(table, table_metadata)?;
-        }
+        let loaded_tables = assembly::read_tables(tables, &table_rows, shared)?;
+        builder = assembly::add_tables(
+            builder,
+            &inputs,
+            loaded_tables,
+            &mut table_rows,
+            &mut extras,
+            shared,
+            &mut held,
+        )?;
 
         for view in views {
-            let (_, facts) = view_facts_for(
+            let (oid, facts) = view_facts_for(
                 &mut view_facts,
                 view.schemaname.as_deref(),
                 view.viewname.as_deref(),
             );
-            let view = PgViewDefinition::plain_from_row(view, facts, &mut shared.view_queries)?;
-            generic_builder = generic_builder.add_view(shared.share_value(view), ());
+            builder = assembly::add_view(builder, oid, view, facts, shared, &mut held)?;
         }
-        let mut loaded_materialized_views = Vec::new();
+        let (mut view_attributes, mut view_indices) = materialized_view_indexes.into_maps();
         for view in materialized_views {
             let (oid, facts) = view_facts_for(
                 &mut view_facts,
@@ -894,274 +566,120 @@ impl PgCatalogRows {
                 view.matviewname.as_deref(),
             );
             let oid = oid.ok_or(diesel::result::Error::NotFound)?;
-            let view =
-                PgViewDefinition::materialized_from_row(view, facts, &mut shared.view_queries)?;
-            loaded_materialized_views.push((oid, shared.share(oid, view)));
+            let indexes = (
+                view_attributes.remove(&oid).unwrap_or_default(),
+                view_indices.remove(&oid).unwrap_or_default(),
+            );
+            builder = assembly::add_materialized_view(
+                builder,
+                &inputs,
+                oid,
+                view,
+                facts,
+                indexes,
+                &mut extras.descriptions,
+                shared,
+                &mut held,
+            )?;
         }
-        let (mut view_attributes, mut view_indices) = materialized_view_indexes.into_maps();
-        for (oid, view) in loaded_materialized_views {
-            let attributes = view_attributes.remove(&oid).unwrap_or_default();
-            for row in view_indices.remove(&oid).unwrap_or_default() {
-                // A materialized view carries no constraint for an index to back.
-                let index = PgIndexEntry::from_catalog(
-                    row,
-                    view.schema().to_owned(),
-                    view.name().to_owned(),
-                    &attributes,
-                    None,
-                    shared,
-                )?;
-                let description = relation_descriptions.remove(&index.oid());
-                let metadata =
-                    index_metadata(&index, &view, description, &functions_by_name, &search_path);
-                let metadata = shared.share(index.oid(), metadata);
-                let index = shared.share(index.oid(), index);
-                generic_builder = generic_builder.add_materialized_view_index(index, metadata);
-            }
-            generic_builder = generic_builder.add_materialized_view(view, ());
-        }
-
-        for sequence in sequences {
-            let description = relation_descriptions.remove(&sequence.oid());
-            generic_builder = generic_builder.add_sequence(sequence, description);
-        }
-
+        builder = assembly::add_sequences(builder, sequences, &mut extras.descriptions, &mut held);
         for row in rules {
-            let rule = PgRuleEntry::from_row(row, temporary_schema.clone(), &mut shared.rules)?;
-            generic_builder = generic_builder.add_rule(shared.share(rule.oid(), rule), ());
+            builder =
+                assembly::add_rule(builder, row, temporary_schema.as_ref(), shared, &mut held)?;
         }
-
-        for mut row in triggers {
-            let description = row.description.take();
-            let trigger = TriggerMetadata::from_row(row, &mut shared.trigger_conditions)?;
-            let trigger = shared.share(trigger.oid, trigger);
-            generic_builder = generic_builder.add_trigger(trigger, description);
+        for row in triggers {
+            builder = assembly::add_trigger(builder, row, shared, &mut held)?;
         }
-
         for extension in extensions {
-            generic_builder = generic_builder.add_extension(Arc::new(extension), ());
+            builder = builder.add_extension(Arc::new(extension), ());
         }
 
-        let mut catalog_domains = Vec::new();
+        let mut descriptions = TypeDescriptions {
+            types: type_descriptions.into_iter().collect(),
+            constraints: constraint_descriptions.into_iter().collect(),
+            extensions: type_extensions.into_iter().collect(),
+        };
         let domains =
             PgDomainEntry::from_rows(domains, &cache, &selection.schemas, &mut shared.expressions)?;
-        for domain in domains {
-            let metadata = DomainMetadata::new(
-                expression_calls(
-                    domain.default_expression(),
-                    &functions_by_name,
-                    &search_path,
-                ),
-                domain
-                    .checks()
-                    .iter()
-                    .map(|check| {
-                        expression_calls(Some(check.expression()), &functions_by_name, &search_path)
-                    })
-                    .collect(),
-            )
-            .with_descriptions(
-                type_descriptions.remove(&domain.oid()),
-                domain
-                    .checks()
-                    .iter()
-                    .map(|check| constraint_descriptions.remove(&check.oid()))
-                    .collect(),
-            );
-            let listed = selection
-                .schemas
-                .iter()
-                .any(|schema| schema == domain.schema());
-            let entry = shared.share(domain.oid(), domain);
-            let unlisted = if listed {
-                generic_builder = generic_builder
-                    .add_domain(Arc::clone(&entry), shared.share(entry.oid(), metadata));
-                None
-            } else {
-                Some(metadata)
-            };
-            catalog_domains.push(CatalogDomain { entry, unlisted });
-        }
-        catalog_domains.sort_unstable_by(|left, right| {
-            (left.entry.schema(), left.entry.name())
-                .cmp(&(right.entry.schema(), right.entry.name()))
-        });
-
-        for user_defined_type in PgUserDefinedType::from_rows(user_defined_types, &cache)? {
-            let metadata = UserDefinedTypeMetadata::new(
-                type_descriptions.remove(&user_defined_type.oid()),
-                type_extensions.remove(&user_defined_type.oid()),
-            );
-            let user_defined_type = shared.share(user_defined_type.oid(), user_defined_type);
-            generic_builder = generic_builder.add_user_defined_type(user_defined_type, metadata);
-        }
+        builder = assembly::add_domains(
+            builder,
+            &context,
+            &functions_by_name,
+            domains,
+            &mut descriptions,
+            shared,
+            &mut held,
+        );
+        builder = assembly::add_user_defined_types(
+            builder,
+            PgUserDefinedType::from_rows(user_defined_types, &cache)?,
+            &mut descriptions,
+            shared,
+            &mut held,
+        );
 
         let mut role_memberships: HashMap<u32, Vec<u32>> = HashMap::new();
         for (member, role) in memberships {
             role_memberships.entry(member).or_default().push(role);
         }
-        let roles_map: HashMap<u32, Arc<PgRole>> = roles
+        let roles: Vec<Arc<PgRole>> = roles
             .into_iter()
+            .map(|role| shared.share(role.oid, role))
+            .collect();
+        let roles_by_oid: HashMap<u32, &Arc<PgRole>> = roles
+            .iter()
             .filter_map(|role| Some((role.oid?, role)))
             .collect();
-
-        for (role_oid, role_rc) in &roles_map {
-            let member_of_oids = role_memberships.remove(role_oid).unwrap_or_default();
-
-            let member_of: Vec<Arc<PgRole>> = member_of_oids
-                .iter()
-                .filter_map(|oid| roles_map.get(oid).cloned())
-                .collect();
-
-            let policies = role_rc
-                .rolname
-                .as_ref()
-                .and_then(|name| policies_by_role.remove(name))
-                .unwrap_or_default();
-
-            let metadata = crate::model_metadata::RoleMetadata::new(member_of, policies);
-            let metadata = shared.share(role_oid, metadata);
-            generic_builder = generic_builder.add_role(Arc::clone(role_rc), metadata);
+        held.roles = roles
+            .iter()
+            .map(|role| {
+                let member_of = role
+                    .oid
+                    .and_then(|oid| role_memberships.remove(&oid))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|oid| roles_by_oid.get(oid).map(|role| Arc::clone(role)))
+                    .collect();
+                (Arc::clone(role), member_of)
+            })
+            .collect();
+        for (role, metadata) in assembly::role_metadata(&held, shared) {
+            builder = builder.add_role(role, metadata);
         }
 
         for membership in PgRoleMembership::fold(membership_grants, &cache) {
-            generic_builder = generic_builder.add_role_membership(Arc::new(membership), ());
+            builder = builder.add_role_membership(Arc::new(membership), ());
         }
-        generic_builder = generic_builder.add_role_settings(PgDbRoleSetting::settings_from_rows(
+        builder = builder.add_role_settings(PgDbRoleSetting::settings_from_rows(
             role_settings,
             &selection.catalog,
             &cache,
         )?);
 
-        // The server expands `GRANT ALL` into one `aclexplode` row per
-        // privilege, so the rows of one relation and grantee group back into
-        // the grant the DDL wrote.
-        let mut grants_by_relation: std::collections::BTreeMap<
-            (String, String, Option<String>),
-            Vec<AclTableGrant>,
-        > = std::collections::BTreeMap::new();
-        for grant in table_grants {
-            grants_by_relation
-                .entry((
-                    grant.table_schema.clone(),
-                    grant.table_name.clone(),
-                    grant.grantee.clone(),
-                ))
-                .or_default()
-                .push(grant);
+        held.table_grants = assembly::table_grants(table_grants, version, shared)?;
+        held.table_grants
+            .extend(assembly::schema_grants(schema_grants, shared)?);
+        for grant in &held.table_grants {
+            builder = builder.add_table_grant(Arc::clone(grant), ());
         }
-        for ((table_schema, table_name, grantee), rows) in grants_by_relation {
-            let held: std::collections::BTreeSet<String> = rows
-                .iter()
-                .map(|row| row.privilege_type.to_uppercase())
-                .collect();
-            let full: &'static [&'static str] = all_privileges_for(&rows[0].relkind, version);
-            let full_set: std::collections::BTreeSet<String> =
-                full.iter().copied().map(ToString::to_string).collect();
-            if !full_set.is_empty() && held == full_set {
-                let grant = PgTableGrant::new(
-                    rows[0].grantor.clone(),
-                    grantee.as_deref(),
-                    table_schema,
-                    Some(table_name),
-                    None,
-                    rows.iter().all(|row| row.is_grantable),
-                );
-                generic_builder = generic_builder.add_table_grant(shared.share_value(grant), ());
-                continue;
-            }
-            for row in rows {
-                let action = string_to_action(&row.privilege_type).ok_or_else(|| {
-                    PgDatabaseBuildError::UnrepresentablePrivilege {
-                        object: format!("{}.{}", row.table_schema, row.table_name),
-                        privilege: row.privilege_type.clone(),
-                    }
-                })?;
-                let grant = PgTableGrant::new(
-                    row.grantor,
-                    row.grantee.as_deref(),
-                    row.table_schema,
-                    Some(row.table_name),
-                    Some(action),
-                    row.is_grantable,
-                );
-                generic_builder = generic_builder.add_table_grant(shared.share_value(grant), ());
-            }
+        held.column_grants = assembly::column_grants(column_grants, shared)?;
+        for grant in &held.column_grants {
+            builder = builder.add_column_grant(Arc::clone(grant), ());
         }
 
-        // A schema grant goes through the table grants as in `ParserDB`,
-        // a grant naming its schema and no relation.
-        for row in schema_grants {
-            let action = schema_action(&row.privilege_type).ok_or_else(|| {
-                PgDatabaseBuildError::UnrepresentablePrivilege {
-                    object: row.schema.clone(),
-                    privilege: row.privilege_type.clone(),
-                }
-            })?;
-            let grant = PgTableGrant::new(
-                row.grantor,
-                row.grantee.as_deref(),
-                row.schema,
-                None,
-                Some(action),
-                row.is_grantable,
-            );
-            generic_builder = generic_builder.add_table_grant(shared.share_value(grant), ());
-        }
-
-        for row in column_grants {
-            let action = string_to_action(&row.privilege_type).ok_or_else(|| {
-                PgDatabaseBuildError::UnrepresentablePrivilege {
-                    object: format!(
-                        "{}.{}.{}",
-                        row.table_schema, row.table_name, row.column_name
-                    ),
-                    privilege: row.privilege_type.clone(),
-                }
-            })?;
-            let grant = PgColumnGrant::new(
-                row.grantor,
-                row.grantee.as_deref(),
-                row.table_schema,
-                row.table_name,
-                row.column_name,
-                action,
-                row.is_grantable,
-            );
-            generic_builder = generic_builder.add_column_grant(shared.share_value(grant), ());
-        }
-
-        Ok(generic_builder
+        let database = builder
             .with_search_path(owned_search_path)
             .into_database(Some(Arc::new(PgCatalogMetadata {
-                functions,
+                builtin_functions: Arc::clone(&held.builtin_functions),
+                functions: Arc::new(held.functions.clone()),
                 operators: shared.share((), operators),
                 casts: shared.share((), casts),
                 types,
-                domains: catalog_domains.into(),
-                stored: crate::model_metadata::StoredExpressions::from_rows(stored, &cache, shared),
+                domains: held.catalog_domains(),
+                stored: Arc::new(StoredExpressions::from_rows(stored, &cache, shared)),
                 cache,
                 server: Some(version),
-            }))))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unparsable_argument_defaults_name_the_function_and_the_print() {
-        let function = PgFunction::new(PgProc::fixture(1), "app".to_owned(), None);
-        let error = parse_argument_defaults(&function, "1, )".to_owned())
-            .expect_err("a closing parenthesis is no default");
-        assert!(
-            matches!(
-                &error,
-                PgDatabaseBuildError::UnparsableArgumentDefaults { function, printed, .. }
-                    if function == "app.func" && printed == "1, )"
-            ),
-            "unexpected error: {error:?}"
-        );
+            })));
+        Ok((database, held))
     }
 }
