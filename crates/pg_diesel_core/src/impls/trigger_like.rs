@@ -54,7 +54,7 @@ impl TriggerLike for TriggerMetadata {
     }
 
     fn condition(&self) -> Option<&Expr> {
-        self.condition.as_ref()
+        self.condition.as_deref()
     }
 
     /// The catalog keeps no written order, so the old table comes first as

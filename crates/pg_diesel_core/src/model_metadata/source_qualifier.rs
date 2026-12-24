@@ -2,6 +2,7 @@
 //! `search_path` leaves bare.
 
 use core::ops::ControlFlow;
+use std::sync::Arc;
 
 use sqlparser::ast::{
     Delete, FromTable, Ident, Insert, ObjectName, ObjectNamePart, Query, Statement, TableFactor,
@@ -9,6 +10,27 @@ use sqlparser::ast::{
 };
 
 use super::printed_identifier::printed_identifier;
+
+/// A definition the server printed under an empty `search_path`, beside what
+/// [`qualify_sources`] names its relations from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PrintedDefinition {
+    /// The text of the definition.
+    pub(crate) text: String,
+    /// Each relation the definition names that the path makes visible, beside
+    /// its schema.
+    pub(crate) sources: Vec<(String, Ident)>,
+    /// The name of the session's temporary schema.
+    pub(crate) temporary_schema: Option<Arc<str>>,
+}
+
+impl PrintedDefinition {
+    /// Names the schema of each relation `node`, parsed from the text, reads
+    /// or writes, as [`qualify_sources`] does.
+    pub(crate) fn qualify<T: VisitMut + ?Sized>(&self, node: &mut T) {
+        qualify_sources(node, &self.sources, self.temporary_schema.as_deref());
+    }
+}
 
 /// Pairs each of `names`, the relations a definition names that the path it
 /// was printed under makes visible, with its schema in `schemas`, each
@@ -29,7 +51,7 @@ pub(crate) fn visible_sources(names: Vec<String>, schemas: &[String]) -> Vec<(St
 /// writes is never a `WITH`. Servers before `PostgreSQL` 15 print the
 /// reading session's temporary schema as `temporary_schema` where
 /// `pg_temp` qualifies a relation.
-pub(crate) fn qualify_sources<T: VisitMut + ?Sized>(
+fn qualify_sources<T: VisitMut + ?Sized>(
     node: &mut T,
     sources: &[(String, Ident)],
     temporary_schema: Option<&str>,

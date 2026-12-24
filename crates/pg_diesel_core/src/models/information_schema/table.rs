@@ -5,12 +5,12 @@ use std::{collections::HashMap, fmt::Display, sync::Arc};
 use diesel::{PgConnection, Queryable, QueryableByName, Selectable};
 use sql_traits::{structs::ForeignTableSource, traits::IdentityGeneration};
 use sqlparser::{
-    ast::{Action, GeneratedExpressionMode},
+    ast::{Action, Expr, GeneratedExpressionMode},
     parser::ParserError,
 };
 
 use crate::{
-    database::{CatalogCache, KeyColumnUsageMetadata, PgSharedObjects, ServerVersion},
+    database::{CatalogCache, KeyColumnUsageMetadata, ParsedTexts, PgSharedObjects, ServerVersion},
     impls::string_to_action,
     model_metadata::{
         CheckDefinitionError, ColumnExpression, ColumnMetadata, IndexDefinitionError,
@@ -172,9 +172,9 @@ pub enum TableMetadataError {
 }
 
 impl Table {
-    /// Parses the expression `attribute` records, as the default of the
+    /// Reads the expression `attribute` records, as the default of the
     /// column or, when `generation` holds its storage, as its generation
-    /// expression.
+    /// expression, parsing it unless `expressions` holds it.
     ///
     /// # Errors
     ///
@@ -184,19 +184,22 @@ impl Table {
         &self,
         attribute: &AttributeFacts,
         generation: Option<GeneratedExpressionMode>,
+        expressions: &mut ParsedTexts<String, Expr>,
     ) -> Result<Option<ColumnExpression>, TableMetadataError> {
-        let Some(printed) = attribute.expression.as_deref() else {
+        let Some(printed) = &attribute.expression else {
             return Ok(None);
         };
-        let expression = parse_printed_expression(printed).map_err(|source| {
-            TableMetadataError::UnparsableColumnExpression {
-                schema: self.table_schema.clone(),
-                table: self.table_name.clone(),
-                column: attribute.name.clone(),
-                expression: printed.to_owned(),
-                source: Box::new(source),
-            }
-        })?;
+        let expression = expressions
+            .parsed(printed.clone(), |printed| parse_printed_expression(printed))
+            .map_err(
+                |(expression, source)| TableMetadataError::UnparsableColumnExpression {
+                    schema: self.table_schema.clone(),
+                    table: self.table_name.clone(),
+                    column: attribute.name.clone(),
+                    expression,
+                    source: Box::new(source),
+                },
+            )?;
         Ok(Some(match generation {
             Some(storage) => ColumnExpression::Generated(expression, storage),
             None => ColumnExpression::Default(expression),
@@ -344,7 +347,8 @@ impl Table {
                 .find(|(number, _)| *number == i32::from(attribute.number))
                 .map(|(_, name)| name.clone());
             let generation = self.generation_storage(&attribute.name, &attribute.generation)?;
-            let expression = self.column_expression(attribute, generation)?;
+            let expression =
+                self.column_expression(attribute, generation, &mut shared.expressions)?;
             let identity = self.identity_generation(&attribute.name, &attribute.identity)?;
             column_metadata.insert(
                 attribute.name.clone(),
@@ -360,6 +364,7 @@ impl Table {
         for check_constraint in PgCheckConstraint::from_rows(
             table,
             rows.check_constraints.remove(&oid).unwrap_or_default(),
+            &mut shared.expressions,
         )? {
             sql_metadata.add_check_constraint(shared.share_value(check_constraint));
         }
@@ -401,32 +406,30 @@ impl Table {
             if row.constraint_backed {
                 let constraint = rows.index_constraints.remove(&row.index.indexrelid);
                 let exclusion = row.index.indisexclusion;
-                let index = shared.share(
-                    row.index.indexrelid,
-                    PgIndexEntry::from_catalog(
-                        row,
-                        self.table_schema.clone(),
-                        self.table_name.clone(),
-                        &attributes,
-                        constraint,
-                    )?,
-                );
+                let index = PgIndexEntry::from_catalog(
+                    row,
+                    self.table_schema.clone(),
+                    self.table_name.clone(),
+                    &attributes,
+                    constraint,
+                    shared,
+                )?;
+                let index = shared.share(index.oid(), index);
                 if exclusion {
                     sql_metadata.add_exclusion_index(index);
                 } else {
                     sql_metadata.add_unique_index(index);
                 }
             } else {
-                sql_metadata.add_index(shared.share(
-                    row.index.indexrelid,
-                    PgIndexEntry::from_catalog(
-                        row,
-                        self.table_schema.clone(),
-                        self.table_name.clone(),
-                        &attributes,
-                        None,
-                    )?,
-                ));
+                let index = PgIndexEntry::from_catalog(
+                    row,
+                    self.table_schema.clone(),
+                    self.table_name.clone(),
+                    &attributes,
+                    None,
+                    shared,
+                )?;
+                sql_metadata.add_index(shared.share(index.oid(), index));
             }
         }
         let mut primary_key_columns = Vec::new();
@@ -579,10 +582,12 @@ pub(crate) struct PolicyDefinition {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use sql_traits::traits::IdentityGeneration;
     use sqlparser::ast::GeneratedExpressionMode;
 
-    use super::{AttributeFacts, Table, TableMetadataError};
+    use super::{AttributeFacts, ParsedTexts, Table, TableMetadataError};
     use crate::model_metadata::{
         ColumnExpression, ReplicaIdentitySetting, parse_printed_expression,
     };
@@ -630,16 +635,21 @@ mod tests {
     fn a_column_expression_reads_as_the_generation_expression_only_when_the_column_is_generated() {
         let table = events();
         let attribute = total("(price * 2)");
-        let expression = parse_printed_expression("(price * 2)").expect("the expression parses");
+        let expression =
+            Arc::new(parse_printed_expression("(price * 2)").expect("the expression parses"));
         assert_eq!(
             table
-                .column_expression(&attribute, None)
+                .column_expression(&attribute, None, &mut ParsedTexts::default())
                 .expect("the expression parses"),
-            Some(ColumnExpression::Default(expression.clone()))
+            Some(ColumnExpression::Default(Arc::clone(&expression)))
         );
         assert_eq!(
             table
-                .column_expression(&attribute, Some(GeneratedExpressionMode::Stored))
+                .column_expression(
+                    &attribute,
+                    Some(GeneratedExpressionMode::Stored),
+                    &mut ParsedTexts::default(),
+                )
                 .expect("the expression parses"),
             Some(ColumnExpression::Generated(
                 expression,
@@ -651,7 +661,7 @@ mod tests {
     #[test]
     fn an_unparsable_column_expression_fails_the_load_naming_the_column() {
         let error = events()
-            .column_expression(&total("(price *"), None)
+            .column_expression(&total("(price *"), None, &mut ParsedTexts::default())
             .expect_err("the expression is cut short");
         assert!(matches!(
             &error,

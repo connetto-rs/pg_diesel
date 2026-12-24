@@ -8,13 +8,65 @@ use std::{
     sync::Arc,
 };
 
-use sqlparser::ast::Expr;
+use sqlparser::ast::{CreateRule, Expr, Query};
 
-use super::builtin_rows::BuiltinRows;
+use super::{builtin_rows::BuiltinRows, extension_grant_rows::FunctionExtensionGrants};
+use crate::model_metadata::{BoundBody, IndexKeys, PrintedDefinition};
 
 /// The Rust type of an object, and the hash of what identifies it among the
 /// objects of that type.
 type ObjectKey = (TypeId, u64);
+
+/// What the texts of one read parse to, each parsed once and taken over by
+/// the next read that meets the text again.
+#[derive(Debug)]
+pub(crate) struct ParsedTexts<K, T> {
+    /// The parses of the read before, less those the current one took over.
+    previous: HashMap<K, Arc<T>>,
+    /// The parses of the current read.
+    current: HashMap<K, Arc<T>>,
+}
+
+impl<K, T> Default for ParsedTexts<K, T> {
+    fn default() -> Self {
+        Self {
+            previous: HashMap::new(),
+            current: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash, T> ParsedTexts<K, T> {
+    /// Starts a read, which takes over the parses of the last one.
+    fn begin_read(&mut self) {
+        self.previous = mem::take(&mut self.current);
+    }
+
+    /// Returns what this read or the last one parsed from `printed`, and
+    /// what `parse` answers for it otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns `printed` beside the error `parse` answers.
+    pub(crate) fn parsed<E>(
+        &mut self,
+        printed: K,
+        parse: impl FnOnce(&K) -> Result<T, E>,
+    ) -> Result<Arc<T>, (K, E)> {
+        if let Some(held) = self.current.get(&printed) {
+            return Ok(Arc::clone(held));
+        }
+        let parsed = match self.previous.remove(&printed) {
+            Some(held) => held,
+            None => match parse(&printed) {
+                Ok(parsed) => Arc::new(parsed),
+                Err(error) => return Err((printed, error)),
+            },
+        };
+        self.current.insert(printed, Arc::clone(&parsed));
+        Ok(parsed)
+    }
+}
 
 /// The objects of the last catalog read assembled with
 /// [`PgCatalogRows::assemble`](super::PgCatalogRows::assemble), which the
@@ -34,39 +86,41 @@ pub struct PgSharedObjects {
     previous: HashMap<ObjectKey, Arc<dyn Any + Send + Sync>>,
     /// The objects of the current read.
     current: HashMap<ObjectKey, Arc<dyn Any + Send + Sync>>,
-    /// The expressions of the read before by the text they were parsed from,
-    /// less those the current one took over.
-    previous_expressions: HashMap<String, Arc<Expr>>,
-    /// The expressions of the current read by the text they were parsed from.
-    current_expressions: HashMap<String, Arc<Expr>>,
+    /// The policy expressions.
+    pub(super) policy_expressions: ParsedTexts<String, Expr>,
+    /// The whole expressions `pg_get_expr` printed.
+    pub(crate) expressions: ParsedTexts<String, Expr>,
+    /// The index keys by the `CREATE INDEX` statement holding them.
+    pub(crate) index_keys: ParsedTexts<String, IndexKeys>,
+    /// The argument defaults of each function.
+    pub(super) argument_defaults: ParsedTexts<String, Vec<Expr>>,
+    /// The `WHEN` conditions by the `CREATE TRIGGER` statement holding them.
+    pub(super) trigger_conditions: ParsedTexts<String, Expr>,
+    /// The function bodies `PostgreSQL` bound at creation.
+    pub(super) bound_bodies: ParsedTexts<PrintedDefinition, BoundBody>,
+    /// The queries defining the views.
+    pub(super) view_queries: ParsedTexts<PrintedDefinition, Query>,
+    /// The rewrite rules.
+    pub(super) rules: ParsedTexts<PrintedDefinition, CreateRule>,
     /// The rows of the objects `initdb` creates, once a read fetched them.
     pub(super) builtin: Option<BuiltinRows>,
+    /// The privileges extensions installed their functions with, once a read
+    /// fetched them.
+    pub(super) function_extension_grants: Option<FunctionExtensionGrants>,
 }
 
 impl PgSharedObjects {
     /// Starts a read, whose objects are compared with those of the last one.
     pub(super) fn begin_read(&mut self) {
         self.previous = mem::take(&mut self.current);
-        self.previous_expressions = mem::take(&mut self.current_expressions);
-    }
-
-    /// Returns the expression this read or the last one parsed from
-    /// `printed`, and what `parse` answers for it otherwise.
-    pub(super) fn expression(
-        &mut self,
-        printed: String,
-        parse: impl FnOnce(&str) -> Option<Expr>,
-    ) -> Option<Arc<Expr>> {
-        if let Some(held) = self.current_expressions.get(&printed) {
-            return Some(Arc::clone(held));
-        }
-        let expression = match self.previous_expressions.remove(&printed) {
-            Some(held) => held,
-            None => Arc::new(parse(&printed)?),
-        };
-        self.current_expressions
-            .insert(printed, Arc::clone(&expression));
-        Some(expression)
+        self.policy_expressions.begin_read();
+        self.expressions.begin_read();
+        self.index_keys.begin_read();
+        self.argument_defaults.begin_read();
+        self.trigger_conditions.begin_read();
+        self.bound_bodies.begin_read();
+        self.view_queries.begin_read();
+        self.rules.begin_read();
     }
 
     /// Returns the last read's object under `key` when it equals `object`,

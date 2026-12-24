@@ -14,7 +14,7 @@ use sqlparser::{ast::Expr, dialect::PostgreSqlDialect, parser::ParserError};
 
 use crate::cached_sql::cached_sql;
 use crate::{
-    database::ServerVersion,
+    database::{ParsedTexts, ServerVersion},
     model_metadata::{PgFunction, PgTable, TableMetadata, parse_printed_expression},
 };
 
@@ -67,7 +67,7 @@ pub struct PgCheckConstraint {
     /// The table the constraint holds.
     table: Arc<PgTable>,
     /// The expression the constraint enforces, as `PostgreSQL` prints it.
-    expression: Expr,
+    expression: Arc<Expr>,
     /// Whether the rows the table held when the check arrived have been
     /// checked against it.
     validated: bool,
@@ -121,7 +121,8 @@ impl PgCheckConstraint {
         checks
     }
 
-    /// Reads the check constraints `rows` of `table`.
+    /// Reads the check constraints `rows` of `table`, parsing only the
+    /// expressions `expressions` does not hold.
     ///
     /// # Errors
     ///
@@ -130,6 +131,7 @@ impl PgCheckConstraint {
     pub(crate) fn from_rows(
         table: &Arc<PgTable>,
         rows: Vec<CheckRow>,
+        expressions: &mut ParsedTexts<String, Expr>,
     ) -> Result<Vec<Self>, CheckDefinitionError> {
         let mut checks = Vec::with_capacity(rows.len());
         for CheckRow {
@@ -140,15 +142,17 @@ impl PgCheckConstraint {
             no_inherit,
         } in rows
         {
-            let expression = parse_printed_expression(&printed).map_err(|source| {
-                CheckDefinitionError::UnparsableExpression {
-                    schema: table.schema().to_owned(),
-                    table: table.name().to_owned(),
-                    constraint: name.clone(),
-                    expression: printed,
-                    source: Box::new(source),
-                }
-            })?;
+            let expression = expressions
+                .parsed(printed, |printed| parse_printed_expression(printed))
+                .map_err(
+                    |(expression, source)| CheckDefinitionError::UnparsableExpression {
+                        schema: table.schema().to_owned(),
+                        table: table.name().to_owned(),
+                        constraint: name.clone(),
+                        expression,
+                        source: Box::new(source),
+                    },
+                )?;
             checks.push(Self {
                 name,
                 table: Arc::clone(table),
@@ -185,7 +189,7 @@ impl PgCheckConstraint {
         )
         .expect("the check expression names only its table's columns");
         let calls = ExpressionCalls::resolve(
-            &self.expression,
+            self.expression(),
             functions,
             search_path,
             IdentifierCase::AsWritten,

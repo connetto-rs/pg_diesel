@@ -21,6 +21,7 @@ use crate::{
         catalog_rows::{
             FunctionRows, PgCatalogRows, PgCatalogRowsHeader, RowSelection, ViewFactsRow,
         },
+        extension_grant_rows::{FunctionExtensionGrantSources, FunctionExtensionGrants},
         type_facts::TypeFactsRows,
     },
     model_metadata::{
@@ -421,11 +422,12 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             });
         }
         let header = PgCatalogRowsHeader::fetch(connection, version)?;
-        let builtin = match shared {
-            Some(shared) if self.tables.is_none() => {
-                Some(BuiltinRows::refresh(&mut shared.builtin, connection)?)
-            }
-            _ => None,
+        let (builtin, held_extension_grants) = match shared {
+            Some(shared) if self.tables.is_none() => (
+                Some(BuiltinRows::refresh(&mut shared.builtin, connection)?),
+                Some(&mut shared.function_extension_grants),
+            ),
+            _ => (None, None),
         };
         let scope = RowScope::beside(builtin);
         let schema_rows = PgSchema::load_all(&catalog, &schemas, connection)?;
@@ -535,35 +537,52 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             None => (None, None),
         };
         let function_filter = function_filter.as_deref();
+        let functions = if let Some(functions) = reached_functions {
+            functions
+        } else {
+            let mut functions = with_builtin(
+                builtin.map(|rows| &rows.functions),
+                PgProc::load_scope(connection, scope)?,
+            );
+            if builtin.is_some() {
+                // The two ordered runs merge into one.
+                functions.sort_by(|left, right| {
+                    (&left.proname, left.oid).cmp(&(&right.proname, right.oid))
+                });
+            }
+            functions
+        };
+        let extension_memberships =
+            PgProc::load_extension_memberships(connection, function_filter)?;
+        let roles = PgRole::load_all(connection)?;
+        let extension_grants = match (builtin, held_extension_grants) {
+            (Some(builtin), Some(held)) => {
+                let sources = FunctionExtensionGrantSources::read(
+                    builtin,
+                    &functions,
+                    &extension_memberships,
+                    &roles,
+                    connection,
+                )?;
+                FunctionExtensionGrants::refresh(held, sources, connection)?
+            }
+            _ => AclExtensionGrant::load_functions(function_filter, connection)?,
+        };
         let functions = FunctionRows {
+            functions,
+            extension_memberships,
+            extension_grants,
             execute_grants: PgProc::load_execute_grants(connection, function_filter)?,
             bound_definitions,
             argument_defaults: PgProc::load_argument_defaults(connection, function_filter)?,
             bound_dependencies: PgProc::load_bound_dependencies(connection, function_filter)?,
             aggregate_kinds: PgProc::load_aggregate_kinds(connection, function_filter)?,
-            extension_memberships: PgProc::load_extension_memberships(connection, function_filter)?,
-            extension_grants: AclExtensionGrant::load_functions(function_filter, connection)?,
             descriptions: match function_filter {
                 Some(_) => PgProc::load_descriptions(connection, function_filter)?,
                 None => with_builtin(
                     builtin.map(|rows| &rows.function_descriptions),
                     PgProc::load_scope_descriptions(connection, scope)?,
                 ),
-            },
-            functions: if let Some(functions) = reached_functions {
-                functions
-            } else {
-                let mut functions = with_builtin(
-                    builtin.map(|rows| &rows.functions),
-                    PgProc::load_scope(connection, scope)?,
-                );
-                if builtin.is_some() {
-                    // The two ordered runs merge into one.
-                    functions.sort_by(|left, right| {
-                        (&left.proname, left.oid).cmp(&(&right.proname, right.oid))
-                    });
-                }
-                functions
             },
         };
 
@@ -597,7 +616,7 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
                 schemas: schemas.clone(),
             },
             schemas: schema_rows,
-            roles: PgRole::load_all(connection)?,
+            roles,
             functions,
             operators: match reached_operators {
                 Some(operators) => operators,

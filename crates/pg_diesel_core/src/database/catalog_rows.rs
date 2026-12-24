@@ -1,7 +1,7 @@
 //! The rows a catalog read fetches, which assemble into a
 //! [`PgDieselDatabase`] with no connection.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, convert::Infallible, sync::Arc};
 
 use diesel::{
     PgConnection, RunQueryDsl,
@@ -35,9 +35,9 @@ use crate::{
         MembershipGrant, PgCastEntry, PgColumnGrant, PgDomainEntry, PgExtensionEntry,
         PgExtensionGrant, PgFunction, PgIndexEntry, PgOperatorEntry, PgPolicy, PgRoleMembership,
         PgRuleEntry, PgSchema, PgSequenceEntry, PgTable, PgTableGrant, PgUserDefinedType,
-        PgViewDefinition, RuleRow, SequenceRows, StoredExpressionRows, TriggerMetadata, TriggerRow,
-        UserDefinedTypeMetadata, UserDefinedTypeRow, ViewFacts, catalog_identity::CatalogObjects,
-        parse_printed_expressions, visible_sources,
+        PgViewDefinition, PrintedDefinition, RuleRow, SequenceRows, StoredExpressionRows,
+        TriggerMetadata, TriggerRow, UserDefinedTypeMetadata, UserDefinedTypeRow, ViewFacts,
+        catalog_identity::CatalogObjects, parse_printed_expressions, visible_sources,
     },
     models::{
         BoundDefinitionRow, LoadedTable, PgCast, PgDbRoleSetting, PgMatview, PgOperator, PgProc,
@@ -417,12 +417,12 @@ fn bound_calls(
 /// `printed` is no comma-separated list of expressions.
 fn parse_argument_defaults(
     function: &PgFunction,
-    printed: String,
+    printed: impl AsRef<str> + Into<String>,
 ) -> Result<Vec<Expr>, PgDatabaseBuildError> {
-    parse_printed_expressions(&printed).map_err(|source| {
+    parse_printed_expressions(printed.as_ref()).map_err(|source| {
         PgDatabaseBuildError::UnparsableArgumentDefaults {
             function: format!("{}.{}", function.schema(), function.model().proname),
-            printed,
+            printed: printed.into(),
             source,
         }
     })
@@ -443,9 +443,8 @@ fn view_facts_by_name(
     extensions: &mut HashMap<u32, String>,
     extension_grants: &mut HashMap<u32, Vec<PgExtensionGrant>>,
     version: ServerVersion,
-    temporary_schema: Option<&str>,
+    temporary_schema: Option<&Arc<str>>,
 ) -> ViewFactsByName {
-    let temporary_schema: Option<Arc<str>> = temporary_schema.map(Arc::from);
     rows.into_iter()
         .map(
             |(oid, schema, name, options, held, description, source_names, source_schemas)| {
@@ -462,7 +461,7 @@ fn view_facts_by_name(
                     extension: extensions.remove(&oid),
                     extension_grants: extension_grants.remove(&oid).unwrap_or_default(),
                     unqualified_sources: visible_sources(source_names, &source_schemas),
-                    temporary_schema: temporary_schema.clone(),
+                    temporary_schema: temporary_schema.map(Arc::clone),
                 };
                 ((schema, name), (oid, facts))
             },
@@ -556,6 +555,7 @@ impl PgCatalogRows {
         }
         shared.begin_read();
         let version = header.server_version;
+        let temporary_schema: Option<Arc<str>> = header.temporary_schema.map(Arc::from);
         let mut generic_builder = GenericDBBuilder::new(selection.catalog.clone(), PostgresDialect);
         for schema in schemas {
             generic_builder = generic_builder.add_schema(Arc::new(schema), ());
@@ -570,7 +570,7 @@ impl PgCatalogRows {
             &mut relation_extensions,
             &mut relation_extension_grants,
             version,
-            header.temporary_schema.as_deref(),
+            temporary_schema.as_ref(),
         );
         let cache = CatalogCache::from_rows(cache, shared);
 
@@ -645,15 +645,24 @@ impl PgCatalogRows {
             let defaults = argument_defaults.remove(&function.oid);
             let mut pg_function = PgFunction::new(function, schema, language);
             if let Some((definition, names, schemas)) = definition {
-                pg_function = pg_function.with_printed_bound_definition(
-                    definition,
-                    &visible_sources(names, &schemas),
-                    header.temporary_schema.as_deref(),
-                );
+                let printed = PrintedDefinition {
+                    text: definition,
+                    sources: visible_sources(names, &schemas),
+                    temporary_schema: temporary_schema.clone(),
+                };
+                let Ok(body) = shared.bound_bodies.parsed(printed, |printed| {
+                    Ok::<_, Infallible>(BoundBody::read(printed))
+                });
+                pg_function = pg_function.with_bound_body(body);
             }
             if let Some(printed) = defaults {
-                let parsed = parse_argument_defaults(&pg_function, printed)?;
-                pg_function = pg_function.with_argument_defaults(parsed);
+                let parsed = shared
+                    .argument_defaults
+                    .parsed(printed, |printed| {
+                        parse_argument_defaults(&pg_function, printed.as_str())
+                    })
+                    .map_err(|(_, error)| error)?;
+                pg_function = pg_function.with_shared_argument_defaults(parsed);
             }
             loaded.push((shared.share(pg_function.oid(), pg_function), metadata));
         }
@@ -815,13 +824,14 @@ impl PgCatalogRows {
 
             for (policy, definition) in policies {
                 let mut parse_expr = |printed: Option<String>| {
-                    shared.expression(printed?, |sql| {
-                        Parser::new(&PostgreSqlDialect {})
-                            .try_with_sql(sql)
-                            .ok()?
-                            .parse_expr()
-                            .ok()
-                    })
+                    shared
+                        .policy_expressions
+                        .parsed(printed?, |sql| {
+                            Parser::new(&PostgreSqlDialect {})
+                                .try_with_sql(sql)?
+                                .parse_expr()
+                        })
+                        .ok()
                 };
 
                 let using_expression = parse_expr(definition.using);
@@ -874,10 +884,8 @@ impl PgCatalogRows {
                 view.schemaname.as_deref(),
                 view.viewname.as_deref(),
             );
-            generic_builder = generic_builder.add_view(
-                shared.share_value(PgViewDefinition::plain(view, facts)?),
-                (),
-            );
+            let view = PgViewDefinition::plain_from_row(view, facts, &mut shared.view_queries)?;
+            generic_builder = generic_builder.add_view(shared.share_value(view), ());
         }
         let mut loaded_materialized_views = Vec::new();
         for view in materialized_views {
@@ -887,10 +895,9 @@ impl PgCatalogRows {
                 view.matviewname.as_deref(),
             );
             let oid = oid.ok_or(diesel::result::Error::NotFound)?;
-            loaded_materialized_views.push((
-                oid,
-                shared.share(oid, PgViewDefinition::materialized(view, facts)?),
-            ));
+            let view =
+                PgViewDefinition::materialized_from_row(view, facts, &mut shared.view_queries)?;
+            loaded_materialized_views.push((oid, shared.share(oid, view)));
         }
         let (mut view_attributes, mut view_indices) = materialized_view_indexes.into_maps();
         for (oid, view) in loaded_materialized_views {
@@ -903,6 +910,7 @@ impl PgCatalogRows {
                     view.name().to_owned(),
                     &attributes,
                     None,
+                    shared,
                 )?;
                 let description = relation_descriptions.remove(&index.oid());
                 let metadata =
@@ -920,13 +928,13 @@ impl PgCatalogRows {
         }
 
         for row in rules {
-            let rule = PgRuleEntry::new(row, header.temporary_schema.as_deref())?;
+            let rule = PgRuleEntry::from_row(row, temporary_schema.clone(), &mut shared.rules)?;
             generic_builder = generic_builder.add_rule(shared.share(rule.oid(), rule), ());
         }
 
         for mut row in triggers {
             let description = row.description.take();
-            let trigger = TriggerMetadata::new(row)?;
+            let trigger = TriggerMetadata::from_row(row, &mut shared.trigger_conditions)?;
             let trigger = shared.share(trigger.oid, trigger);
             generic_builder = generic_builder.add_trigger(trigger, description);
         }
@@ -936,7 +944,9 @@ impl PgCatalogRows {
         }
 
         let mut catalog_domains = Vec::new();
-        for domain in PgDomainEntry::from_rows(domains, &cache, &selection.schemas)? {
+        let domains =
+            PgDomainEntry::from_rows(domains, &cache, &selection.schemas, &mut shared.expressions)?;
+        for domain in domains {
             let metadata = DomainMetadata::new(
                 expression_calls(
                     domain.default_expression(),

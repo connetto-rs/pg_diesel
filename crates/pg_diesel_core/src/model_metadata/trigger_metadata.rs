@@ -1,5 +1,7 @@
 //! Submodule providing the `TriggerMetadata` struct for a `pg_trigger` row.
 
+use std::sync::Arc;
+
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
     sql_types::{Array, Bool, Nullable, Text},
@@ -13,6 +15,7 @@ use sqlparser::{
 
 use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
+    database::ParsedTexts,
     model_metadata::{TargetRelation, decode_deferral},
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_proc::pg_proc, pg_trigger::pg_trigger},
     shared::schema::pg_catalog::pg_class,
@@ -62,7 +65,7 @@ pub struct TriggerMetadata {
     pub function_name: String,
     /// The `WHEN` condition the trigger fires under, without the parentheses
     /// `WHEN` writes around it.
-    pub condition: Option<Expr>,
+    pub condition: Option<Arc<Expr>>,
     /// The sessions the trigger fires in, as `pg_trigger.tgenabled` records
     /// them.
     pub enablement: TriggerEnablement,
@@ -278,6 +281,19 @@ impl TriggerMetadata {
     /// [`TriggerDefinitionError::UnknownEnablement`] when `tgenabled` holds a
     /// value `PostgreSQL` does not document.
     pub fn new(row: TriggerRow) -> Result<Self, TriggerDefinitionError> {
+        Self::from_row(row, &mut ParsedTexts::default())
+    }
+
+    /// Reads one trigger row as [`Self::new`] does, parsing only a
+    /// definition `conditions` holds no condition of.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors [`Self::new`] does.
+    pub(crate) fn from_row(
+        row: TriggerRow,
+        conditions: &mut ParsedTexts<String, Expr>,
+    ) -> Result<Self, TriggerDefinitionError> {
         let TriggerRow {
             oid,
             name,
@@ -299,9 +315,9 @@ impl TriggerMetadata {
             description: _,
         } = row;
         let condition = match definition {
-            Some(definition) => match when_condition(&definition) {
+            Some(definition) => match conditions.parsed(definition, |text| when_condition(text)) {
                 Ok(condition) => Some(condition),
-                Err(source) => {
+                Err((definition, source)) => {
                     return Err(TriggerDefinitionError::UnreadableCondition {
                         schema: nspname,
                         relation: relname,

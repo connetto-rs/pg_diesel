@@ -1,6 +1,6 @@
 //! Submodule providing [`PgIndexEntry`], the index a `PgDieselDatabase` holds.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
 use sql_traits::structs::{ConstraintDeferral, IndexKey};
 use sqlparser::{
@@ -12,6 +12,7 @@ use sqlparser::{
 };
 
 use crate::{
+    database::PgSharedObjects,
     model_metadata::{OnTable, parse_printed_expression},
     models::{AttributeFacts, IndexRow},
     shared::models::PgIndex,
@@ -116,6 +117,42 @@ impl KeyOptions {
     }
 }
 
+/// The keys of an index, their expressions apart from their options.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct IndexKeys {
+    /// The expression of the single key in parentheses, or the tuple of the
+    /// expressions of several keys in the order `indkey` lists them.
+    expression: Expr,
+    /// The options of each key, in the order of the expressions.
+    options: Vec<KeyOptions>,
+}
+
+impl IndexKeys {
+    /// Splits the keys `key` of a definition.
+    pub(crate) fn new(key: Vec<IndexColumn>) -> Self {
+        let (expressions, options): (Vec<Expr>, Vec<KeyOptions>) = key
+            .into_iter()
+            .map(|key| {
+                (
+                    key.column.expr,
+                    KeyOptions {
+                        order: key.column.options,
+                        operator_class: key.operator_class,
+                    },
+                )
+            })
+            .unzip();
+        let expression = match <[Expr; 1]>::try_from(expressions) {
+            Ok([single]) => Expr::Nested(Box::new(single)),
+            Err(expressions) => Expr::Tuple(expressions),
+        };
+        Self {
+            expression,
+            options,
+        }
+    }
+}
+
 /// Returns the keys of `definition`, a `CREATE INDEX` statement as
 /// `pg_get_indexdef` prints it, each with the collation, operator class,
 /// sort direction and null ordering the print gives it.
@@ -186,13 +223,10 @@ pub struct PgIndexEntry<On = OnTable> {
     /// The primary key, unique or exclusion constraint the index enforces,
     /// when it enforces one.
     constraint: Option<IndexConstraint>,
-    /// The expression of the single key in parentheses, or the tuple of the
-    /// expressions of several keys in the order `indkey` lists them.
-    expression: Expr,
-    /// The options of each key, in the order of the expressions.
-    key_options: Vec<KeyOptions>,
+    /// The keys of the index.
+    keys: Arc<IndexKeys>,
     /// The predicate `pg_get_expr` prints for a partial index.
-    predicate: Option<Expr>,
+    predicate: Option<Arc<Expr>>,
     /// The kind of relation the index is built on.
     relation: PhantomData<On>,
 }
@@ -200,7 +234,8 @@ pub struct PgIndexEntry<On = OnTable> {
 impl<On> PgIndexEntry<On> {
     /// Reads the index `row` describes, which lives in `schema` on the
     /// relation `relation_name` whose columns are `attributes`, naming the
-    /// columns of its `INCLUDE` list from them.
+    /// columns of its `INCLUDE` list from them and parsing only the texts
+    /// `shared` does not hold.
     ///
     /// # Errors
     ///
@@ -214,6 +249,7 @@ impl<On> PgIndexEntry<On> {
         relation_name: String,
         attributes: &[AttributeFacts],
         constraint: Option<IndexConstraint>,
+        shared: &mut PgSharedObjects,
     ) -> Result<Self, IndexDefinitionError> {
         let IndexRow {
             index,
@@ -224,8 +260,12 @@ impl<On> PgIndexEntry<On> {
             predicate,
             constraint_backed: _,
         } = row;
-        let key =
-            printed_key(&definition).map_err(|source| IndexDefinitionError::UnparsableKey {
+        let keys = shared
+            .index_keys
+            .parsed(definition, |definition| {
+                printed_key(definition).map(IndexKeys::new)
+            })
+            .map_err(|(definition, source)| IndexDefinitionError::UnparsableKey {
                 schema: schema.clone(),
                 index: name.clone(),
                 definition,
@@ -233,14 +273,17 @@ impl<On> PgIndexEntry<On> {
             })?;
         let predicate = predicate
             .map(|printed| {
-                parse_printed_expression(&printed).map_err(|source| {
-                    IndexDefinitionError::UnparsablePredicate {
-                        schema: schema.clone(),
-                        index: name.clone(),
-                        expression: printed,
-                        source: Box::new(source),
-                    }
-                })
+                shared
+                    .expressions
+                    .parsed(printed, |printed| parse_printed_expression(printed))
+                    .map_err(
+                        |(expression, source)| IndexDefinitionError::UnparsablePredicate {
+                            schema: schema.clone(),
+                            index: name.clone(),
+                            expression,
+                            source: Box::new(source),
+                        },
+                    )
             })
             .transpose()?;
         let include_column_names = index
@@ -260,13 +303,13 @@ impl<On> PgIndexEntry<On> {
             relation_name,
             IndexShape::new(&access_method, include_column_names, !nulls_not_distinct),
             constraint,
-            key,
+            keys,
             predicate,
         ))
     }
 
     /// Pairs a `pg_index` row with the names its `indexrelid` and `indrelid`
-    /// name and the keys `key` its printed definition holds.
+    /// name and the keys its printed definition holds.
     #[must_use]
     #[expect(
         clippy::too_many_arguments,
@@ -279,25 +322,9 @@ impl<On> PgIndexEntry<On> {
         relation_name: String,
         shape: IndexShape,
         constraint: Option<IndexConstraint>,
-        key: Vec<IndexColumn>,
-        predicate: Option<Expr>,
+        keys: Arc<IndexKeys>,
+        predicate: Option<Arc<Expr>>,
     ) -> Self {
-        let (expressions, key_options): (Vec<Expr>, Vec<KeyOptions>) = key
-            .into_iter()
-            .map(|key| {
-                (
-                    key.column.expr,
-                    KeyOptions {
-                        order: key.column.options,
-                        operator_class: key.operator_class,
-                    },
-                )
-            })
-            .unzip();
-        let expression = match <[Expr; 1]>::try_from(expressions) {
-            Ok([single]) => Expr::Nested(Box::new(single)),
-            Err(expressions) => Expr::Tuple(expressions),
-        };
         Self {
             model,
             schema,
@@ -305,8 +332,7 @@ impl<On> PgIndexEntry<On> {
             relation_name,
             shape,
             constraint,
-            expression,
-            key_options,
+            keys,
             predicate,
             relation: PhantomData,
         }
@@ -402,7 +428,7 @@ impl<On> PgIndexEntry<On> {
     /// every row.
     #[must_use]
     pub fn predicate(&self) -> Option<&Expr> {
-        self.predicate.as_ref()
+        self.predicate.as_deref()
     }
 
     /// Returns the expression the index is defined over, its single key in
@@ -410,27 +436,29 @@ impl<On> PgIndexEntry<On> {
     /// a `CREATE INDEX` statement.
     #[must_use]
     pub fn expression(&self) -> &Expr {
-        &self.expression
+        &self.keys.expression
     }
 
     /// Returns the keys of the index in the order `indkey` lists them, each
     /// borrowing its expression from [`Self::expression`] and carrying the
     /// options that differ from their defaults.
     pub fn keys(&self) -> impl Iterator<Item = IndexKey<'_>> {
-        let expressions = match &self.expression {
+        let expressions = match &self.keys.expression {
             Expr::Nested(key) => std::slice::from_ref(key.as_ref()),
             Expr::Tuple(keys) => keys.as_slice(),
             key => std::slice::from_ref(key),
         };
         expressions
             .iter()
-            .zip(&self.key_options)
+            .zip(&self.keys.options)
             .map(|(expression, options)| options.apply(IndexKey::new(expression)))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use sql_traits::{
         errors::LookupError, prelude::ParserDB, traits::DatabaseLike, traits::IndexLike,
     };
@@ -439,7 +467,7 @@ mod tests {
         dialect::PostgreSqlDialect,
     };
 
-    use super::{IndexShape, PgIndexEntry, printed_key};
+    use super::{IndexKeys, IndexShape, PgIndexEntry, printed_key};
     use crate::{PgDieselDatabase, dialect::PostgresDialect, shared::models::PgIndex};
 
     #[test]
@@ -460,14 +488,14 @@ mod tests {
             "docs".to_string(),
             IndexShape::new("btree", Vec::new(), true),
             None,
-            vec![IndexColumn {
+            Arc::new(IndexKeys::new(vec![IndexColumn {
                 column: OrderByExpr {
                     expr: Expr::Identifier(Ident::new("body")),
                     options: OrderByOptions::default(),
                     with_fill: None,
                 },
                 operator_class: None,
-            }],
+            }])),
             None,
         );
         let database = PgDieselDatabase::new("catalog".to_string(), PostgresDialect).into();
@@ -566,7 +594,9 @@ mod tests {
                 "docs".to_owned(),
                 IndexShape::new("btree", Vec::new(), true),
                 None,
-                printed_key(printed).expect("the print parses"),
+                Arc::new(IndexKeys::new(
+                    printed_key(printed).expect("the print parses"),
+                )),
                 None,
             );
             assert_eq!(

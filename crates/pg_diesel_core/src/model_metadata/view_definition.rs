@@ -9,8 +9,11 @@ use sqlparser::{
     parser::Parser,
 };
 
-use super::{PgExtensionGrant, source_qualifier::qualify_sources};
-use crate::models::{PgMatview, PgView};
+use super::{PgExtensionGrant, PrintedDefinition};
+use crate::{
+    database::ParsedTexts,
+    models::{PgMatview, PgView},
+};
 
 /// A view with the [`Query`] its `pg_get_viewdef` text parses into.
 ///
@@ -44,8 +47,8 @@ pub struct PgViewDefinition {
     /// The privileges each holder had once the extension was installed, empty
     /// for a view no extension owns.
     extension_grants: Vec<PgExtensionGrant>,
-    /// The parsed defining query, boxed to keep the struct small.
-    definition: Box<Query>,
+    /// The parsed defining query.
+    definition: Arc<Query>,
 }
 
 /// What `pg_class` and `pg_description` record about a view beyond its
@@ -98,28 +101,28 @@ pub enum ViewDefinitionError {
     },
 }
 
-/// Reads the single query a view definition consists of, naming the schema
-/// of each relation it reads as [`qualify_sources`] does with `facts`.
+/// Reads the single query `printed`, the definition of the view `name` of
+/// `schema`, consists of, naming the schema of each relation it reads, unless
+/// `queries` holds it.
 fn parse_definition(
     schema: &str,
     name: &str,
-    definition: &str,
-    facts: &ViewFacts,
-) -> Result<Box<Query>, ViewDefinitionError> {
-    let mut query = Parser::new(&PostgreSqlDialect {})
-        .try_with_sql(definition)
-        .and_then(|mut parser| parser.parse_query())
-        .map_err(|source| ViewDefinitionError::Unparsable {
+    printed: PrintedDefinition,
+    queries: &mut ParsedTexts<PrintedDefinition, Query>,
+) -> Result<Arc<Query>, ViewDefinitionError> {
+    queries
+        .parsed(printed, |printed| {
+            let mut query = Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(&printed.text)?
+                .parse_query()?;
+            printed.qualify(&mut *query);
+            Ok(*query)
+        })
+        .map_err(|(_, source)| ViewDefinitionError::Unparsable {
             schema: schema.to_owned(),
             name: name.to_owned(),
             source,
-        })?;
-    qualify_sources(
-        &mut *query,
-        &facts.unqualified_sources,
-        facts.temporary_schema.as_deref(),
-    );
-    Ok(query)
+        })
 }
 
 /// Returns `value`, or reports the column of `catalog` that carried nothing.
@@ -169,10 +172,28 @@ impl PgViewDefinition {
     /// * [`ViewDefinitionError::Unparsable`] when `sqlparser` refuses the
     ///   definition the catalog reconstructed.
     pub fn plain(view: PgView, facts: ViewFacts) -> Result<Self, ViewDefinitionError> {
+        Self::plain_from_row(view, facts, &mut ParsedTexts::default())
+    }
+
+    /// Reads a plain view as [`Self::plain`] does, parsing only a definition
+    /// `queries` does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors [`Self::plain`] does.
+    pub(crate) fn plain_from_row(
+        view: PgView,
+        facts: ViewFacts,
+        queries: &mut ParsedTexts<PrintedDefinition, Query>,
+    ) -> Result<Self, ViewDefinitionError> {
         let schema = required(view.schemaname, "pg_views", "schemaname")?;
         let name = required(view.viewname, "pg_views", "viewname")?;
-        let definition = required(view.definition, "pg_views", "definition")?;
-        let definition = parse_definition(&schema, &name, &definition, &facts)?;
+        let printed = PrintedDefinition {
+            text: required(view.definition, "pg_views", "definition")?,
+            sources: facts.unqualified_sources,
+            temporary_schema: facts.temporary_schema,
+        };
+        let definition = parse_definition(&schema, &name, printed, queries)?;
         Ok(Self {
             schema,
             name,
@@ -199,10 +220,28 @@ impl PgViewDefinition {
     /// * [`ViewDefinitionError::Unparsable`] when `sqlparser` refuses the
     ///   definition the catalog reconstructed.
     pub fn materialized(view: PgMatview, facts: ViewFacts) -> Result<Self, ViewDefinitionError> {
+        Self::materialized_from_row(view, facts, &mut ParsedTexts::default())
+    }
+
+    /// Reads a materialized view as [`Self::materialized`] does, parsing only
+    /// a definition `queries` does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors [`Self::materialized`] does.
+    pub(crate) fn materialized_from_row(
+        view: PgMatview,
+        facts: ViewFacts,
+        queries: &mut ParsedTexts<PrintedDefinition, Query>,
+    ) -> Result<Self, ViewDefinitionError> {
         let schema = required(view.schemaname, "pg_matviews", "schemaname")?;
         let name = required(view.matviewname, "pg_matviews", "matviewname")?;
-        let definition = required(view.definition, "pg_matviews", "definition")?;
-        let definition = parse_definition(&schema, &name, &definition, &facts)?;
+        let printed = PrintedDefinition {
+            text: required(view.definition, "pg_matviews", "definition")?,
+            sources: facts.unqualified_sources,
+            temporary_schema: facts.temporary_schema,
+        };
+        let definition = parse_definition(&schema, &name, printed, queries)?;
         Ok(Self {
             schema,
             name,
@@ -292,5 +331,38 @@ impl PgViewDefinition {
     #[must_use]
     pub fn definition(&self) -> &Query {
         &self.definition
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The view `app.titles` printed as reading a bare `notes`, which
+    /// `schema` holds.
+    fn titles(schema: &str, queries: &mut ParsedTexts<PrintedDefinition, Query>) -> Arc<Query> {
+        let view = PgView {
+            schemaname: Some("app".to_owned()),
+            viewname: Some("titles".to_owned()),
+            viewowner: None,
+            definition: Some("SELECT body FROM notes".to_owned()),
+        };
+        let facts = ViewFacts {
+            unqualified_sources: vec![("notes".to_owned(), Ident::new(schema))],
+            ..ViewFacts::default()
+        };
+        PgViewDefinition::plain_from_row(view, facts, queries)
+            .expect("the definition parses")
+            .definition
+    }
+
+    #[test]
+    fn one_text_over_relations_of_other_schemas_parses_apart() {
+        let mut queries = ParsedTexts::default();
+        let first = titles("first", &mut queries);
+        let second = titles("second", &mut queries);
+        assert_eq!(first.to_string(), "SELECT body FROM first.notes");
+        assert_eq!(second.to_string(), "SELECT body FROM second.notes");
+        assert!(Arc::ptr_eq(&first, &titles("first", &mut queries)));
     }
 }

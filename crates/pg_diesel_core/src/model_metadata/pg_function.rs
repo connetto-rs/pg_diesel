@@ -1,6 +1,6 @@
 //! Submodule providing [`PgFunction`], the function a `PgDieselDatabase` holds.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use sqlparser::{
     ast::{
@@ -11,7 +11,7 @@ use sqlparser::{
     parser::Parser,
 };
 
-use super::{printed_identifier::printed_identifier, source_qualifier::qualify_sources};
+use super::{PrintedDefinition, printed_identifier::printed_identifier};
 use crate::models::PgProc;
 
 /// A body `PostgreSQL` bound at creation, read from the `CREATE FUNCTION`
@@ -46,35 +46,31 @@ pub(crate) enum BoundBodyError {
 }
 
 impl BoundBody {
-    /// Reads the bound body of `definition`, naming the schema of each
-    /// relation it reads or writes as [`qualify_sources`] does with
-    /// `sources` and `temporary_schema`.
-    fn read(
-        definition: String,
-        sources: &[(String, Ident)],
-        temporary_schema: Option<&str>,
-    ) -> Self {
-        let unread = |definition, error| Self::Unread { definition, error };
-        let statements = match Parser::parse_sql(&PostgreSqlDialect {}, &definition) {
+    /// Reads the bound body of the `CREATE FUNCTION` statement `printed`
+    /// holds, naming the schema of each relation it reads or writes.
+    pub(crate) fn read(printed: &PrintedDefinition) -> Self {
+        let unread = |error| Self::Unread {
+            definition: printed.text.clone(),
+            error,
+        };
+        let statements = match Parser::parse_sql(&PostgreSqlDialect {}, &printed.text) {
             Ok(statements) => statements,
-            Err(error) => {
-                return unread(definition, BoundBodyError::Unparsable(error.to_string()));
-            }
+            Err(error) => return unread(BoundBodyError::Unparsable(error.to_string())),
         };
         let Ok([Statement::CreateFunction(create)]) = <[Statement; 1]>::try_from(statements) else {
-            return unread(definition, BoundBodyError::NotOneFunction);
+            return unread(BoundBodyError::NotOneFunction);
         };
         match create.function_body {
             Some(CreateFunctionBody::Return(mut expression)) => {
-                qualify_sources(&mut expression, sources, temporary_schema);
+                printed.qualify(&mut expression);
                 Self::Return(Box::new(expression))
             }
             Some(CreateFunctionBody::BeginAtomic(block)) => {
                 let mut statements = block.statements;
-                qualify_sources(&mut statements, sources, temporary_schema);
+                printed.qualify(&mut statements);
                 Self::Atomic(statements)
             }
-            _ => unread(definition, BoundBodyError::NoBoundBody),
+            _ => unread(BoundBodyError::NoBoundBody),
         }
     }
 }
@@ -95,9 +91,9 @@ pub struct PgFunction {
     configuration: Vec<FunctionDefinitionSetParam>,
     /// The body `PostgreSQL` bound at creation, a `RETURN` expression or a
     /// `BEGIN ATOMIC` block.
-    bound_body: Option<BoundBody>,
+    bound_body: Option<Arc<BoundBody>>,
     /// The defaults of the trailing input arguments, from `proargdefaults`.
-    argument_defaults: Vec<Expr>,
+    argument_defaults: Option<Arc<Vec<Expr>>>,
 }
 
 /// The settings `PostgreSQL` flags `GUC_LIST_QUOTE`, whose `proconfig` value
@@ -155,15 +151,22 @@ impl PgFunction {
             language,
             configuration,
             bound_body: None,
-            argument_defaults: Vec::new(),
+            argument_defaults: None,
         }
     }
 
     /// Attaches the defaults of the trailing input arguments, as
     /// `pg_get_expr` prints `proargdefaults`.
     #[must_use]
-    pub fn with_argument_defaults(mut self, defaults: Vec<Expr>) -> Self {
-        self.argument_defaults = defaults;
+    pub fn with_argument_defaults(self, defaults: Vec<Expr>) -> Self {
+        self.with_shared_argument_defaults(Arc::new(defaults))
+    }
+
+    /// Attaches the defaults [`Self::with_argument_defaults`] does, held
+    /// once by every read that shares them.
+    #[must_use]
+    pub(crate) fn with_shared_argument_defaults(mut self, defaults: Arc<Vec<Expr>>) -> Self {
+        self.argument_defaults = Some(defaults);
         self
     }
 
@@ -171,36 +174,33 @@ impl PgFunction {
     /// argument `pronargdefaults` counts.
     #[must_use]
     pub(crate) fn trailing_argument_defaults(&self) -> &[Expr] {
-        &self.argument_defaults
+        self.argument_defaults
+            .as_ref()
+            .map_or(&[], |defaults| defaults.as_slice())
     }
 
     /// Attaches the definition `pg_get_functiondef` prints for a body
     /// `PostgreSQL` bound at creation, naming the schema of every relation.
     #[must_use]
     pub fn with_bound_definition(self, definition: String) -> Self {
-        self.with_printed_bound_definition(definition, &[], None)
+        self.with_bound_body(Arc::new(BoundBody::read(&PrintedDefinition {
+            text: definition,
+            sources: Vec::new(),
+            temporary_schema: None,
+        })))
     }
 
-    /// Attaches the definition `pg_get_functiondef` prints for a body
-    /// `PostgreSQL` bound at creation under an empty `search_path`, by a
-    /// session whose temporary schema servers before `PostgreSQL` 15 print
-    /// as `temporary_schema`, `sources` pairing each relation the definition
-    /// names that the path makes visible with its schema.
+    /// Attaches the body `PostgreSQL` bound at creation.
     #[must_use]
-    pub(crate) fn with_printed_bound_definition(
-        mut self,
-        definition: String,
-        sources: &[(String, Ident)],
-        temporary_schema: Option<&str>,
-    ) -> Self {
-        self.bound_body = Some(BoundBody::read(definition, sources, temporary_schema));
+    pub(crate) fn with_bound_body(mut self, body: Arc<BoundBody>) -> Self {
+        self.bound_body = Some(body);
         self
     }
 
     /// Returns the body `PostgreSQL` bound at creation, if it bound one.
     #[must_use]
     pub(crate) fn bound_body(&self) -> Option<&BoundBody> {
-        self.bound_body.as_ref()
+        self.bound_body.as_deref()
     }
 
     /// Returns the `pg_catalog.pg_proc` row describing the function.

@@ -69,7 +69,7 @@ const CATALOGS: [(&str, &str); 7] = [
 #[derive(Debug)]
 pub(super) struct BuiltinRows {
     /// What tells these rows from those of another time or place.
-    fingerprint: String,
+    pub(super) fingerprint: String,
     /// The functions, ordered by name and OID.
     pub(super) functions: Vec<PgProc>,
     /// One `(function, description)` pair per documented function.
