@@ -467,8 +467,11 @@ mod tests {
         dialect::PostgreSqlDialect,
     };
 
-    use super::{IndexKeys, IndexShape, PgIndexEntry, printed_key};
-    use crate::{PgDieselDatabase, dialect::PostgresDialect, shared::models::PgIndex};
+    use super::{IndexDefinitionError, IndexKeys, IndexShape, PgIndexEntry, printed_key};
+    use crate::{
+        PgDieselDatabase, database::PgSharedObjects, dialect::PostgresDialect,
+        model_metadata::OnTable, models::IndexRow, shared::models::PgIndex,
+    };
 
     #[test]
     fn an_index_the_database_does_not_hold_is_reported_not_in_the_database() {
@@ -613,5 +616,40 @@ mod tests {
                 "{written}"
             );
         }
+    }
+
+    #[test]
+    fn an_unparsable_predicate_names_its_index() {
+        let error = PgIndexEntry::<OnTable>::from_catalog(
+            IndexRow {
+                index: PgIndex {
+                    indexrelid: 1,
+                    indrelid: 2,
+                    indisunique: false,
+                    indisexclusion: false,
+                    indisvalid: true,
+                    indisreplident: false,
+                    indkey: vec![1],
+                    indnkeyatts: 1,
+                },
+                name: "probe".to_owned(),
+                access_method: "btree".to_owned(),
+                nulls_not_distinct: false,
+                definition: "CREATE INDEX probe ON app.docs USING btree (a)".to_owned(),
+                predicate: Some("(a >".to_owned()),
+                constraint_backed: false,
+            },
+            "app".to_owned(),
+            "docs".to_owned(),
+            &[],
+            None,
+            &mut PgSharedObjects::default(),
+        )
+        .expect_err("the predicate is cut short");
+        assert!(matches!(
+            error,
+            IndexDefinitionError::UnparsablePredicate { schema, index, expression, .. }
+                if schema == "app" && index == "probe" && expression == "(a >"
+        ));
     }
 }

@@ -365,4 +365,34 @@ mod tests {
         assert_eq!(second.to_string(), "SELECT body FROM second.notes");
         assert!(Arc::ptr_eq(&first, &titles("first", &mut queries)));
     }
+
+    #[test]
+    fn a_materialized_view_reads_its_definition_or_names_itself() {
+        let snapshot = |definition: &str| PgMatview {
+            schemaname: Some("app".to_owned()),
+            matviewname: Some("snapshot".to_owned()),
+            matviewowner: None,
+            tablespace: None,
+            hasindexes: None,
+            ispopulated: None,
+            definition: Some(definition.to_owned()),
+        };
+        let view = PgViewDefinition::materialized(
+            snapshot("SELECT body FROM app.notes"),
+            ViewFacts::default(),
+        )
+        .expect("the definition parses");
+        assert!(view.is_materialized());
+        assert_eq!(view.definition().to_string(), "SELECT body FROM app.notes");
+
+        for unread in ["SELECT 'cut", "SELECT body FROM"] {
+            let error = PgViewDefinition::materialized(snapshot(unread), ViewFacts::default())
+                .expect_err("the definition is cut short");
+            assert!(matches!(
+                error,
+                ViewDefinitionError::Unparsable { schema, name, .. }
+                    if schema == "app" && name == "snapshot"
+            ));
+        }
+    }
 }

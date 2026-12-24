@@ -457,4 +457,31 @@ mod tests {
         }];
         assert_eq!(function.own_search_path(), Some(Vec::new()));
     }
+
+    #[test]
+    fn a_definition_without_a_bound_body_is_kept_beside_the_reason() {
+        for (definition, reason) in [
+            ("SELECT 1", BoundBodyError::NotOneFunction),
+            (
+                "CREATE FUNCTION app.func() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                BoundBodyError::NoBoundBody,
+            ),
+        ] {
+            let function = function(&[]).with_bound_definition(definition.to_owned());
+            assert_eq!(
+                function.bound_body(),
+                Some(&BoundBody::Unread {
+                    definition: definition.to_owned(),
+                    error: reason,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_lists_the_defaults_it_is_given() {
+        let defaults = vec![Expr::Identifier(Ident::new("a"))];
+        let function = function(&[]).with_argument_defaults(defaults.clone());
+        assert_eq!(function.trailing_argument_defaults(), defaults);
+    }
 }

@@ -236,3 +236,60 @@ impl PgCheckConstraint {
         self.no_inherit
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Table, TableFacts};
+
+    #[test]
+    fn an_unparsable_check_names_its_table_and_constraint() {
+        let table = PgTable::new(
+            Table {
+                table_catalog: "db".to_owned(),
+                table_schema: "app".to_owned(),
+                table_name: "goods".to_owned(),
+                table_type: "BASE TABLE".to_owned(),
+                self_referencing_column_name: None,
+                reference_generation: None,
+                user_defined_type_catalog: None,
+                user_defined_type_schema: None,
+                user_defined_type_name: None,
+                is_insertable_into: "YES".to_owned(),
+                is_typed: "NO".to_owned(),
+                commit_action: None,
+            },
+            &TableFacts {
+                row_security: false,
+                forced_row_security: false,
+                replica_identity: "d".to_owned(),
+                owner: 1,
+                is_partition: false,
+                unlogged: false,
+                reloptions: Vec::new(),
+                toast_reloptions: Vec::new(),
+                partition_bound: None,
+                server_name: None,
+                server_options: Vec::new(),
+                acl_is_null: true,
+                partition_strategy: None,
+            },
+        )
+        .expect("a table without partitions is accepted");
+        let error = PgCheckConstraint::from_rows(
+            &Arc::new(table),
+            vec![CheckRow {
+                name: "positive".to_owned(),
+                printed: "(price >".to_owned(),
+                validated: true,
+                enforced: true,
+                no_inherit: false,
+            }],
+            &mut ParsedTexts::default(),
+        )
+        .expect_err("the expression is cut short");
+        assert!(error.to_string().starts_with(
+            "the expression `(price >` of check constraint positive of table app.goods does not parse: "
+        ));
+    }
+}

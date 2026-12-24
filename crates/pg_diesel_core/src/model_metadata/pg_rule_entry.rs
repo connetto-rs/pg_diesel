@@ -218,8 +218,8 @@ impl PgRuleEntry {
             sources: visible_sources(row.source_names, &row.source_schemas),
             temporary_schema,
         };
-        let rule = rules
-            .parsed(printed, |printed| {
+        let rule =
+            rules.parsed_or_error(printed, |printed| {
                 let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, &printed.text)
                     .map_err(|source| RuleDefinitionError::Unparsable {
                         name: row.rulename.clone(),
@@ -234,8 +234,7 @@ impl PgRuleEntry {
                         name: row.rulename.clone(),
                     }),
                 }
-            })
-            .map_err(|(_, error)| error)?;
+            })?;
         Ok(Self {
             oid: row.oid,
             name: row.rulename,

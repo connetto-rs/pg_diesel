@@ -66,6 +66,20 @@ impl<K: Eq + Hash, T> ParsedTexts<K, T> {
         self.current.insert(printed, Arc::clone(&parsed));
         Ok(parsed)
     }
+
+    /// Answers as [`Self::parsed`] does, for a `parse` whose error names
+    /// `printed` itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error `parse` answers.
+    pub(crate) fn parsed_or_error<E>(
+        &mut self,
+        printed: K,
+        parse: impl FnOnce(&K) -> Result<T, E>,
+    ) -> Result<Arc<T>, E> {
+        self.parsed(printed, parse).map_err(|(_, error)| error)
+    }
 }
 
 /// The objects of the last catalog read assembled with

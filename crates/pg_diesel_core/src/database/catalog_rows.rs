@@ -658,10 +658,9 @@ impl PgCatalogRows {
             if let Some(printed) = defaults {
                 let parsed = shared
                     .argument_defaults
-                    .parsed(printed, |printed| {
+                    .parsed_or_error(printed, |printed| {
                         parse_argument_defaults(&pg_function, printed.as_str())
-                    })
-                    .map_err(|(_, error)| error)?;
+                    })?;
                 pg_function = pg_function.with_shared_argument_defaults(parsed);
             }
             loaded.push((shared.share(pg_function.oid(), pg_function), metadata));
