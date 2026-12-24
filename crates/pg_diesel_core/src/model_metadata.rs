@@ -3,7 +3,7 @@
 pub(crate) mod catalog_identity;
 mod printed_identifier;
 mod source_qualifier;
-pub(crate) use source_qualifier::visible_sources;
+pub(crate) use source_qualifier::{PrintedDefinition, visible_sources};
 mod stored_expression;
 mod stored_operations;
 pub(crate) use stored_expression::{StoredExpressionRows, StoredExpressions, StoredTypeRow};
@@ -45,7 +45,7 @@ pub use pg_foreign_key::PgForeignKey;
 mod pg_policy;
 pub use pg_policy::PgPolicy;
 mod pg_index_entry;
-pub(crate) use pg_index_entry::IndexConstraint;
+pub(crate) use pg_index_entry::{IndexConstraint, IndexKeys};
 pub use pg_index_entry::{IndexDefinitionError, PgIndexEntry};
 mod indexed_relation;
 pub use indexed_relation::{IndexedRelation, OnMaterializedView, OnTable};

@@ -11,6 +11,8 @@
 //! schema of every relation it reads or writes but the temporary ones, which
 //! the rule's `pg_depend` rows place.
 
+use std::sync::Arc;
+
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
     sql_types::{Array, Text},
@@ -23,10 +25,8 @@ use sqlparser::{
 
 use crate::cached_sql::{cached_sql, namespace_name, visible_source_names, visible_source_schemas};
 use crate::{
-    model_metadata::{
-        TargetRelation,
-        source_qualifier::{qualify_sources, visible_sources},
-    },
+    database::ParsedTexts,
+    model_metadata::{PrintedDefinition, TargetRelation, visible_sources},
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_rewrite::pg_rewrite},
     shared::schema::pg_catalog::pg_class,
 };
@@ -93,7 +93,7 @@ pub struct PgRuleEntry {
     /// The relation the rule is defined on.
     target: TargetRelation,
     /// The parsed definition the trait answers from.
-    rule: CreateRule,
+    rule: Arc<CreateRule>,
 }
 
 impl PgRuleEntry {
@@ -195,19 +195,46 @@ impl PgRuleEntry {
     /// read the definition, and [`RuleDefinitionError::UnexpectedShape`]
     /// when it is not one `CREATE RULE` statement.
     pub fn new(row: RuleRow, temporary_schema: Option<&str>) -> Result<Self, RuleDefinitionError> {
-        let mut statements =
-            Parser::parse_sql(&PostgreSqlDialect {}, &row.definition).map_err(|source| {
-                RuleDefinitionError::Unparsable {
-                    name: row.rulename.clone(),
-                    source,
+        Self::from_row(
+            row,
+            temporary_schema.map(Arc::from),
+            &mut ParsedTexts::default(),
+        )
+    }
+
+    /// Reads one rule row as [`Self::new`] does, parsing only a definition
+    /// `rules` does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors [`Self::new`] does.
+    pub(crate) fn from_row(
+        row: RuleRow,
+        temporary_schema: Option<Arc<str>>,
+        rules: &mut ParsedTexts<PrintedDefinition, CreateRule>,
+    ) -> Result<Self, RuleDefinitionError> {
+        let printed = PrintedDefinition {
+            text: row.definition,
+            sources: visible_sources(row.source_names, &row.source_schemas),
+            temporary_schema,
+        };
+        let rule =
+            rules.parsed_or_error(printed, |printed| {
+                let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, &printed.text)
+                    .map_err(|source| RuleDefinitionError::Unparsable {
+                        name: row.rulename.clone(),
+                        source,
+                    })?;
+                match statements.pop() {
+                    Some(Statement::CreateRule(mut rule)) if statements.is_empty() => {
+                        printed.qualify(&mut rule);
+                        Ok(rule)
+                    }
+                    _ => Err(RuleDefinitionError::UnexpectedShape {
+                        name: row.rulename.clone(),
+                    }),
                 }
             })?;
-        let mut rule = match statements.pop() {
-            Some(Statement::CreateRule(rule)) if statements.is_empty() => rule,
-            _ => return Err(RuleDefinitionError::UnexpectedShape { name: row.rulename }),
-        };
-        let sources = visible_sources(row.source_names, &row.source_schemas);
-        qualify_sources(&mut rule, &sources, temporary_schema);
         Ok(Self {
             oid: row.oid,
             name: row.rulename,

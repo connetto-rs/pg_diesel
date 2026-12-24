@@ -21,14 +21,14 @@ use diesel::{
 use pg_diesel::{
     PgDieselDatabase,
     database::{PgCatalogRows, PgDieselDatabaseBuilder, PgDieselProfile, PgSharedObjects},
-    model_metadata::PgTable,
+    model_metadata::{PgFunction, PgIndexEntry, PgTable},
 };
 use plain_server::server;
 use sql_traits::{
-    structs::{SchemaProfile, generic_db::OwnedObject},
-    traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike},
+    structs::{FunctionBody, SchemaProfile, generic_db::OwnedObject},
+    traits::{ColumnLike, DatabaseLike, FunctionLike, PolicyLike, TableLike, TriggerLike},
 };
-use sqlparser::ast::Expr;
+use sqlparser::ast::{CreateRuleAction, Expr, Query, Statement};
 
 /// The catalog rows of the `app` schema.
 fn rows(connection: &mut PgConnection) -> PgCatalogRows {
@@ -113,6 +113,435 @@ async fn policies_of_one_text_hold_one_tree() {
     assert!(ptr::eq(tree, using(&after, "second")));
     assert_eq!(using(&after, "rewritten").to_string(), "(amount > 2)");
     assert_eq!(using(&before, "rewritten").to_string(), "(amount > 1)");
+}
+
+/// The bound expression the function `name` of `database` returns.
+fn returned<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database Expr {
+    match function(database, name).written_body() {
+        Some(FunctionBody::Return(expression)) => expression,
+        body => panic!("{name} returns no bound expression but {body:?}"),
+    }
+}
+
+/// The function `name` of `database`.
+fn function<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database PgFunction {
+    database
+        .functions()
+        .find(|function| function.name() == name)
+        .expect("the function is read")
+}
+
+/// The first statement of the bound block of the function `name` of
+/// `database`.
+fn first_statement<'database>(
+    database: &'database PgDieselDatabase,
+    name: &str,
+) -> &'database Statement {
+    match function(database, name).written_body() {
+        Some(FunctionBody::Atomic([statement, ..])) => statement,
+        body => panic!("{name} holds no bound block but {body:?}"),
+    }
+}
+
+/// The default of the only argument of the function `name` of `database`.
+fn argument_default<'database>(
+    database: &'database PgDieselDatabase,
+    name: &str,
+) -> &'database Expr {
+    function(database, name)
+        .argument_defaults()
+        .flatten()
+        .next()
+        .expect("the argument has a default")
+}
+
+/// The `WHEN` condition of the trigger `name` of `database`.
+fn condition<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database Expr {
+    database
+        .triggers()
+        .find(|trigger| trigger.name() == name)
+        .expect("the trigger is read")
+        .condition()
+        .expect("the trigger has a condition")
+}
+
+/// The query defining the view or materialized view `name` of `database`.
+fn query<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database Query {
+    database
+        .views()
+        .chain(database.materialized_views())
+        .find(|view| view.name() == name)
+        .expect("the view is read")
+        .definition()
+}
+
+/// The action of the rule `name` of `database`.
+fn action<'database>(
+    database: &'database PgDieselDatabase,
+    name: &str,
+) -> &'database CreateRuleAction {
+    database
+        .rules()
+        .find(|rule| rule.name() == name)
+        .expect("the rule is read")
+        .action()
+}
+
+/// The default and the first check of the domain `name` of `database`.
+fn domain<'database>(database: &'database PgDieselDatabase, name: &str) -> [&'database Expr; 2] {
+    let domain = database
+        .domains()
+        .find(|domain| domain.name() == name)
+        .expect("the domain is read");
+    [
+        domain
+            .default_expression()
+            .expect("the domain has a default"),
+        domain.checks()[0].expression(),
+    ]
+}
+
+/// Every statement of the second batch changes an object without the text of
+/// its expression or definition, but for those named `rewritten`.
+#[tokio::test]
+async fn a_changed_object_keeps_the_tree_of_its_unchanged_text() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.notes (body text);
+             CREATE FUNCTION app.fires() RETURNS trigger LANGUAGE plpgsql
+                 AS 'BEGIN RETURN new; END';
+             CREATE TRIGGER kept AFTER INSERT ON app.notes FOR EACH ROW
+                 WHEN (new.body <> 'a') EXECUTE FUNCTION app.fires();
+             CREATE TRIGGER rewritten AFTER INSERT ON app.notes FOR EACH ROW
+                 WHEN (new.body <> 'a') EXECUTE FUNCTION app.fires();
+             CREATE FUNCTION app.kept(amount int DEFAULT 1 + 2) RETURNS int
+                 LANGUAGE sql RETURN amount + 1;
+             CREATE FUNCTION app.rewritten(amount int DEFAULT 1 + 2) RETURNS int
+                 LANGUAGE sql RETURN amount + 1;
+             CREATE FUNCTION app.block() RETURNS bigint LANGUAGE sql
+                 BEGIN ATOMIC SELECT count(*) FROM app.notes; END;
+             CREATE VIEW app.kept_view AS SELECT body FROM app.notes;
+             CREATE VIEW app.rewritten_view AS SELECT body FROM app.notes;
+             CREATE MATERIALIZED VIEW app.snapshot AS SELECT body FROM app.notes;
+             CREATE RULE kept AS ON DELETE TO app.notes
+                 DO INSTEAD UPDATE app.notes SET body = 'gone';
+             CREATE DOMAIN app.kept AS int DEFAULT 1 + 2 CHECK (value > 0);
+             CREATE DOMAIN app.rewritten AS int DEFAULT 1 + 2 CHECK (value > 0);",
+        )
+        .expect("the schema is created");
+    let mut shared = PgSharedObjects::default();
+    let mut read = |connection: &mut PgConnection| {
+        rows(connection)
+            .assemble(&mut shared)
+            .expect("the read assembles")
+    };
+    let before = read(&mut connection);
+
+    connection
+        .batch_execute(
+            "ALTER TABLE app.notes DISABLE TRIGGER kept;
+             CREATE OR REPLACE TRIGGER rewritten AFTER INSERT ON app.notes FOR EACH ROW
+                 WHEN (new.body <> 'b') EXECUTE FUNCTION app.fires();
+             ALTER FUNCTION app.kept(int) OWNER TO pg_monitor;
+             ALTER FUNCTION app.block() OWNER TO pg_monitor;
+             CREATE OR REPLACE FUNCTION app.rewritten(amount int DEFAULT 1 + 3) RETURNS int
+                 LANGUAGE sql RETURN amount + 2;
+             ALTER VIEW app.kept_view OWNER TO pg_monitor;
+             CREATE OR REPLACE VIEW app.rewritten_view AS
+                 SELECT body FROM app.notes WHERE body <> 'b';
+             ALTER MATERIALIZED VIEW app.snapshot OWNER TO pg_monitor;
+             DROP RULE kept ON app.notes;
+             CREATE RULE kept AS ON DELETE TO app.notes
+                 DO INSTEAD UPDATE app.notes SET body = 'gone';
+             ALTER DOMAIN app.kept RENAME TO renamed;
+             ALTER DOMAIN app.rewritten SET DEFAULT 1 + 3;",
+        )
+        .expect("the schema changes");
+    let after = read(&mut connection);
+
+    assert!(ptr::eq(
+        condition(&before, "kept"),
+        condition(&after, "kept")
+    ));
+    assert!(ptr::eq(returned(&before, "kept"), returned(&after, "kept")));
+    assert!(ptr::eq(
+        argument_default(&before, "kept"),
+        argument_default(&after, "kept")
+    ));
+    assert!(ptr::eq(
+        first_statement(&before, "block"),
+        first_statement(&after, "block")
+    ));
+    assert!(ptr::eq(
+        query(&before, "kept_view"),
+        query(&after, "kept_view")
+    ));
+    assert!(ptr::eq(
+        query(&before, "snapshot"),
+        query(&after, "snapshot")
+    ));
+    assert!(ptr::eq(action(&before, "kept"), action(&after, "kept")));
+    let [held, read_again] = [domain(&before, "kept"), domain(&after, "renamed")];
+    assert!(ptr::eq(held[0], read_again[0]));
+    assert!(ptr::eq(held[1], read_again[1]));
+
+    let alone = PgDieselDatabase::try_from(rows(&mut connection)).expect("the rows assemble alone");
+    for [held, read_again, alone] in [
+        [&before, &after, &alone].map(|database| condition(database, "rewritten").to_string()),
+        [&before, &after, &alone].map(|database| returned(database, "rewritten").to_string()),
+        [&before, &after, &alone]
+            .map(|database| argument_default(database, "rewritten").to_string()),
+        [&before, &after, &alone].map(|database| query(database, "rewritten_view").to_string()),
+        [&before, &after, &alone].map(|database| domain(database, "rewritten")[0].to_string()),
+    ] {
+        assert_ne!(held, read_again);
+        assert_eq!(read_again, alone);
+    }
+}
+
+/// The default or generation expression of the column `name` of `goods`.
+fn column<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database Expr {
+    let column = table(database, "goods")
+        .columns(database)
+        .expect("the table is in the database")
+        .find(|column| column.column_name() == name)
+        .expect("the column is read");
+    column
+        .default_expression()
+        .or(column.generation_expression())
+        .expect("the column has an expression")
+}
+
+/// The expression of the check constraint `name` of `goods`.
+fn check<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database Expr {
+    table(database, "goods")
+        .check_constraints(database)
+        .expect("the table is in the database")
+        .find(|check| check.name() == name)
+        .expect("the check is read")
+        .expression()
+}
+
+/// The index `name` of `database`.
+fn index<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database PgIndexEntry {
+    database
+        .indexes()
+        .find(|index| index.name() == name)
+        .expect("the index is read")
+}
+
+/// The predicate of the index `name` of `database`.
+fn predicate<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database Expr {
+    index(database, name)
+        .predicate()
+        .expect("the index is partial")
+}
+
+/// Every statement of the second batch changes a part of the table without
+/// the text of its expression, but for those named `rewritten`.
+#[tokio::test]
+async fn a_changed_table_keeps_the_trees_of_its_unchanged_texts() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.goods (
+                 id int NOT NULL,
+                 price int DEFAULT 1 + 2,
+                 rewritten int DEFAULT 1 + 2,
+                 twice int GENERATED ALWAYS AS (price * 2) STORED,
+                 CONSTRAINT kept CHECK (price > 0),
+                 CONSTRAINT rewritten CHECK (price > 0));
+             CREATE UNIQUE INDEX kept_key ON app.goods (id);
+             CREATE INDEX kept_predicate ON app.goods (id) WHERE price > 5;
+             CREATE INDEX rewritten ON app.goods ((price + 1)) WHERE price > 5;",
+        )
+        .expect("the schema is created");
+    let mut shared = PgSharedObjects::default();
+    let mut read = |connection: &mut PgConnection| {
+        rows(connection)
+            .assemble(&mut shared)
+            .expect("the read assembles")
+    };
+    let before = read(&mut connection);
+
+    connection
+        .batch_execute(
+            "ALTER TABLE app.goods
+                 ALTER COLUMN price SET NOT NULL,
+                 ALTER COLUMN twice SET NOT NULL,
+                 ALTER COLUMN rewritten SET DEFAULT 1 + 3;
+             ALTER TABLE app.goods RENAME CONSTRAINT kept TO renamed;
+             ALTER TABLE app.goods DROP CONSTRAINT rewritten,
+                 ADD CONSTRAINT rewritten CHECK (price > 1);
+             ALTER TABLE app.goods REPLICA IDENTITY USING INDEX kept_key;
+             ALTER INDEX app.kept_predicate RENAME TO renamed;
+             DROP INDEX app.rewritten;
+             CREATE INDEX rewritten ON app.goods ((price + 2)) WHERE price > 6;",
+        )
+        .expect("the schema changes");
+    let after = read(&mut connection);
+
+    let parsed_again: Vec<&str> = [
+        ("default", column(&before, "price"), column(&after, "price")),
+        (
+            "generation",
+            column(&before, "twice"),
+            column(&after, "twice"),
+        ),
+        ("check", check(&before, "kept"), check(&after, "renamed")),
+        (
+            "index key",
+            index(&before, "kept_key").expression(),
+            index(&after, "kept_key").expression(),
+        ),
+        (
+            "index predicate",
+            predicate(&before, "kept_predicate"),
+            predicate(&after, "renamed"),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, held, read_again)| !ptr::eq(*held, *read_again))
+    .map(|(text, ..)| text)
+    .collect();
+    assert_eq!(parsed_again, Vec::<&str>::new());
+
+    let alone = PgDieselDatabase::try_from(rows(&mut connection)).expect("the rows assemble alone");
+    for rewritten in [
+        |database: &PgDieselDatabase| column(database, "rewritten").to_string(),
+        |database: &PgDieselDatabase| check(database, "rewritten").to_string(),
+        |database: &PgDieselDatabase| index(database, "rewritten").expression().to_string(),
+        |database: &PgDieselDatabase| predicate(database, "rewritten").to_string(),
+    ] {
+        assert_ne!(rewritten(&before), rewritten(&after));
+        assert_eq!(rewritten(&after), rewritten(&alone));
+    }
+}
+
+/// A read under another path answers what it answers alone, and so does one
+/// after a temporary relation takes the name a definition leaves bare.
+#[tokio::test]
+async fn a_read_under_another_path_answers_as_one_alone() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.notes (body text);
+             CREATE VIEW app.titles AS SELECT body FROM app.notes;
+             CREATE VIEW app.classes AS SELECT relname FROM pg_class;
+             CREATE FUNCTION app.plus(int) RETURNS int LANGUAGE sql AS 'SELECT $1';
+             CREATE FUNCTION app.bound(amount int DEFAULT app.plus(1)) RETURNS bigint
+                 LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM app.notes; END;",
+        )
+        .expect("the schema is created");
+    let mut shared = PgSharedObjects::default();
+    for path in [
+        "SET search_path = public",
+        "SET search_path = app",
+        "CREATE TEMPORARY TABLE pg_class (relname text)",
+        "SET search_path = public",
+    ] {
+        connection.batch_execute(path).expect("the path changes");
+        let held = rows(&mut connection)
+            .assemble(&mut shared)
+            .expect("the read assembles");
+        let alone =
+            PgDieselDatabase::try_from(rows(&mut connection)).expect("the rows assemble alone");
+        for name in ["titles", "classes"] {
+            assert_eq!(
+                query(&held, name),
+                query(&alone, name),
+                "{name} after {path}"
+            );
+        }
+        assert_eq!(
+            first_statement(&held, "bound"),
+            first_statement(&alone, "bound"),
+            "after {path}"
+        );
+        assert_eq!(
+            argument_default(&held, "bound"),
+            argument_default(&alone, "bound"),
+            "after {path}"
+        );
+    }
+}
+
+/// The privileges `uuid_generate_v4` was installed with come from the server
+/// again only once the extension, an owner or a role changed.
+#[tokio::test]
+async fn installed_privileges_are_fetched_again_only_after_a_change() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE ROLE keeper;
+             CREATE EXTENSION \"uuid-ossp\" SCHEMA app;",
+        )
+        .expect("the extension is installed");
+    let queries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&queries);
+    connection.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+        if let InstrumentationEvent::StartQuery { query, .. } = event
+            && query.to_string().contains("acldefault('f'")
+        {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let mut shared = PgSharedObjects::default();
+    for (change, fetches) in [
+        ("SELECT 1", 1),
+        (
+            "CREATE FUNCTION app.own() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            0,
+        ),
+        ("ALTER FUNCTION app.uuid_generate_v4() OWNER TO keeper", 1),
+        ("ALTER ROLE keeper RENAME TO holder", 1),
+        ("SELECT 1", 0),
+        (
+            "ALTER EXTENSION \"uuid-ossp\" DROP FUNCTION app.uuid_nil()",
+            1,
+        ),
+        ("DROP EXTENSION \"uuid-ossp\"", 1),
+        ("DROP FUNCTION app.uuid_nil()", 0),
+        ("CREATE EXTENSION \"uuid-ossp\" SCHEMA app", 1),
+        (
+            "INSERT INTO pg_catalog.pg_init_privs \
+             SELECT oid, 'pg_proc'::regclass, 0, 'e', '{holder=X/holder}' FROM pg_catalog.pg_proc \
+             WHERE proname = 'uuid_generate_v4'",
+            1,
+        ),
+    ] {
+        connection
+            .batch_execute(change)
+            .expect("the change applies");
+        queries.store(0, Ordering::Relaxed);
+        let held = shared_rows(&mut connection, &mut shared)
+            .assemble(&mut PgSharedObjects::default())
+            .expect("the read assembles");
+        assert_eq!(queries.load(Ordering::Relaxed), fetches, "after {change}");
+        let alone =
+            PgDieselDatabase::try_from(rows(&mut connection)).expect("the rows assemble alone");
+        let [held, alone] = [&held, &alone].map(|database| {
+            database
+                .functions()
+                .map(|function| {
+                    let metadata = database
+                        .function_metadata(function)
+                        .expect("the function carries metadata");
+                    (function.oid(), metadata.extension_grants().to_vec())
+                })
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            held == alone,
+            "the installed privileges differ after {change}"
+        );
+    }
 }
 
 #[tokio::test]

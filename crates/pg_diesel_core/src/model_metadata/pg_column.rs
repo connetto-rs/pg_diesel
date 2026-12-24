@@ -1,6 +1,8 @@
 //! Submodule providing the `PgColumn` type, a table column as its
 //! `pg_attribute` row records it.
 
+use std::sync::Arc;
+
 use sql_traits::traits::IdentityGeneration;
 use sqlparser::ast::{Expr, GeneratedExpressionMode};
 
@@ -14,10 +16,10 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ColumnExpression {
     /// The expression the column defaults to.
-    Default(Expr),
+    Default(Arc<Expr>),
     /// The expression a generated column derives its value from, and
     /// whether the row stores the value.
-    Generated(Expr, GeneratedExpressionMode),
+    Generated(Arc<Expr>, GeneratedExpressionMode),
 }
 
 /// A table column with the declared type and foreign data wrapper options

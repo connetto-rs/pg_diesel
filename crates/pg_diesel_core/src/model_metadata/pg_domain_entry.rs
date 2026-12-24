@@ -6,7 +6,7 @@
 //! base by OID, and the typmod the declaration wrote is the domain's own
 //! `typtypmod`.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use diesel::{
     ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
@@ -16,7 +16,7 @@ use sqlparser::{ast::Expr, parser::ParserError};
 
 use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
-    database::CatalogCache,
+    database::{CatalogCache, ParsedTexts},
     model_metadata::{PgDataType, parse_printed_expression},
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_type::pg_type},
     shared::schema::pg_catalog::pg_constraint,
@@ -73,7 +73,7 @@ pub struct PgDomainEntry {
     /// wrote and the base it reaches.
     data_type: PgDataType,
     /// The expression the domain defaults to, as `pg_get_expr` prints it.
-    default_expression: Option<Expr>,
+    default_expression: Option<Arc<Expr>>,
     /// The `CHECK` constraints of the domain, in creation order.
     checks: Vec<PgDomainCheck>,
 }
@@ -86,7 +86,7 @@ pub struct PgDomainCheck {
     /// The stored name of the constraint, in exact case.
     name: String,
     /// The checked expression, as `pg_get_expr` prints it.
-    expression: Expr,
+    expression: Arc<Expr>,
 }
 
 impl PgDomainCheck {
@@ -137,7 +137,7 @@ impl PgDomainEntry {
     /// Returns the expression the domain defaults to, if any.
     #[must_use]
     pub fn default_expression(&self) -> Option<&Expr> {
-        self.default_expression.as_ref()
+        self.default_expression.as_deref()
     }
 
     /// Returns the `CHECK` constraints of the domain, in the order they were
@@ -147,7 +147,8 @@ impl PgDomainEntry {
         &self.checks
     }
 
-    /// Builds the domains `rows` holds, reading base types from `cache`.
+    /// Builds the domains `rows` holds, reading base types from `cache` and
+    /// parsing only the expressions `expressions` does not hold.
     ///
     /// A domain outside `schemas` whose base type the read left out is
     /// skipped, since no type can be built over it either.
@@ -161,6 +162,7 @@ impl PgDomainEntry {
         rows: DomainRows,
         cache: &CatalogCache,
         schemas: &[String],
+        expressions: &mut ParsedTexts<String, Expr>,
     ) -> Result<Vec<Self>, DomainDefinitionError> {
         let mut checks: HashMap<u32, Vec<(u32, String, String)>> = HashMap::new();
         for (domain, oid, name, printed) in rows.checks {
@@ -183,30 +185,35 @@ impl PgDomainEntry {
                     data_type,
                     default,
                     checks,
+                    expressions,
                 ))
             })
             .collect()
     }
 
     /// Builds the domain of the given OID, name and schema over `data_type`,
-    /// parsing its printed default and checks.
+    /// parsing its printed default and checks unless `expressions` holds
+    /// them.
     fn from_row(
         (oid, name, schema): (u32, String, String),
         data_type: PgDataType,
         default: Option<String>,
         checks: Vec<(u32, String, String)>,
+        expressions: &mut ParsedTexts<String, Expr>,
     ) -> Result<Self, DomainDefinitionError> {
-        let parse = |printed: String| {
-            parse_printed_expression(&printed).map_err(|source| {
-                DomainDefinitionError::UnparsableExpression {
-                    name: name.clone(),
-                    schema: schema.clone(),
-                    expression: printed,
-                    source,
-                }
-            })
+        let mut parse = |printed: String| {
+            expressions
+                .parsed(printed, |printed| parse_printed_expression(printed))
+                .map_err(
+                    |(expression, source)| DomainDefinitionError::UnparsableExpression {
+                        name: name.clone(),
+                        schema: schema.clone(),
+                        expression,
+                        source,
+                    },
+                )
         };
-        let default_expression = default.map(parse).transpose()?;
+        let default_expression = default.map(&mut parse).transpose()?;
         let checks = checks
             .into_iter()
             .map(|(oid, name, printed)| {
@@ -297,8 +304,13 @@ mod tests {
     #[test]
     fn an_unparsable_check_outside_the_read_schemas_names_its_domain() {
         let cache = CatalogCache::default().with_type(PgType::fixture(25, "text"));
-        let error = PgDomainEntry::from_rows(tag_rows("(VALUE <>"), &cache, &["app".to_owned()])
-            .expect_err("the check does not parse");
+        let error = PgDomainEntry::from_rows(
+            tag_rows("(VALUE <>"),
+            &cache,
+            &["app".to_owned()],
+            &mut ParsedTexts::default(),
+        )
+        .expect_err("the check does not parse");
         assert!(
             matches!(
                 &error,
@@ -315,6 +327,7 @@ mod tests {
             tag_rows("(VALUE <> 'none')"),
             &CatalogCache::default(),
             &["app".to_owned()],
+            &mut ParsedTexts::default(),
         )
         .expect_err("the base type is missing");
         assert!(
