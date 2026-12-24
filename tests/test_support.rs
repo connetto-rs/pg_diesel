@@ -787,6 +787,107 @@ fn a_cluster_stopped_under_a_lease_restarts_on_the_next_lease() {
     pool.stop_idle().expect("the clusters stop");
 }
 
+/// The name the container of the only slot of the pool in `dir` shares with
+/// its volume.
+fn container_name(dir: &Path) -> String {
+    let root = std::fs::read_dir(dir)
+        .expect("the pool directory")
+        .map(|entry| entry.expect("a pool root entry").path())
+        .next()
+        .expect("the pool root");
+    let containers = Command::new("docker")
+        .args(["ps", "--all", "--format", "{{.Names}}", "--filter"])
+        .arg(format!("label=pg_diesel.testdb={}", root.display()))
+        .output()
+        .expect("docker ps");
+    let name = String::from_utf8(containers.stdout).expect("a container name");
+    assert!(
+        !name.trim().is_empty(),
+        "no container of {}",
+        root.display()
+    );
+    name.trim().to_owned()
+}
+
+/// Waits until docker has reported every volume of `volumes` removed since
+/// `since`, whichever process removed it.
+fn wait_until_removed(volumes: &[String], since: Duration) {
+    let mut command = Command::new("docker");
+    command
+        .args(["events", "--filter", "event=destroy"])
+        .args(["--format", "{{.Actor.ID}}", "--since"])
+        .arg(since.as_secs().to_string());
+    for volume in volumes {
+        command.args(["--filter", &format!("volume={volume}")]);
+    }
+    let mut events = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the removal events");
+    let lines = BufReader::new(events.stdout.take().expect("the piped events")).lines();
+    let (sender, receiver) = mpsc::channel();
+    let mut left = volumes.to_vec();
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            left.retain(|volume| *volume != line);
+            if left.is_empty() {
+                let _ = sender.send(());
+                return;
+            }
+        }
+    });
+    let removed = receiver.recv_timeout(STOP_BOUND);
+    let _ = events.kill();
+    let _ = events.wait();
+    removed.expect("the volumes are removed within the bound");
+}
+
+#[test]
+fn a_new_container_removes_what_pools_of_deleted_directories_left() {
+    if matches!(ClusterSource::from_env(), ClusterSource::Native { .. }) {
+        return;
+    }
+    let [volume_left, container_left, kept] =
+        ["orphan_volume", "orphan_container", "kept_volume"].map(pool_dir);
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a time after the epoch");
+    let [volume, container, kept_volume] = [
+        ("orphan_volume", &volume_left),
+        ("orphan_container", &container_left),
+        ("kept_volume", &kept),
+    ]
+    .map(|(name, dir)| {
+        let pool = own_pool(name, 1);
+        let lease = pool.lease().expect("a lease");
+        let volume = container_name(dir);
+        if dir == &container_left {
+            stop_behind_the_pool(dir);
+            drop(lease);
+        } else {
+            drop(lease);
+            pool.stop_idle().expect("the clusters stop");
+        }
+        volume
+    });
+    for dir in [&volume_left, &container_left] {
+        std::fs::remove_dir_all(dir).expect("the pool directory is deleted");
+    }
+    let pool = own_pool(
+        "a_new_container_removes_what_pools_of_deleted_directories_left",
+        1,
+    );
+    drop(pool.lease().expect("a lease in a new container"));
+    pool.stop_idle().expect("the clusters stop");
+    wait_until_removed(&[volume, container], since);
+    let inspected = Command::new("docker")
+        .args(["volume", "inspect", &kept_volume])
+        .stdout(Stdio::null())
+        .status()
+        .expect("docker volume inspect");
+    assert!(inspected.success(), "the volume of a pool still there");
+}
+
 #[test]
 fn an_unusable_directory_or_program_is_reported() {
     let file = pool_dir("an_unusable_directory_or_program_is_reported");
