@@ -10,7 +10,10 @@ use std::{
 
 use sqlparser::ast::{CreateRule, Expr, Query};
 
-use super::{builtin_rows::BuiltinRows, extension_grant_rows::FunctionExtensionGrants};
+use super::{
+    builtin_rows::BuiltinRows, extension_grant_rows::FunctionExtensionGrants,
+    partial_read::HeldRead,
+};
 use crate::model_metadata::{BoundBody, IndexKeys, PrintedDefinition};
 
 /// The Rust type of an object, and the hash of what identifies it among the
@@ -40,6 +43,13 @@ impl<K: Eq + Hash, T> ParsedTexts<K, T> {
     /// Starts a read, which takes over the parses of the last one.
     fn begin_read(&mut self) {
         self.previous = mem::take(&mut self.current);
+    }
+
+    /// Forgets the parses nothing but this value holds.
+    fn sweep(&mut self) {
+        self.previous.clear();
+        self.current
+            .retain(|_, parsed| Arc::strong_count(parsed) > 1);
     }
 
     /// Returns what this read or the last one parsed from `printed`, and
@@ -82,11 +92,10 @@ impl<K: Eq + Hash, T> ParsedTexts<K, T> {
     }
 }
 
-/// The objects of the last catalog read assembled with
-/// [`PgCatalogRows::assemble`](super::PgCatalogRows::assemble), which the
-/// next one holds again where it reads them unchanged, and the rows of
-/// `PostgreSQL`'s own objects, which
-/// [`PgDieselDatabaseBuilder::fetch_shared`](super::PgDieselDatabaseBuilder::fetch_shared)
+/// The last database
+/// [`PgDieselDatabaseBuilder::read_shared`](super::PgDieselDatabaseBuilder::read_shared)
+/// read, with its objects, which the next read holds again where it reads
+/// them unchanged, and the rows of `PostgreSQL`'s own objects, which it
 /// reads again only after they changed.
 ///
 /// Reads of one database taken around a statement differ in the few objects
@@ -121,6 +130,9 @@ pub struct PgSharedObjects {
     /// The privileges extensions installed their functions with, once a read
     /// fetched them.
     pub(super) function_extension_grants: Option<FunctionExtensionGrants>,
+    /// The last database read whole or in part, with what the next read
+    /// needs to read only what changed.
+    pub(super) held: Option<HeldRead>,
 }
 
 impl PgSharedObjects {
@@ -137,8 +149,24 @@ impl PgSharedObjects {
         self.rules.begin_read();
     }
 
-    /// Returns the last read's object under `key` when it equals `object`,
-    /// and `object` otherwise.
+    /// Forgets the objects and parses nothing but this value holds, once a
+    /// partial read replaced them.
+    pub(super) fn sweep(&mut self) {
+        self.previous.clear();
+        self.current
+            .retain(|_, object| Arc::strong_count(object) > 1);
+        self.policy_expressions.sweep();
+        self.expressions.sweep();
+        self.index_keys.sweep();
+        self.argument_defaults.sweep();
+        self.trigger_conditions.sweep();
+        self.bound_bodies.sweep();
+        self.view_queries.sweep();
+        self.rules.sweep();
+    }
+
+    /// Returns the object under `key` this read or the last one holds when
+    /// it equals `object`, and `object` otherwise.
     ///
     /// The key only selects what to compare, so two objects of one key cost
     /// sharing and nothing else.
@@ -148,6 +176,14 @@ impl PgSharedObjects {
     {
         let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
         let key = (TypeId::of::<T>(), hash);
+        if let Some(held) = self
+            .current
+            .get(&key)
+            .and_then(|held| Arc::clone(held).downcast::<T>().ok())
+            .filter(|held| **held == object)
+        {
+            return held;
+        }
         let shared = self
             .previous
             .remove(&key)

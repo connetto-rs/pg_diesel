@@ -60,6 +60,21 @@ pub(super) fn load_scope(
         .load::<PgProc>(conn)
 }
 
+/// Loads the `pg_proc` rows of the OIDs `functions` except the procedures.
+pub(super) fn load_oids(
+    conn: &mut PgConnection,
+    functions: &[u32],
+) -> Result<Vec<PgProc>, diesel::result::Error> {
+    use crate::schema::pg_catalog::pg_proc::pg_proc;
+    pg_proc::table
+        .filter(pg_proc::oid.eq_any(functions))
+        .filter(pg_proc::prokind.ne("p"))
+        .order_by(pg_proc::proname.asc())
+        .then_order_by(pg_proc::oid.asc())
+        .select(PgProc::as_select())
+        .load::<PgProc>(conn)
+}
+
 /// Loads the `EXECUTE` grants of every function among `functions`, or of
 /// every function when `None`, whose `pg_proc.proacl` is set, at least one
 /// row per such function.

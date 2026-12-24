@@ -26,8 +26,11 @@ mod acl_table_grant;
 pub use acl_table_grant::AclTableGrant;
 mod builtin_rows;
 pub(crate) use builtin_rows::RowScope;
+mod assembly;
 mod catalog_cache;
 mod catalog_reach;
+mod catalog_versions;
+mod partial_read;
 pub(crate) use catalog_cache::catalog_origin;
 pub use catalog_cache::{CatalogCache, CompositeAttribute, FIRST_NORMAL_OBJECT_ID};
 mod extension_grant_rows;
@@ -50,7 +53,9 @@ pub use catalog_rows::{CATALOG_ROWS_FORMAT_VERSION, PgCatalogRows, PgCatalogRows
 /// Loaded operator, cast and type catalogs, including an explicitly loaded empty catalog.
 #[derive(Debug, Default)]
 pub struct PgCatalogMetadata {
-    /// Every function the database lists, by OID.
+    /// The functions `initdb` creates, by OID.
+    builtin_functions: Arc<HashMap<u32, Arc<PgFunction>>>,
+    /// Every other function the database lists, by OID.
     functions: Arc<HashMap<u32, Arc<PgFunction>>>,
     /// The operator signatures loaded from `pg_operator`.
     operators: Arc<Vec<PgOperatorEntry>>,
@@ -59,9 +64,9 @@ pub struct PgCatalogMetadata {
     /// The conversion facts loaded from `pg_type`.
     types: type_facts::PgTypeCatalog,
     /// Every domain a type may name, sorted by schema and name.
-    domains: Box<[CatalogDomain]>,
+    domains: Arc<[CatalogDomain]>,
     /// The node trees and identities captured for stored expressions.
-    pub(crate) stored: crate::model_metadata::StoredExpressions,
+    pub(crate) stored: Arc<crate::model_metadata::StoredExpressions>,
     /// The catalog rows the read built its data types from, which types
     /// written in statement text are built from too.
     cache: CatalogCache,
@@ -83,7 +88,10 @@ struct CatalogDomain {
 impl PgCatalogMetadata {
     /// Returns the function `oid` identifies, the one the database lists.
     pub(crate) fn function(&self, oid: u32) -> Option<&PgFunction> {
-        self.functions.get(&oid).map(Arc::as_ref)
+        self.functions
+            .get(&oid)
+            .or_else(|| self.builtin_functions.get(&oid))
+            .map(Arc::as_ref)
     }
 
     /// Returns the domain stored under `schema` and `name`.

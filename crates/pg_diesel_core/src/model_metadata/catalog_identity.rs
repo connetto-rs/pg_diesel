@@ -32,8 +32,9 @@ pub(crate) struct CatalogObjects<'a> {
     namespaces: HashMap<u32, Arc<str>>,
     /// The interned type identities, by OID.
     types: HashMap<u32, Arc<CatalogIdentity>>,
-    /// The exact loaded functions, by OID.
-    functions: &'a HashMap<u32, Arc<PgFunction>>,
+    /// The exact loaded functions, by OID, those `initdb` creates and the
+    /// others.
+    functions: [&'a HashMap<u32, Arc<PgFunction>>; 2],
     /// The objects of the last read.
     pub(crate) shared: &'a mut PgSharedObjects,
 }
@@ -42,7 +43,7 @@ impl<'a> CatalogObjects<'a> {
     /// Resolves operators and casts against the loaded `functions`, by OID.
     pub(crate) fn new(
         cache: &'a CatalogCache,
-        functions: &'a HashMap<u32, Arc<PgFunction>>,
+        functions: [&'a HashMap<u32, Arc<PgFunction>>; 2],
         shared: &'a mut PgSharedObjects,
     ) -> Self {
         Self {
@@ -84,6 +85,9 @@ impl<'a> CatalogObjects<'a> {
 
     /// Returns the exact loaded function referenced by an OID.
     pub(crate) fn function(&self, oid: u32) -> Option<Arc<PgFunction>> {
-        self.functions.get(&oid).map(Arc::clone)
+        self.functions
+            .iter()
+            .find_map(|functions| functions.get(&oid))
+            .map(Arc::clone)
     }
 }

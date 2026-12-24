@@ -56,6 +56,13 @@ pub struct RuleRow {
     source_schemas: Vec<String>,
 }
 
+impl RuleRow {
+    /// Returns the schema and the name of the relation the rule is on.
+    pub(crate) fn relation(&self) -> (&str, &str) {
+        (&self.nspname, &self.relname)
+    }
+}
+
 /// The `pg_depend` rows of the `pg_rewrite` row.
 macro_rules! rule_dependencies {
     () => {

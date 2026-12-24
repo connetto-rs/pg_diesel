@@ -96,6 +96,19 @@ impl PgProc {
         cached_queries::load_scope(conn, scope)
     }
 
+    /// Loads the `pg_proc` rows of the OIDs `functions` except the
+    /// procedures, ordered by name and OID.
+    ///
+    /// # Errors
+    ///
+    /// * If the database query fails.
+    pub(crate) fn load_oids(
+        conn: &mut PgConnection,
+        functions: &[u32],
+    ) -> Result<Vec<PgProc>, diesel::result::Error> {
+        cached_queries::load_oids(conn, functions)
+    }
+
     /// Loads one entry per `EXECUTE` grant `pg_proc.proacl` records, for
     /// every function among `functions`, every function when `None`.
     ///

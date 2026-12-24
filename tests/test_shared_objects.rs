@@ -40,6 +40,17 @@ fn rows(connection: &mut PgConnection) -> PgCatalogRows {
         .expect("the catalog is read")
 }
 
+/// The database of the `app` schema, read beside the objects of the reads
+/// before.
+fn read_shared(connection: &mut PgConnection, shared: &mut PgSharedObjects) -> PgDieselDatabase {
+    PgDieselDatabaseBuilder::default()
+        .connection(connection)
+        .catalog("postgres")
+        .schemas(["app"])
+        .read_shared(shared)
+        .expect("the catalog is read")
+}
+
 /// The table `name` of `database`.
 fn table<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database PgTable {
     database
@@ -84,9 +95,7 @@ async fn policies_of_one_text_hold_one_tree() {
         .expect("the schema is created");
 
     let mut shared = PgSharedObjects::default();
-    let before = rows(&mut connection)
-        .assemble(&mut shared)
-        .expect("the first read assembles");
+    let before = read_shared(&mut connection, &mut shared);
     let tree = using(&before, "first");
     assert_eq!(tree.to_string(), "(amount > 1)");
     assert!(ptr::eq(tree, using(&before, "second")));
@@ -105,9 +114,7 @@ async fn policies_of_one_text_hold_one_tree() {
              ALTER POLICY rewritten ON app.two USING (amount > 2);",
         )
         .expect("the policies change");
-    let after = rows(&mut connection)
-        .assemble(&mut shared)
-        .expect("the second read assembles");
+    let after = read_shared(&mut connection, &mut shared);
     // `first` applies to another role now, yet its text is the one read before.
     assert!(ptr::eq(tree, using(&after, "first")));
     assert!(ptr::eq(tree, using(&after, "second")));
@@ -232,11 +239,7 @@ async fn a_changed_object_keeps_the_tree_of_its_unchanged_text() {
         )
         .expect("the schema is created");
     let mut shared = PgSharedObjects::default();
-    let mut read = |connection: &mut PgConnection| {
-        rows(connection)
-            .assemble(&mut shared)
-            .expect("the read assembles")
-    };
+    let mut read = |connection: &mut PgConnection| read_shared(connection, &mut shared);
     let before = read(&mut connection);
 
     connection
@@ -360,11 +363,7 @@ async fn a_changed_table_keeps_the_trees_of_its_unchanged_texts() {
         )
         .expect("the schema is created");
     let mut shared = PgSharedObjects::default();
-    let mut read = |connection: &mut PgConnection| {
-        rows(connection)
-            .assemble(&mut shared)
-            .expect("the read assembles")
-    };
+    let mut read = |connection: &mut PgConnection| read_shared(connection, &mut shared);
     let before = read(&mut connection);
 
     connection
@@ -445,9 +444,7 @@ async fn a_read_under_another_path_answers_as_one_alone() {
         "SET search_path = public",
     ] {
         connection.batch_execute(path).expect("the path changes");
-        let held = rows(&mut connection)
-            .assemble(&mut shared)
-            .expect("the read assembles");
+        let held = read_shared(&mut connection, &mut shared);
         let alone =
             PgDieselDatabase::try_from(rows(&mut connection)).expect("the rows assemble alone");
         for name in ["titles", "classes"] {
@@ -520,9 +517,7 @@ async fn installed_privileges_are_fetched_again_only_after_a_change() {
             .batch_execute(change)
             .expect("the change applies");
         queries.store(0, Ordering::Relaxed);
-        let held = shared_rows(&mut connection, &mut shared)
-            .assemble(&mut PgSharedObjects::default())
-            .expect("the read assembles");
+        let held = read_shared(&mut connection, &mut shared);
         assert_eq!(queries.load(Ordering::Relaxed), fetches, "after {change}");
         let alone =
             PgDieselDatabase::try_from(rows(&mut connection)).expect("the rows assemble alone");
@@ -558,18 +553,14 @@ async fn consecutive_reads_hold_unchanged_objects_once() {
         .expect("the schema is created");
 
     let mut shared = PgSharedObjects::default();
-    let first = rows(&mut connection)
-        .assemble(&mut shared)
-        .expect("the first read assembles");
+    let first = read_shared(&mut connection, &mut shared);
     connection
         .batch_execute(
             "CREATE TABLE app.added (id int);
              ALTER TABLE app.altered ADD COLUMN note text;",
         )
         .expect("the schema changes");
-    let second = rows(&mut connection)
-        .assemble(&mut shared)
-        .expect("the second read assembles");
+    let second = read_shared(&mut connection, &mut shared);
 
     assert!(ptr::eq(table(&first, "kept"), table(&second, "kept")));
     let [held, read] = [&first, &second].map(|database| {
@@ -600,30 +591,21 @@ async fn consecutive_reads_hold_unchanged_objects_once() {
     assert!(!ptr::eq(table(&alone, "kept"), table(&second, "kept")));
 }
 
-/// The catalog rows of the `app` schema, those of the built-in objects taken
-/// from `shared` where it still holds them.
-fn shared_rows(connection: &mut PgConnection, shared: &mut PgSharedObjects) -> PgCatalogRows {
-    PgDieselDatabaseBuilder::default()
-        .connection(connection)
-        .catalog("postgres")
-        .schemas(["app"])
-        .fetch_shared(shared)
-        .expect("the catalog is read")
-}
-
-/// Sorts every list of rows in `value`, which the server returns in no order
-/// unless its query asks for one.
+/// What `database` answers about each of its functions and tables, with
+/// their metadata.
 #[cfg(feature = "serde")]
-fn sort_rows(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(fields) => fields.values_mut().for_each(sort_rows),
-        serde_json::Value::Array(rows)
-            if rows.iter().all(|row| row.is_array() || row.is_object()) =>
-        {
-            rows.sort_by_cached_key(ToString::to_string);
-        }
-        _ => {}
-    }
+fn answers(database: &PgDieselDatabase) -> Vec<String> {
+    let mut answers: Vec<String> = database
+        .functions()
+        .map(|function| format!("{function:?} {:?}", database.function_metadata(function)))
+        .chain(
+            database
+                .tables()
+                .map(|table| format!("{table:?} {:?}", database.table_metadata(table))),
+        )
+        .collect();
+    answers.sort_unstable();
+    answers
 }
 
 /// Each change alters a row of one built-in object, or how the server prints
@@ -649,13 +631,11 @@ async fn a_read_sharing_builtin_rows_answers_as_a_whole_one() {
 
     let mut shared = PgSharedObjects::default();
     let mut answers_alike = |connection: &mut PgConnection, state: &str| {
-        let [mut shared, mut whole] = [shared_rows(connection, &mut shared), rows(connection)]
-            .map(|rows| serde_json::to_value(rows).expect("the rows serialize"));
-        sort_rows(&mut shared);
-        sort_rows(&mut whole);
-        for (kind, rows) in whole.as_object().expect("the rows are named") {
-            assert!(shared[kind] == *rows, "{kind} differ {state}");
-        }
+        let held = answers(&read_shared(connection, &mut shared));
+        let whole = answers(
+            &PgDieselDatabase::try_from(rows(connection)).expect("the rows assemble alone"),
+        );
+        assert!(held == whole, "the reads differ {state}");
     };
     answers_alike(&mut connection, "at first");
     answers_alike(&mut connection, "with nothing changed");
@@ -683,6 +663,49 @@ async fn a_read_sharing_builtin_rows_answers_as_a_whole_one() {
     }
 }
 
+/// A read that failed and a read of selected tables leave nothing a later
+/// read answers from.
+#[cfg(feature = "serde")]
+#[tokio::test]
+async fn a_read_after_a_failed_or_a_selected_one_answers_as_a_whole_one() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute("CREATE SCHEMA app; CREATE TABLE app.first (id int);")
+        .expect("the schema is created");
+    let mut shared = PgSharedObjects::default();
+    read_shared(&mut connection, &mut shared);
+
+    let assert_alike =
+        |connection: &mut PgConnection, shared: &mut PgSharedObjects, state: &str| {
+            let held = answers(&read_shared(connection, shared));
+            let whole = answers(
+                &PgDieselDatabase::try_from(rows(connection)).expect("the rows assemble alone"),
+            );
+            assert!(held == whole, "the reads differ {state}");
+        };
+    // No schema to read.
+    PgDieselDatabaseBuilder::default()
+        .connection(&mut connection)
+        .catalog("postgres")
+        .read_shared(&mut shared)
+        .expect_err("a read of no schema fails");
+    connection
+        .batch_execute("CREATE TABLE app.second (id int);")
+        .expect("the table is created");
+    assert_alike(&mut connection, &mut shared, "after a failed read");
+
+    let selected = PgDieselDatabaseBuilder::default()
+        .connection(&mut connection)
+        .catalog("postgres")
+        .schemas(["app"])
+        .tables([("app", "first")])
+        .read_shared(&mut shared)
+        .expect("the selected table is read");
+    let names: Vec<&str> = selected.tables().map(TableLike::table_name).collect();
+    assert_eq!(names, ["first"]);
+    assert_alike(&mut connection, &mut shared, "after a selected read");
+}
+
 /// The built-in rows take queries of their own only when a read fetches
 /// them.
 #[tokio::test]
@@ -702,23 +725,29 @@ async fn builtin_rows_are_fetched_again_only_after_a_change() {
     let mut shared = PgSharedObjects::default();
     let mut read = |connection: &mut PgConnection| {
         queries.store(0, Ordering::Relaxed);
-        shared_rows(connection, &mut shared);
+        read_shared(connection, &mut shared);
         queries.load(Ordering::Relaxed)
     };
+    // A schema changes what every object answers, so each read below but
+    // the one after a change of a built-in object reads all the rows of
+    // the other objects.
     let fetching = read(&mut connection);
     connection
-        .batch_execute("CREATE TABLE app.added (id int);")
-        .expect("the table is created");
+        .batch_execute("CREATE SCHEMA added;")
+        .expect("the schema is created");
     read(&mut connection);
     connection
-        .batch_execute("DROP TABLE app.added;")
-        .expect("the table is dropped");
+        .batch_execute("DROP SCHEMA added;")
+        .expect("the schema is dropped");
     let holding = read(&mut connection);
     assert!(holding < fetching, "{holding} queries against {fetching}");
     connection
         .batch_execute("ALTER FUNCTION pg_catalog.abs(int) COST 7;")
         .expect("the built-in function changes");
     assert_eq!(read(&mut connection), fetching);
+    connection
+        .batch_execute("CREATE SCHEMA added;")
+        .expect("the schema is created");
     assert_eq!(read(&mut connection), holding);
 }
 
@@ -831,10 +860,8 @@ async fn owned_objects_answer_the_relation_they_belong_to() {
             .connection(connection)
             .catalog("postgres")
             .schemas(["app", "extra"])
-            .fetch()
+            .read_shared(&mut shared)
             .expect("the catalog is read")
-            .assemble(&mut shared)
-            .expect("the read assembles")
     };
     let expected = |table: &str, view: &str| {
         [
@@ -865,4 +892,41 @@ async fn owned_objects_answer_the_relation_they_belong_to() {
         owners(&read(&mut connection)),
         expected("app.papers", "app.y")
     );
+}
+
+/// A read after a statement changing one table runs fewer queries than a
+/// whole read of the same state.
+#[tokio::test]
+async fn a_read_after_a_table_change_runs_fewer_queries_than_a_whole_one() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.notes (id int PRIMARY KEY, body text);
+             CREATE TABLE app.kept (id int);",
+        )
+        .expect("the schema is created");
+    let queries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&queries);
+    connection.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+        if matches!(event, InstrumentationEvent::StartQuery { .. }) {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut shared = PgSharedObjects::default();
+    read_shared(&mut connection, &mut shared);
+    connection
+        .batch_execute("ALTER TABLE app.notes ADD COLUMN title text;")
+        .expect("the table changes");
+    queries.store(0, Ordering::Relaxed);
+    let partial = read_shared(&mut connection, &mut shared);
+    let partial_queries = queries.load(Ordering::Relaxed);
+    queries.store(0, Ordering::Relaxed);
+    let whole = PgDieselDatabase::try_from(rows(&mut connection)).expect("the rows assemble");
+    let whole_queries = queries.load(Ordering::Relaxed);
+    assert!(
+        partial_queries < whole_queries,
+        "{partial_queries} queries against {whole_queries}"
+    );
+    assert_eq!(columns(&partial, "notes"), columns(&whole, "notes"));
 }

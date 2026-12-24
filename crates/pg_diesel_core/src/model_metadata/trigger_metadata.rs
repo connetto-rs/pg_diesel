@@ -117,6 +117,13 @@ pub struct TriggerRow {
     pub(crate) description: Option<String>,
 }
 
+impl TriggerRow {
+    /// Returns the schema and the name of the relation the trigger is on.
+    pub(crate) fn relation(&self) -> (&str, &str) {
+        (&self.nspname, &self.relname)
+    }
+}
+
 /// What stopped a `pg_trigger` row from becoming a [`TriggerMetadata`].
 #[derive(Debug, thiserror::Error)]
 pub enum TriggerDefinitionError {
