@@ -6,7 +6,7 @@ use std::{collections::HashSet, fs, ptr};
 use diesel::connection::{AnsiTransactionManager, TransactionManager};
 use pg_diesel::{
     database::PgSharedObjects,
-    model_metadata::PgFunction,
+    model_metadata::{IndexMetadata, IndexedRelation, PgFunction},
     sql_traits::traits::{FunctionLike, PolicyLike, TableLike},
     sqlparser::{
         keywords::Keyword,
@@ -87,6 +87,87 @@ fn hold<'database>(
     held.extend(reached.map(|function| (holder.to_owned(), function)));
 }
 
+/// An index by its name, its comment and the functions its metadata holds.
+type IndexFacts<'database> = (
+    &'database str,
+    Option<&'database str>,
+    Vec<&'database PgFunction>,
+);
+
+/// Returns what `metadata` holds of the index `name`.
+fn index_facts<'database, Relation: IndexedRelation>(
+    name: &'database str,
+    metadata: Option<&'database IndexMetadata<Relation>>,
+) -> IndexFacts<'database> {
+    let metadata = metadata.expect("the index carries metadata");
+    let functions = metadata.expression_calls().functions();
+    let functions = functions.chain(metadata.predicate_calls().functions());
+    (name, metadata.description(), functions.collect())
+}
+
+/// Returns every index of `database`.
+fn every_index(database: &PgDieselDatabase) -> Vec<IndexFacts<'_>> {
+    let mut found = Vec::new();
+    for table in database.tables() {
+        for index in table
+            .unique_indices(database)
+            .expect("the table is in the database")
+        {
+            found.push(index_facts(
+                index.name(),
+                database.unique_index_metadata(index),
+            ));
+        }
+        for index in table
+            .exclusion_indices(database)
+            .expect("the table is in the database")
+        {
+            found.push(index_facts(
+                index.name(),
+                database.exclusion_index_metadata(index),
+            ));
+        }
+    }
+    for index in database.indexes() {
+        found.push(index_facts(index.name(), database.index_metadata(index)));
+    }
+    for index in database.materialized_view_indexes() {
+        found.push(index_facts(
+            index.name(),
+            database.materialized_view_index_metadata(index),
+        ));
+    }
+    found
+}
+
+/// Returns the comments on the indexes, the domains and the domain checks of
+/// `database`.
+fn descriptions(database: &PgDieselDatabase) -> Vec<String> {
+    let mut found: Vec<String> = every_index(database)
+        .into_iter()
+        .map(|(name, description, _)| format!("index {name} {description:?}"))
+        .collect();
+    for domain in database.domains() {
+        let metadata = database
+            .domain_metadata(domain)
+            .expect("the domain carries metadata");
+        found.push(format!(
+            "domain {} {:?}",
+            domain.name(),
+            metadata.description()
+        ));
+        found.extend((0..metadata.check_calls().len()).map(|position| {
+            format!(
+                "check {position} of domain {} {:?}",
+                domain.name(),
+                metadata.check_description(position)
+            )
+        }));
+    }
+    found.sort_unstable();
+    found
+}
+
 /// Returns every function a metadata of `database` holds that is not the
 /// one the database lists, and every policy a role holds that is not.
 fn unlisted_held_objects(database: &PgDieselDatabase) -> Vec<String> {
@@ -118,13 +199,8 @@ fn unlisted_held_objects(database: &PgDieselDatabase) -> Vec<String> {
             );
         }
     }
-    for index in database.indexes() {
-        let metadata = database
-            .index_metadata(index)
-            .expect("the index carries metadata");
-        let holder = format!("index {}", index.name());
-        hold(&mut held, &holder, metadata.expression_calls().functions());
-        hold(&mut held, &holder, metadata.predicate_calls().functions());
+    for (index, _, functions) in every_index(database) {
+        hold(&mut held, &format!("index {index}"), functions.into_iter());
     }
     for policy in database.policies() {
         let metadata = database
@@ -165,9 +241,10 @@ fn unlisted_held_objects(database: &PgDieselDatabase) -> Vec<String> {
 }
 
 /// Returns the functions, the grants and the policies of each role of
-/// `database` in the order it lists them, by kind.
-fn listings(database: &PgDieselDatabase) -> [(&'static str, Vec<String>); 4] {
+/// `database` in the order it lists them, and its [`descriptions`], by kind.
+fn listings(database: &PgDieselDatabase) -> [(&'static str, Vec<String>); 5] {
     [
+        ("description", descriptions(database)),
         (
             "function",
             database
@@ -491,6 +568,31 @@ const CASES: &[(&str, &[&str])] = &[
             "CREATE RULE quiet AS ON DELETE TO app.notes DO INSTEAD NOTHING",
             "DROP RULE quiet ON app.notes",
             "DROP VIEW app.tags",
+        ],
+    ),
+    (
+        "functions called by indexes and domains",
+        &[
+            "CREATE DOMAIN app.even AS int DEFAULT app.double(1) \
+             CONSTRAINT doubled CHECK (app.double(value) > 0)",
+            "COMMENT ON DOMAIN app.even IS 'Even'",
+            "COMMENT ON CONSTRAINT doubled ON DOMAIN app.even IS 'Doubled'",
+            "CREATE MATERIALIZED VIEW app.snapshot AS SELECT id, amount FROM app.items",
+            "CREATE INDEX snapshot_double ON app.snapshot (app.double(id)) \
+             WHERE app.double(amount) > 0",
+            "COMMENT ON INDEX app.snapshot_double IS 'Snapshot'",
+            "CREATE UNIQUE INDEX items_unique ON app.items (app.double(id))",
+            "COMMENT ON INDEX app.items_unique IS 'Unique'",
+            "ALTER TABLE app.items ADD CONSTRAINT items_excluded \
+             EXCLUDE USING btree (app.double(id) WITH =)",
+            "COMMENT ON INDEX app.items_excluded IS 'Excluded'",
+            "COMMENT ON INDEX app.items_double IS 'Plain'",
+            "ALTER FUNCTION app.double(int) COST 7",
+            "ALTER FUNCTION app.double(int) OWNER TO reader",
+            "CREATE OR REPLACE FUNCTION app.double(amount int) RETURNS int LANGUAGE sql IMMUTABLE \
+             RETURN amount + amount",
+            "CREATE FUNCTION app.double(amount bigint) RETURNS bigint LANGUAGE sql IMMUTABLE \
+             RETURN amount * 2",
         ],
     ),
     (

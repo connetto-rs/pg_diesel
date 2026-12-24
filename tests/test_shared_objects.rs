@@ -663,6 +663,49 @@ async fn a_read_sharing_builtin_rows_answers_as_a_whole_one() {
     }
 }
 
+/// A read that failed and a read of selected tables leave nothing a later
+/// read answers from.
+#[cfg(feature = "serde")]
+#[tokio::test]
+async fn a_read_after_a_failed_or_a_selected_one_answers_as_a_whole_one() {
+    let (_container, mut connection) = server().await;
+    connection
+        .batch_execute("CREATE SCHEMA app; CREATE TABLE app.first (id int);")
+        .expect("the schema is created");
+    let mut shared = PgSharedObjects::default();
+    read_shared(&mut connection, &mut shared);
+
+    let assert_alike =
+        |connection: &mut PgConnection, shared: &mut PgSharedObjects, state: &str| {
+            let held = answers(&read_shared(connection, shared));
+            let whole = answers(
+                &PgDieselDatabase::try_from(rows(connection)).expect("the rows assemble alone"),
+            );
+            assert!(held == whole, "the reads differ {state}");
+        };
+    // No schema to read.
+    PgDieselDatabaseBuilder::default()
+        .connection(&mut connection)
+        .catalog("postgres")
+        .read_shared(&mut shared)
+        .expect_err("a read of no schema fails");
+    connection
+        .batch_execute("CREATE TABLE app.second (id int);")
+        .expect("the table is created");
+    assert_alike(&mut connection, &mut shared, "after a failed read");
+
+    let selected = PgDieselDatabaseBuilder::default()
+        .connection(&mut connection)
+        .catalog("postgres")
+        .schemas(["app"])
+        .tables([("app", "first")])
+        .read_shared(&mut shared)
+        .expect("the selected table is read");
+    let names: Vec<&str> = selected.tables().map(TableLike::table_name).collect();
+    assert_eq!(names, ["first"]);
+    assert_alike(&mut connection, &mut shared, "after a selected read");
+}
+
 /// The built-in rows take queries of their own only when a read fetches
 /// them.
 #[tokio::test]
