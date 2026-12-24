@@ -406,6 +406,7 @@ impl Table {
                     PgIndexEntry::from_catalog(
                         row,
                         self.table_schema.clone(),
+                        self.table_name.clone(),
                         &attributes,
                         constraint,
                     )?,
@@ -418,7 +419,13 @@ impl Table {
             } else {
                 sql_metadata.add_index(shared.share(
                     row.index.indexrelid,
-                    PgIndexEntry::from_catalog(row, self.table_schema.clone(), &attributes, None)?,
+                    PgIndexEntry::from_catalog(
+                        row,
+                        self.table_schema.clone(),
+                        self.table_name.clone(),
+                        &attributes,
+                        None,
+                    )?,
                 ));
             }
         }

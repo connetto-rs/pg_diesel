@@ -897,8 +897,13 @@ impl PgCatalogRows {
             let attributes = view_attributes.remove(&oid).unwrap_or_default();
             for row in view_indices.remove(&oid).unwrap_or_default() {
                 // A materialized view carries no constraint for an index to back.
-                let index =
-                    PgIndexEntry::from_catalog(row, view.schema().to_owned(), &attributes, None)?;
+                let index = PgIndexEntry::from_catalog(
+                    row,
+                    view.schema().to_owned(),
+                    view.name().to_owned(),
+                    &attributes,
+                    None,
+                )?;
                 let description = relation_descriptions.remove(&index.oid());
                 let metadata =
                     index_metadata(&index, &view, description, &functions_by_name, &search_path);

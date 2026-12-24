@@ -223,14 +223,39 @@ impl SchemaProfile for PgDieselProfile {
                 }
             }
             OwnedObject::ColumnGrant(grant) => sink(grant.relation_name()),
-            OwnedObject::Column(_)
-            | OwnedObject::Index(_)
-            | OwnedObject::MaterializedViewIndex(_)
-            | OwnedObject::UniqueIndex(_)
-            | OwnedObject::ExclusionIndex(_)
-            | OwnedObject::ForeignKey(_)
-            | OwnedObject::CheckConstraint(_) => {}
+            OwnedObject::Column(column) => sink(column.table_name()),
+            OwnedObject::Index(index)
+            | OwnedObject::UniqueIndex(index)
+            | OwnedObject::ExclusionIndex(index) => {
+                sink(index.name());
+                sink(index.relation_name());
+            }
+            OwnedObject::MaterializedViewIndex(index) => {
+                sink(index.name());
+                sink(index.relation_name());
+            }
+            OwnedObject::ForeignKey(key) => sink(&key.model().table_name),
+            OwnedObject::CheckConstraint(constraint) => sink(constraint.table().name()),
         }
+    }
+
+    fn owner(object: OwnedObject<'_, Self>) -> Option<(Option<&str>, &str)> {
+        let (schema, name) = match object {
+            OwnedObject::Column(column) => (column.table_schema(), column.table_name()),
+            OwnedObject::Index(index)
+            | OwnedObject::UniqueIndex(index)
+            | OwnedObject::ExclusionIndex(index) => (index.schema(), index.relation_name()),
+            OwnedObject::MaterializedViewIndex(index) => (index.schema(), index.relation_name()),
+            OwnedObject::ForeignKey(key) => {
+                let model = key.model();
+                (model.table_schema.as_str(), model.table_name.as_str())
+            }
+            OwnedObject::CheckConstraint(constraint) => {
+                (constraint.table().schema(), constraint.table().name())
+            }
+            OwnedObject::TableGrant(_) | OwnedObject::ColumnGrant(_) => return None,
+        };
+        Some((Some(schema), name))
     }
 }
 
