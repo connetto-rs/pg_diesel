@@ -454,9 +454,11 @@ fn referential_rule(action: &str) -> String {
 /// `version`, each with what `information_schema.referential_constraints`
 /// derives from it.
 ///
-/// The unique constraint the view pairs with a key, through the index the
-/// key depends on, is looked up once per key and joined. The limit is
-/// quoted because `PostgreSQL` would look up a cast to `bigint` for a bare `1`.
+/// The view pairs a key with the unique constraint owning the index the key
+/// depends on, which both record in `conindid`. An index backs at most one
+/// constraint, and the limit only keeps the rows in the order of the keys. It
+/// is quoted because `PostgreSQL` would look up a cast to `bigint` for a bare
+/// `1`.
 fn foreign_key_rows(version: ServerVersion) -> String {
     format!(
         "SELECT foreign_key.conrelid AS table_oid, foreign_key.conname::text AS name, \
@@ -484,24 +486,13 @@ fn foreign_key_rows(version: ServerVersion) -> String {
          ON constraint_namespace.oid = foreign_key.connamespace \
          LEFT JOIN LATERAL (SELECT {unique_schema}::text AS schema, \
              candidate.conname::text AS name \
-             FROM pg_catalog.pg_depend AS key_dependency \
-             INNER JOIN pg_catalog.pg_depend AS index_dependency \
-             ON index_dependency.refclassid = 'pg_catalog.pg_constraint'::regclass \
-             AND index_dependency.classid = 'pg_catalog.pg_class'::regclass \
-             AND index_dependency.objid = key_dependency.refobjid \
-             AND index_dependency.objsubid = 0 \
-             AND index_dependency.deptype = 'i' \
-             INNER JOIN pg_catalog.pg_constraint AS candidate \
-             ON candidate.oid = index_dependency.refobjid \
-             AND candidate.contype IN ('p', 'u') \
-             AND candidate.conrelid = foreign_key.confrelid \
+             FROM pg_catalog.pg_constraint AS candidate \
              INNER JOIN pg_catalog.pg_namespace AS unique_namespace \
              ON unique_namespace.oid = candidate.connamespace \
-             WHERE key_dependency.objid = foreign_key.oid \
-             AND key_dependency.classid = 'pg_catalog.pg_constraint'::regclass \
-             AND key_dependency.refclassid = 'pg_catalog.pg_class'::regclass \
-             AND key_dependency.refobjsubid = 0 \
-             ORDER BY candidate.oid LIMIT '1') AS paired ON true \
+             WHERE candidate.conrelid = foreign_key.confrelid \
+             AND candidate.conindid = foreign_key.conindid \
+             AND candidate.contype IN ('p', 'u') \
+             LIMIT '1') AS paired ON true \
          WHERE foreign_key.conrelid = ANY($1) AND foreign_key.contype = 'f'",
         referenced_schema = namespace_name!("referenced_namespace"),
         constraint_schema = namespace_name!("constraint_namespace"),
