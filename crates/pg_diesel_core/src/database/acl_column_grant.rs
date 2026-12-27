@@ -4,7 +4,10 @@
 use diesel::sql_types::Untyped;
 use diesel::{PgConnection, QueryableByName};
 
-use crate::cached_sql::{cached_sql, namespace_name};
+use crate::{
+    cached_sql::{cached_sql, namespace_name},
+    database::RelationFilter,
+};
 
 /// One privilege a column's `pg_attribute.attacl` grants, as `aclexplode`
 /// lists it.
@@ -45,25 +48,26 @@ impl AclColumnGrant {
         table_schemas: &[String],
         conn: &mut PgConnection,
     ) -> Result<Vec<Self>, diesel::result::Error> {
-        Self::load_filtered(table_schemas, None, conn)
+        Self::load_filtered(table_schemas, RelationFilter::Every, conn)
     }
 
-    /// Loads column grants, restricting table grants to the selected OIDs.
+    /// Loads column grants, for the relations `filter` names.
     ///
     /// Raw SQL, since the DSL cannot place `aclexplode` in a `FROM`.
     pub(crate) fn load_filtered(
         table_schemas: &[String],
-        table_oids: Option<&[u32]>,
+        filter: RelationFilter<'_>,
         conn: &mut PgConnection,
     ) -> Result<Vec<Self>, diesel::result::Error> {
         use diesel::RunQueryDsl;
 
-        cached_sql::<Untyped>(concat!(
-            "SELECT coalesce(grantor.rolname, entry.grantor::text) AS grantor, \
+        let sql = format!(
+            concat!(
+                "SELECT coalesce(grantor.rolname, entry.grantor::text) AS grantor, \
              CASE WHEN entry.grantee <> 0 \
                   THEN coalesce(grantee.rolname, entry.grantee::text) END AS grantee, ",
-            namespace_name!("namespace"),
-            " AS table_schema, class.relname AS table_name, \
+                namespace_name!("namespace"),
+                " AS table_schema, class.relname AS table_name, \
              attribute.attname AS column_name, \
              entry.privilege_type AS privilege_type, entry.is_grantable AS is_grantable \
              FROM pg_catalog.pg_attribute AS attribute \
@@ -75,17 +79,19 @@ impl AclColumnGrant {
              WHERE class.relkind IN ('r', 'p', 'v', 'm', 'f') \
                AND attribute.attnum > 0 AND NOT attribute.attisdropped \
                AND ",
-            namespace_name!("namespace"),
-            " = ANY($1) \
-               AND ($2::oid[] IS NULL OR class.relkind NOT IN ('r', 'p', 'f') \
-                    OR class.oid = ANY($2)) \
+                namespace_name!("namespace"),
+                " = ANY($1) \
+               AND {condition} \
              ORDER BY ",
-            namespace_name!("namespace"),
-            ", class.relname, attribute.attnum, grantee, privilege_type",
-        ))
+                namespace_name!("namespace"),
+                ", class.relname, attribute.attnum, grantee, privilege_type",
+            ),
+            condition = filter.condition()
+        );
+        cached_sql::<Untyped>(sql)
         .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(table_schemas)
         .bind::<diesel::sql_types::Nullable<diesel::sql_types::Array<diesel::sql_types::Oid>>, _>(
-            table_oids,
+            filter.oids(),
         )
         .load::<Self>(conn)
     }

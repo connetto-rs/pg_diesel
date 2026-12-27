@@ -36,6 +36,7 @@ use super::{
 use crate::{
     PgDieselDatabase,
     cached_sql::{cached_sql, namespace_name},
+    database::RelationFilter,
     model_metadata::{
         DomainRows, PgDomainEntry, PgExtensionEntry, PgExtensionGrant, PgRuleEntry,
         PgSequenceEntry, PgUserDefinedType, SequenceRows, StoredExpressionRows, StoredExpressions,
@@ -147,7 +148,17 @@ pub(super) fn read_again(
     let Some(reread) = closure(&changes, connection)? else {
         return Ok(None);
     };
+    let types_moved = ["pg_type", "pg_range", "pg_enum", "pg_attribute"]
+        .iter()
+        .any(|catalog| changes.moved.contains(catalog));
+    let stored_moved = types_moved
+        || ["pg_constraint", "pg_attrdef"]
+            .iter()
+            .any(|catalog| changes.moved.contains(catalog))
+        || changes.renamed.contains_key(&NamedCatalog::Relations);
     let (database, units) = Replacement {
+        types_moved,
+        stored_moved,
         key: &key,
         database,
         units,
@@ -287,6 +298,42 @@ struct OidRow {
     oid: u32,
 }
 
+/// One `COMMENT ON` text of a relation.
+#[derive(Debug, QueryableByName)]
+struct DescriptionRow {
+    /// The OID of the relation.
+    #[diesel(sql_type = Oid)]
+    oid: u32,
+    /// The text.
+    #[diesel(sql_type = Text)]
+    description: String,
+}
+
+/// Returns the `COMMENT ON` text of each of `relations` and their indexes.
+///
+/// # Errors
+///
+/// Returns a `diesel::result::Error` if the query fails.
+fn relation_descriptions(
+    relations: &[u32],
+    connection: &mut PgConnection,
+) -> Result<HashMap<u32, String>, diesel::result::Error> {
+    let rows: Vec<DescriptionRow> = cached_sql::<Untyped>(
+        "SELECT description.objoid AS oid, description.description \
+         FROM pg_catalog.pg_description AS description \
+         WHERE description.objoid = ANY($1 || ARRAY(SELECT indexrelid \
+         FROM pg_catalog.pg_index WHERE indrelid = ANY($1))) \
+         AND description.classoid = 'pg_catalog.pg_class'::regclass \
+         AND description.objsubid = 0",
+    )
+    .bind::<Array<Oid>, _>(relations)
+    .load(connection)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.oid, row.description))
+        .collect())
+}
+
 /// Returns the relations whose column defaults draw from one of
 /// `sequences` or whose columns own one of them.
 ///
@@ -420,6 +467,10 @@ struct Replacement<'a> {
     units: HeldUnits,
     /// The objects to read again.
     reread: Reread,
+    /// Whether a catalog the type lookups are read from moved.
+    types_moved: bool,
+    /// Whether a catalog the stored expressions are read from moved.
+    stored_moved: bool,
     /// The connection to read through.
     connection: &'a mut PgConnection,
     /// The objects of the reads before.
@@ -444,6 +495,8 @@ impl Replacement<'_> {
             database,
             mut units,
             mut reread,
+            types_moved,
+            stored_moved,
             connection,
             shared,
         } = self;
@@ -457,7 +510,6 @@ impl Replacement<'_> {
         let temporary_schema: Option<Arc<str>> = header.temporary_schema().map(Arc::from);
         let mut builder = database.reopen();
         let relations_changed = !reread.relations.is_empty();
-        let types_changed = relations_changed || !reread.types.is_empty();
 
         // A sequence holds the columns drawing from it, which hold the
         // sequence in turn.
@@ -465,9 +517,13 @@ impl Replacement<'_> {
         let mut sequences: Vec<Arc<PgSequenceEntry>> = Vec::new();
         let mut old_names: HashSet<RelationName> = HashSet::new();
         if relations_changed {
-            descriptions = catalog_descriptions(connection, "pg_class")?
-                .into_iter()
+            let described: Vec<u32> = reread
+                .relations
+                .iter()
+                .chain(units.sequences.keys())
+                .copied()
                 .collect();
+            descriptions = relation_descriptions(&described, connection)?;
             let mut read: HashSet<u32> = HashSet::new();
             let mut changed: Vec<u32> = Vec::new();
             for sequence in PgSequenceEntry::from_rows(SequenceRows::fetch(schemas, connection)?) {
@@ -557,7 +613,7 @@ impl Replacement<'_> {
                 function_names.insert(function.model().proname.to_lowercase());
             }
         }
-        let cache = if types_changed {
+        let cache = if types_moved {
             let rows = CatalogCacheRows::fetch(
                 connection,
                 None,
@@ -733,7 +789,11 @@ impl Replacement<'_> {
                 new_names.contains(&(schema.to_owned(), name.to_owned()))
             };
             let mut rules = under_empty_search_path(connection, |connection| {
-                PgRuleEntry::load_filtered(schemas, Some(&relation_oids), connection)
+                PgRuleEntry::load_filtered(
+                    schemas,
+                    RelationFilter::Only(&relation_oids),
+                    connection,
+                )
             })?;
             rules.retain(|row| named(row.relation()));
             for row in rules {
@@ -745,8 +805,11 @@ impl Replacement<'_> {
                     &mut units,
                 )?;
             }
-            let mut triggers =
-                TriggerMetadata::load_filtered(schemas, Some(&relation_oids), connection)?;
+            let mut triggers = TriggerMetadata::load_filtered(
+                schemas,
+                RelationFilter::Only(&relation_oids),
+                connection,
+            )?;
             triggers.retain(|row| named(row.relation()));
             for row in triggers {
                 builder = assembly::add_trigger(builder, row, shared, &mut units)?;
@@ -818,8 +881,11 @@ impl Replacement<'_> {
                     builder.remove_trigger(&trigger);
                 }
             }
-            let mut triggers =
-                TriggerMetadata::load_filtered(schemas, Some(&trigger_oids), connection)?;
+            let mut triggers = TriggerMetadata::load_filtered(
+                schemas,
+                RelationFilter::Only(&trigger_oids),
+                connection,
+            )?;
             triggers.retain(|row| {
                 let (schema, name) = row.relation();
                 named.contains(&(schema.to_owned(), name.to_owned()))
@@ -877,7 +943,11 @@ impl Replacement<'_> {
         }
 
         if relations_changed {
-            let mut rows = AclTableGrant::load_filtered(schemas, Some(&relation_oids), connection)?;
+            let mut rows = AclTableGrant::load_filtered(
+                schemas,
+                RelationFilter::Only(&relation_oids),
+                connection,
+            )?;
             rows.retain(|row| {
                 new_names.contains(&(row.table_schema.clone(), row.table_name.clone()))
             });
@@ -893,8 +963,11 @@ impl Replacement<'_> {
                 .splice_table_grants(range, replacing.iter().map(|grant| (Arc::clone(grant), ())));
             units.table_grants = merged;
 
-            let mut rows =
-                AclColumnGrant::load_filtered(schemas, Some(&relation_oids), connection)?;
+            let mut rows = AclColumnGrant::load_filtered(
+                schemas,
+                RelationFilter::Only(&relation_oids),
+                connection,
+            )?;
             rows.retain(|row| {
                 new_names.contains(&(row.table_schema.clone(), row.table_name.clone()))
             });
@@ -908,7 +981,15 @@ impl Replacement<'_> {
             units.column_grants = merged;
         }
 
-        let (types, stored) = if types_changed {
+        let types = if types_moved {
+            let type_facts = TypeFactsRows::fetch(connection)?;
+            let mut objects =
+                CatalogObjects::new(&cache, [&units.builtin_functions, &units.functions], shared);
+            PgTypeCatalog::from_rows(type_facts, &cache, &mut objects)?
+        } else {
+            held.types.clone()
+        };
+        let stored = if stored_moved {
             let builtin = shared.builtin.as_ref();
             let scope = RowScope::beside(builtin);
             let stored_types = with_builtin(
@@ -916,19 +997,9 @@ impl Replacement<'_> {
                 StoredExpressionRows::fetch_types(connection, scope)?,
             );
             let stored_rows = StoredExpressionRows::fetch(connection, stored_types)?;
-            let type_facts = TypeFactsRows::fetch(connection)?;
-            let types = {
-                let mut objects = CatalogObjects::new(
-                    &cache,
-                    [&units.builtin_functions, &units.functions],
-                    shared,
-                );
-                PgTypeCatalog::from_rows(type_facts, &cache, &mut objects)?
-            };
-            let stored = Arc::new(StoredExpressions::from_rows(stored_rows, &cache, shared));
-            (types, stored)
+            Arc::new(StoredExpressions::from_rows(stored_rows, &cache, shared))
         } else {
-            (held.types.clone(), Arc::clone(&held.stored))
+            Arc::clone(&held.stored)
         };
         let metadata = PgCatalogMetadata {
             builtin_functions: Arc::clone(&units.builtin_functions),

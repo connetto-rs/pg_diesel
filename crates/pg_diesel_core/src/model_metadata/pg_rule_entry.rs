@@ -25,7 +25,7 @@ use sqlparser::{
 
 use crate::cached_sql::{cached_sql, namespace_name, visible_source_names, visible_source_schemas};
 use crate::{
-    database::ParsedTexts,
+    database::{ParsedTexts, RelationFilter},
     model_metadata::{PrintedDefinition, TargetRelation, visible_sources},
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_rewrite::pg_rewrite},
     shared::schema::pg_catalog::pg_class,
@@ -158,13 +158,13 @@ impl PgRuleEntry {
         schemas: &[String],
         conn: &mut PgConnection,
     ) -> Result<Vec<RuleRow>, diesel::result::Error> {
-        Self::load_filtered(schemas, None, conn)
+        Self::load_filtered(schemas, RelationFilter::Every, conn)
     }
 
-    /// Loads relation rules, restricting table rules to the selected OIDs.
+    /// Loads relation rules, for the relations `filter` names.
     pub(crate) fn load_filtered(
         schemas: &[String],
-        table_oids: Option<&[u32]>,
+        filter: RelationFilter<'_>,
         conn: &mut PgConnection,
     ) -> Result<Vec<RuleRow>, diesel::result::Error> {
         let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
@@ -184,11 +184,12 @@ impl PgRuleEntry {
                 cached_sql::<Array<Text>>(visible_source_names!(rule_dependencies!())),
                 cached_sql::<Array<Text>>(visible_source_schemas!(rule_dependencies!())),
             ));
-        match table_oids {
-            Some(oids) => query
+        match filter {
+            RelationFilter::Tables(oids) => query
                 .filter(pg_class::relkind.eq("v").or(pg_class::oid.eq_any(oids)))
                 .load(conn),
-            None => query.load(conn),
+            RelationFilter::Only(oids) => query.filter(pg_class::oid.eq_any(oids)).load(conn),
+            RelationFilter::Every => query.load(conn),
         }
     }
 
