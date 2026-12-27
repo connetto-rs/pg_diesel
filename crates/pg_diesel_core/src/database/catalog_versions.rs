@@ -56,7 +56,7 @@ const CATALOGS: [Catalog; 34] = [
     Catalog {
         name: "pg_depend",
         object: None,
-        rows: "deptype = 'e'",
+        rows: "refclassid = 'pg_catalog.pg_extension'::regclass AND deptype = 'e'",
         reach: Reach::Whole,
     },
     named("pg_class", "oid"),
@@ -64,7 +64,11 @@ const CATALOGS: [Catalog; 34] = [
     named("pg_type", "oid"),
     owners("pg_attribute", "attrelid"),
     owners("pg_attrdef", "oid"),
-    owners("pg_constraint", "oid"),
+    // A constraint trigger's row says nothing its `pg_trigger` row does not.
+    Catalog {
+        rows: "contype <> 't'",
+        ..owners("pg_constraint", "oid")
+    },
     owners("pg_index", "indexrelid"),
     owners("pg_policy", "oid"),
     owners("pg_trigger", "oid"),
@@ -502,7 +506,9 @@ fn read_list(
     let rows: Vec<OwnedVersion> = cached_sql::<Untyped>(format!(
         "{OWNERS} SELECT kind, owner, sum(version)::text AS version FROM (\
          SELECT {kind} AS kind, {owner} AS owner, {version} AS version \
-         FROM {from} WHERE {declared}) AS owned GROUP BY kind, owner ORDER BY kind, owner"
+         FROM {from} WHERE {declared} AND {}) AS owned GROUP BY kind, owner \
+         ORDER BY kind, owner",
+        catalog.rows
     ))
     .load(connection)?;
     let mut owners: HashMap<Owner, String> = HashMap::new();
@@ -553,6 +559,9 @@ pub(super) struct Changes {
     pub(super) owners: HashSet<Owner>,
     /// The relations whose attributes changed.
     pub(super) attributes: HashSet<u32>,
+    /// The relations of which nothing but the triggers changed, which
+    /// `owners` leaves out.
+    pub(super) triggers: HashSet<u32>,
     /// The rows created, dropped, renamed or moved to another schema, by
     /// catalog, with their names before and after.
     pub(super) renamed: HashMap<NamedCatalog, (HashSet<u32>, HashSet<String>)>,
@@ -591,6 +600,10 @@ pub(super) fn changes(
             (OwnerList::Owners(then), OwnerList::Owners(now)) => {
                 for owner in then.keys().chain(now.keys()) {
                     if then.get(owner) != now.get(owner) {
+                        if let ("pg_trigger", Owner::Relation(oid)) = (catalog.name, owner) {
+                            changes.triggers.insert(*oid);
+                            continue;
+                        }
                         changes.owners.insert(*owner);
                         if catalog.name == "pg_attribute"
                             && let Owner::Relation(oid) = owner
@@ -626,6 +639,10 @@ pub(super) fn changes(
             _ => return Ok(None),
         }
     }
+    let owners = &changes.owners;
+    changes
+        .triggers
+        .retain(|oid| !owners.contains(&Owner::Relation(*oid)));
     Ok(Some(changes))
 }
 

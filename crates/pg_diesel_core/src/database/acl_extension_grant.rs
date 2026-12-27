@@ -98,7 +98,10 @@ impl AclExtensionGrant {
     /// # Errors
     ///
     /// Returns an error if the database query fails.
-    pub fn load_relations(conn: &mut PgConnection) -> Result<Vec<Self>, diesel::result::Error> {
+    pub fn load_relations(
+        relations: Option<&[u32]>,
+        conn: &mut PgConnection,
+    ) -> Result<Vec<Self>, diesel::result::Error> {
         Self::load(
             installed_privileges!(
                 "pg_class",
@@ -106,7 +109,7 @@ impl AclExtensionGrant {
                 "r",
                 "object.relkind IN ('r', 'p', 'v', 'm', 'f')"
             ),
-            None,
+            relations,
             conn,
         )
     }

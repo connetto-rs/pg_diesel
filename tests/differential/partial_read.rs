@@ -448,6 +448,21 @@ const CASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "triggers beside other changes",
+        &[
+            "CREATE TRIGGER fired AFTER INSERT ON app.items FOR EACH ROW EXECUTE FUNCTION app.fires();
+             ALTER TABLE app.items ADD COLUMN extra int",
+            "CREATE CONSTRAINT TRIGGER late AFTER INSERT ON app.items DEFERRABLE \
+             FOR EACH ROW EXECUTE FUNCTION app.fires()",
+            "COMMENT ON TRIGGER fired ON app.items IS 'Fired'",
+            "ALTER TRIGGER late ON app.items RENAME TO later",
+            "ALTER FUNCTION app.fires() RENAME TO shoots",
+            "ALTER TABLE app.items RENAME TO goods",
+            "DROP TRIGGER later ON app.goods;
+             ALTER TABLE app.goods ADD CONSTRAINT later CHECK (id > 0)",
+        ],
+    ),
+    (
         "functions",
         &[
             "CREATE FUNCTION app.triple(int) RETURNS int LANGUAGE sql RETURN $1 * 3",
