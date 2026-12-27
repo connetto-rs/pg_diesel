@@ -787,6 +787,8 @@ struct Describer<'a, DB: DatabaseLike> {
     stored: &'a mut dyn StoredForm,
     /// The facts collected so far.
     facts: Facts,
+    /// Each foreign key described, with its place in the creation order.
+    key_creations: BTreeMap<String, u64>,
 }
 
 /// Returns `name` as a quoted identifier.
@@ -1030,6 +1032,7 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                 self.table(table, foreign)?;
             }
         }
+        self.foreign_key_order();
         self.views()?;
         self.functions()?;
         self.roles();
@@ -1466,6 +1469,19 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
         Ok(())
     }
 
+    /// Records which of each two foreign keys described was created first.
+    fn foreign_key_order(&mut self) {
+        let keys = core::mem::take(&mut self.key_creations);
+        for (position, (key, created)) in keys.iter().enumerate() {
+            for (other, other_created) in keys.iter().skip(position + 1) {
+                self.text(
+                    format!("{key} / created before {other}"),
+                    (created < other_created).to_string(),
+                );
+            }
+        }
+    }
+
     /// Records a table's foreign keys, keyed by the name the constraint
     /// holds.
     fn foreign_keys(&mut self, subject: &str, table: &DB::Table) -> Result<(), DescribeError> {
@@ -1476,6 +1492,8 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                 .as_deref()
                 .unwrap_or_else(|| key.foreign_key_name().unwrap_or("<unnamed>"));
             let key_subject = format!("{subject} / foreign key {name}");
+            self.key_creations
+                .insert(key_subject.clone(), key.creation_order(database)?);
             self.text(
                 format!("{key_subject} / constraint name"),
                 format!("{constraint_name:?}"),
@@ -2725,6 +2743,7 @@ pub fn describe<DB: DatabaseLike>(
         scope,
         stored,
         facts: Facts::new(),
+        key_creations: BTreeMap::new(),
     };
     describer.describe()?;
     Ok(describer.facts)

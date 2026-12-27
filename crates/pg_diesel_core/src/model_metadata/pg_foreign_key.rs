@@ -3,12 +3,15 @@
 use crate::models::KeyColumnUsage;
 
 /// A `key_column_usage` row paired with the relation and the columns it
-/// references, and with the validity and enforcement `pg_constraint` records.
+/// references, and with the OID, the validity and the enforcement
+/// `pg_constraint` records.
 ///
 /// `ForeignKeyLike` asks for the referenced names without handing over a
 /// database, and the row describes only the referencing side.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PgForeignKey {
+    /// The OID of the constraint.
+    oid: u32,
     /// The `information_schema.key_column_usage` row describing the key.
     model: KeyColumnUsage,
     /// The schema of the referenced relation.
@@ -25,10 +28,11 @@ pub struct PgForeignKey {
 }
 
 impl PgForeignKey {
-    /// Pairs a `key_column_usage` row with the relation and the columns it
-    /// references, and with whether the key is validated and enforced.
+    /// Pairs the `key_column_usage` row of the constraint `oid` with the
+    /// relation and the columns it references, and with whether the key is validated and enforced.
     #[must_use]
     pub fn new(
+        oid: u32,
         model: KeyColumnUsage,
         referenced_schema: String,
         referenced_name: String,
@@ -37,6 +41,7 @@ impl PgForeignKey {
         enforced: bool,
     ) -> Self {
         Self {
+            oid,
             model,
             referenced_schema,
             referenced_name,
@@ -44,6 +49,12 @@ impl PgForeignKey {
             validated,
             enforced,
         }
+    }
+
+    /// Returns the OID of the constraint, `pg_constraint.oid`.
+    #[must_use]
+    pub fn oid(&self) -> u32 {
+        self.oid
     }
 
     /// Returns the `information_schema.key_column_usage` row.
