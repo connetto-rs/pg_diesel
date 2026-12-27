@@ -30,7 +30,7 @@ use sqlparser::ast::{
 };
 use sqlparser_walk::walk_expressions;
 
-use crate::cached_sql::{cached_sql, namespace_name};
+use crate::cached_sql::{cached_sql, column_readable, namespace_name};
 use crate::{
     impls::string_to_action,
     schema::pg_catalog::{
@@ -94,6 +94,9 @@ struct OwnerRow {
     /// The OID of the `pg_attrdef` row of the owned column, if it has a
     /// default.
     attrdef_oid: Option<u32>,
+    /// Whether the owned column is a table's and the reading role may not see
+    /// it.
+    hidden: bool,
 }
 
 /// The column or view column a sequence is owned by.
@@ -129,6 +132,8 @@ pub struct PgSequenceEntry {
     schema: String,
     /// The column the sequence is owned by, if a column owns it.
     owner: Option<OwnedColumn>,
+    /// Whether a table column the reading role may not see owns the sequence.
+    owner_hidden: bool,
     /// Why the sequence exists, read from the rows of its owning column.
     origin: SequenceOrigin,
     /// The values the sequence counts with, as `pg_sequence` records them.
@@ -169,6 +174,13 @@ impl PgSequenceEntry {
     #[must_use]
     pub fn owner(&self) -> Option<&OwnedColumn> {
         self.owner.as_ref()
+    }
+
+    /// Returns whether a table column the reading role may not see owns the
+    /// sequence.
+    #[must_use]
+    pub(crate) fn owner_hidden(&self) -> bool {
+        self.owner_hidden
     }
 
     /// Returns why the sequence exists.
@@ -213,7 +225,9 @@ impl PgSequenceEntry {
         sequences
             .into_iter()
             .map(|row| {
-                let owner = owners.remove(&row.seqrelid).map(|owner| OwnedColumn {
+                let owner = owners.remove(&row.seqrelid);
+                let owner_hidden = owner.as_ref().is_some_and(|owner| owner.hidden);
+                let owner = owner.map(|owner| OwnedColumn {
                     is_view: owner.owner_relkind == "v",
                     is_identity_sequence: owner.deptype == "i",
                     attnum: owner.refobjsubid,
@@ -238,6 +252,7 @@ impl PgSequenceEntry {
                     name: row.relname,
                     schema: row.nspname,
                     owner,
+                    owner_hidden,
                     origin,
                     authorization: row.owner_role,
                     authorization_privileges,
@@ -351,6 +366,12 @@ impl PgSequenceEntry {
                 pg_class::relkind,
                 pg_attribute::attname.nullable(),
                 pg_attrdef::oid.nullable(),
+                // False for a dependency on a position holding no column.
+                cached_sql::<Bool>(concat!(
+                    "(pg_class.relkind <> 'v' AND pg_attribute.attname IS NOT NULL AND NOT ",
+                    column_readable!("pg_class", "pg_attribute"),
+                    ")"
+                )),
             ))
             .load::<OwnerRow>(conn)
     }

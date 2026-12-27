@@ -2590,6 +2590,11 @@ impl<DB: DatabaseLike> Describer<'_, DB> {
                     let (schema, name) = self.view_name(view);
                     format!("{schema}.{name} column {ordinal}")
                 }
+                SequenceOwner::Hidden {
+                    schema,
+                    relation,
+                    column,
+                } => format!("hidden {schema}.{relation}.{column}"),
             });
             self.text(format!("{subject} / owner"), format!("{owner:?}"));
             self.text(

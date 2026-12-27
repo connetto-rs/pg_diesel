@@ -14,7 +14,7 @@ use diesel::{
 };
 use sql_traits::structs::ConstraintDeferral;
 
-use crate::cached_sql::{CachedSql, cached_sql, namespace_name};
+use crate::cached_sql::{CachedSql, cached_sql, column_readable, namespace_name};
 use crate::{
     database::ServerVersion,
     model_metadata::{CheckRow, IndexConstraint, PgCheckConstraint, decode_deferral},
@@ -686,10 +686,9 @@ const ATTRIBUTE_ROWS: &str = concat!(
      ",
     namespace_name!("nco"),
     "::text AS collation_schema, co.collname::text AS collation_name, \
-     a.attidentity::text AS identity, \
-     pg_has_role(c.relowner, 'USAGE') \
-         OR has_column_privilege(c.oid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES') \
-         AS readable \
+     a.attidentity::text AS identity, ",
+    column_readable!("c", "a"),
+    " AS readable \
      FROM pg_catalog.pg_attribute AS a \
      JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid \
      JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid \

@@ -31,6 +31,24 @@ macro_rules! namespace_name {
 }
 pub(crate) use namespace_name;
 
+/// SQL text telling whether the reading role owns the relation `$class`
+/// aliases or holds a privilege on its column `$attribute` aliases, the
+/// filter `information_schema.columns` applies.
+macro_rules! column_readable {
+    ($class:literal, $attribute:literal) => {
+        concat!(
+            "(pg_has_role(",
+            $class,
+            ".relowner, 'USAGE') OR has_column_privilege(",
+            $class,
+            ".oid, ",
+            $attribute,
+            ".attnum, 'SELECT, INSERT, UPDATE, REFERENCES'))"
+        )
+    };
+}
+pub(crate) use column_readable;
+
 /// SQL text building the array of `$column` over the relations the object
 /// `$depender` selects among `pg_depend` rows aliased `dependency` reads
 /// through a normal dependency that `pg_table_is_visible` reports visible,
