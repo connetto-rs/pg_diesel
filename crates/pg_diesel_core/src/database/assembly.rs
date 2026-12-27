@@ -110,6 +110,8 @@ pub(super) struct HeldUnits {
     pub(super) builtin_functions: Arc<HashMap<u32, Arc<PgFunction>>>,
     /// Every other function, by OID.
     pub(super) functions: HashMap<u32, Arc<PgFunction>>,
+    /// Every function by name, `None` until a partial read lists them.
+    pub(super) by_name: Option<Arc<FunctionsByName<PgFunction>>>,
     /// Each role with the roles it is a member of, in the order added.
     pub(super) roles: Vec<(Arc<PgRole>, Vec<Arc<PgRole>>)>,
     /// The table and schema grants in the order the database lists them.

@@ -579,7 +579,11 @@ impl Replacement<'_> {
                 units.functions.insert(function.oid(), Arc::clone(function));
             }
         }
-        let functions = units.functions_by_name();
+        let functions = match units.by_name.take() {
+            Some(functions) if !functions_changed => functions,
+            _ => Arc::new(units.functions_by_name()),
+        };
+        units.by_name = Some(Arc::clone(&functions));
         builder = assembly::add_functions(builder, loaded, &functions, shared);
 
         let owned_search_path = quoted_path(header.search_path());
