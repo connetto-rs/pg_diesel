@@ -28,7 +28,7 @@ use super::{
         view_facts_for,
     },
     catalog_versions::{
-        self, CatalogVersions, Changes, NamedCatalog, Owner, OwnerLists, dependents, name_clashes,
+        self, Changes, NamedCatalog, Owner, OwnerLists, RecentRows, dependents, name_clashes,
         related_types,
     },
     type_facts::{PgTypeCatalog, TypeFactsRows},
@@ -66,7 +66,7 @@ pub(super) struct HeldRead {
     /// What the read was asked for.
     pub(super) key: ReadKey,
     /// The versions of the catalog rows, read before the rows.
-    pub(super) versions: CatalogVersions,
+    pub(super) versions: RecentRows,
     /// The versions of the rows of each object, read before the rows.
     pub(super) lists: OwnerLists,
     /// Every object the database lists, by what a partial read finds it
@@ -118,7 +118,7 @@ impl Reread {
 /// represented.
 pub(super) fn read_again(
     held: HeldRead,
-    versions: CatalogVersions,
+    versions: RecentRows,
     connection: &mut PgConnection,
     shared: &mut PgSharedObjects,
 ) -> Result<Option<HeldRead>, PgDatabaseBuildError> {
@@ -129,10 +129,10 @@ pub(super) fn read_again(
         units,
         database,
     } = held;
-    if before == versions {
+    if versions.unmoved_since(&before) {
         return Ok(Some(HeldRead {
             key,
-            versions,
+            versions: versions.into_held(),
             lists,
             units,
             database,
@@ -169,7 +169,7 @@ pub(super) fn read_again(
     .run()?;
     Ok(Some(HeldRead {
         key,
-        versions,
+        versions: versions.into_held(),
         lists,
         units,
         database,

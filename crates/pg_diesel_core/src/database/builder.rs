@@ -21,7 +21,7 @@ use crate::{
         catalog_rows::{
             FunctionRows, PgCatalogRows, PgCatalogRowsHeader, RowSelection, ViewFactsRow,
         },
-        catalog_versions::{CatalogVersions, OwnerLists},
+        catalog_versions::{OwnerLists, RecentRows},
         extension_grant_rows::{FunctionExtensionGrantSources, FunctionExtensionGrants},
         partial_read::{self, HeldRead, ReadKey},
         type_facts::TypeFactsRows,
@@ -431,9 +431,9 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             schemas: self.schemas.clone(),
             denylist_types: self.denylist_types.clone(),
         };
-        let versions = CatalogVersions::read(connection)?;
+        let held = held.filter(|held| held.key == key);
+        let versions = RecentRows::read(held.as_ref().map(|held| &held.versions), connection)?;
         if let Some(held) = held
-            && held.key == key
             && held.versions.same_server(&versions)
             && let Some(read) =
                 partial_read::read_again(held, versions.clone(), connection, shared)?
@@ -443,12 +443,13 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             shared.sweep();
             return Ok(database);
         }
+        let fingerprint = versions.builtin_fingerprint(connection)?;
         let lists = OwnerLists::read(connection)?;
-        let rows = self.fetch_beside(Some((shared, versions.builtin_fingerprint())))?;
+        let rows = self.fetch_beside(Some((shared, fingerprint)))?;
         let (database, units) = rows.assemble(shared)?;
         shared.held = Some(HeldRead {
             key,
-            versions,
+            versions: versions.into_held(),
             lists,
             units,
             database: database.clone(),

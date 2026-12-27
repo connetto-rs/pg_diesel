@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use diesel::{
     PgConnection, QueryableByName, RunQueryDsl,
-    sql_types::{Array, Oid, Text, Untyped},
+    sql_types::{Array, BigInt, Nullable, Oid, Text, Untyped},
 };
 
 use super::FIRST_NORMAL_OBJECT_ID;
@@ -82,6 +82,17 @@ const CATALOGS: [Catalog; 34] = [
     owners("pg_description", "objoid"),
 ];
 
+/// SQL telling the server and the database from others.
+const SERVER: &str = "concat_ws(' ', extract(epoch FROM pg_postmaster_start_time()), \
+     (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()))";
+
+/// SQL telling the roles of one time from those of another. `pg_authid` is
+/// the superuser's alone, so the roles are told apart by what `pg_roles`
+/// shows.
+const ROLES: &str = "(SELECT concat_ws(':', count(*), \
+     md5(string_agg(role::text, ',' ORDER BY role.oid))) \
+     FROM pg_catalog.pg_roles AS role)";
+
 /// A catalog any change of which reads the whole catalog.
 const fn whole(name: &'static str, object: Option<&'static str>) -> Catalog {
     Catalog {
@@ -141,16 +152,7 @@ impl CatalogVersions {
     ///
     /// Returns a `diesel::result::Error` if the query fails.
     pub(super) fn read(connection: &mut PgConnection) -> Result<Self, diesel::result::Error> {
-        let mut parts: Vec<String> = vec![
-            "concat_ws(' ', extract(epoch FROM pg_postmaster_start_time()), \
-             (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()))"
-                .to_owned(),
-            // `pg_authid` is the superuser's alone, so the roles are told
-            // apart by what `pg_roles` shows.
-            "(SELECT concat_ws(':', count(*), md5(string_agg(role::text, ',' ORDER BY role.oid))) \
-             FROM pg_catalog.pg_roles AS role)"
-                .to_owned(),
-        ];
+        let mut parts: Vec<String> = vec![SERVER.to_owned(), ROLES.to_owned()];
         for catalog in &CATALOGS {
             let version = "hashtidextended(ctid, xmin::text::bigint)";
             let (builtin, declared) = match catalog.object {
@@ -206,32 +208,35 @@ impl CatalogVersions {
         fingerprint
     }
 
-    /// Returns whether these versions were read from the server and the
-    /// database `other` was.
-    pub(super) fn same_server(&self, other: &Self) -> bool {
-        self.server == other.server
-    }
-
     /// Returns the catalogs whose rows moved since `before`, `None` when a
     /// move calls for a whole read.
-    fn moved_since(&self, before: &Self) -> Option<Vec<&'static Catalog>> {
+    fn moved_since(&self, before: &Self) -> Option<Vec<Moved<'_>>> {
         if self.roles != before.roles || self.catalogs.len() != before.catalogs.len() {
             return None;
         }
         let mut moved = Vec::new();
         for ((catalog, now), then) in CATALOGS.iter().zip(&self.catalogs).zip(&before.catalogs) {
-            if now.builtin != then.builtin {
+            if now == then {
+                continue;
+            }
+            if now.builtin != then.builtin || catalog.reach == Reach::Whole {
                 return None;
             }
-            if now.declared != then.declared {
-                if catalog.reach == Reach::Whole {
-                    return None;
-                }
-                moved.push(catalog);
-            }
+            moved.push(Moved {
+                catalog,
+                recent: None,
+            });
         }
         Some(moved)
     }
+}
+
+/// A catalog whose rows moved between two reads.
+struct Moved<'a> {
+    /// The catalog.
+    catalog: &'static Catalog,
+    /// Its count and recent rows, `None` when every row is to be compared.
+    recent: Option<&'a CatalogRows>,
 }
 
 /// The object a catalog row belongs to.
@@ -363,8 +368,10 @@ fn owned_rows(catalog: &str) -> (String, String, String) {
         "pg_sequence" => relation("seqrelid"),
         "pg_partitioned_table" => relation("partrelid"),
         "pg_inherits" => joined(
-            "(SELECT ctid, xmin, inhrelid AS related FROM pg_catalog.pg_inherits \
-             UNION ALL SELECT ctid, xmin, inhparent FROM pg_catalog.pg_inherits) AS entry \
+            "(SELECT ctid, xmin, inhrelid AS related, inhseqno::bigint AS part \
+             FROM pg_catalog.pg_inherits \
+             UNION ALL SELECT ctid, xmin, inhparent, -inhrelid::bigint \
+             FROM pg_catalog.pg_inherits) AS entry \
              JOIN relation_owner AS relation ON relation.oid = entry.related"
                 .to_owned(),
             "relation",
@@ -399,57 +406,49 @@ fn owned_rows(catalog: &str) -> (String, String, String) {
     }
 }
 
-/// The version of the rows one object owns in one catalog.
-#[derive(Debug, QueryableByName)]
-struct OwnedVersion {
-    /// The kind of the owner, as [`Owner::new`] reads it.
-    #[diesel(sql_type = Text)]
-    kind: String,
-    /// The OID of the owner.
-    #[diesel(sql_type = Oid)]
-    owner: u32,
-    /// The sum of the row versions.
-    #[diesel(sql_type = Text)]
-    version: String,
-}
+/// What names one row of a catalog, the OID of the object it describes and
+/// what tells it from the other rows of that object.
+type RowKey = (u32, i64);
 
-/// One row of a catalog whose rows name objects, with its owner.
+/// One row of a per-object catalog, with its owner.
 #[derive(Debug, Clone, PartialEq, Eq, QueryableByName)]
-struct NamedVersion {
-    /// The OID of the row.
+struct OwnedRow {
+    /// The first half of the [`RowKey`].
     #[diesel(sql_type = Oid)]
-    oid: u32,
+    object: u32,
+    /// The second half of the [`RowKey`].
+    #[diesel(sql_type = BigInt)]
+    part: i64,
     /// The kind of the owner, as [`Owner::new`] reads it.
     #[diesel(sql_type = Text)]
     kind: String,
     /// The OID of the owner.
     #[diesel(sql_type = Oid)]
     owner: u32,
-    /// The name of the object.
+    /// The name of the object, empty in a catalog whose rows name none.
     #[diesel(sql_type = Text)]
     name: String,
-    /// The OID of the schema of the object.
+    /// The OID of the schema of the object, zero in a catalog whose rows
+    /// name none.
     #[diesel(sql_type = Oid)]
     namespace: u32,
     /// The version of the row.
-    #[diesel(sql_type = Text)]
-    version: String,
+    #[diesel(sql_type = BigInt)]
+    version: i64,
 }
 
-/// The versions of the rows of one per-object catalog, by what owns them.
-#[derive(Debug, Clone)]
-enum OwnerList {
-    /// The sum of the row versions of each owner.
-    Owners(HashMap<Owner, String>),
-    /// Each row by its OID.
-    Named(HashMap<u32, NamedVersion>),
+impl OwnedRow {
+    /// Returns the owner of the row.
+    fn owner(&self) -> Owner {
+        Owner::new(&self.kind, self.owner)
+    }
 }
 
-/// The versions of the rows of every per-object catalog, by what owns them.
+/// The rows of every per-object catalog, by catalog and key.
 #[derive(Debug, Clone, Default)]
 pub(super) struct OwnerLists {
-    /// The list of each catalog, by its name.
-    lists: HashMap<&'static str, OwnerList>,
+    /// The rows of each catalog, by its name.
+    lists: HashMap<&'static str, HashMap<RowKey, OwnedRow>>,
 }
 
 impl OwnerLists {
@@ -464,61 +463,223 @@ impl OwnerLists {
             .iter()
             .filter(|catalog| catalog.reach != Reach::Whole)
         {
-            lists.insert(catalog.name, read_list(catalog, connection)?);
+            let rows = read_list(catalog, None, connection)?;
+            lists.insert(catalog.name, by_key(rows));
         }
         Ok(Self { lists })
     }
 }
 
-/// Reads the list of the per-object catalog `catalog`.
+/// Returns `rows` by their keys.
+fn by_key(rows: Vec<OwnedRow>) -> HashMap<RowKey, OwnedRow> {
+    rows.into_iter()
+        .map(|row| ((row.object, row.part), row))
+        .collect()
+}
+
+/// Reads the rows of the per-object catalog `catalog` at the places `places`
+/// names, or every row of an object `initdb` did not create when `None`.
 ///
 /// # Errors
 ///
 /// Returns a `diesel::result::Error` if the query fails.
 fn read_list(
     catalog: &Catalog,
+    places: Option<&str>,
     connection: &mut PgConnection,
-) -> Result<OwnerList, diesel::result::Error> {
+) -> Result<Vec<OwnedRow>, diesel::result::Error> {
     let (from, kind, owner) = owned_rows(catalog.name);
-    let version = "hashtidextended(entry.ctid, entry.xmin::text::bigint)";
-    let object = catalog.object.unwrap_or("oid");
-    let declared = if catalog.name == "pg_inherits" {
-        format!("entry.related >= {FIRST_NORMAL_OBJECT_ID}")
-    } else {
-        format!("entry.{object} >= {FIRST_NORMAL_OBJECT_ID}")
+    let (object, part) = match catalog.name {
+        "pg_inherits" => ("related", "entry.part"),
+        "pg_attribute" => ("attrelid", "entry.attnum::bigint"),
+        "pg_description" => ("objoid", "entry.classoid::bigint * 65536 + entry.objsubid"),
+        _ => (catalog.object.unwrap_or("oid"), "0::bigint"),
     };
-    if catalog.reach == Reach::Named {
-        let (name, namespace) = match catalog.name {
-            "pg_class" => ("relname", "relnamespace"),
-            "pg_proc" => ("proname", "pronamespace"),
-            _ => ("typname", "typnamespace"),
-        };
-        let rows: Vec<NamedVersion> = cached_sql::<Untyped>(format!(
-            "{OWNERS} SELECT entry.oid, {kind} AS kind, {owner} AS owner, \
-             entry.{name}::text AS name, entry.{namespace} AS namespace, \
-             {version}::text AS version FROM {from} WHERE {declared}"
-        ))
-        .load(connection)?;
-        return Ok(OwnerList::Named(
-            rows.into_iter().map(|row| (row.oid, row)).collect(),
-        ));
-    }
-    let rows: Vec<OwnedVersion> = cached_sql::<Untyped>(format!(
-        "{OWNERS} SELECT kind, owner, sum(version)::text AS version FROM (\
-         SELECT {kind} AS kind, {owner} AS owner, {version} AS version \
-         FROM {from} WHERE {declared} AND {}) AS owned GROUP BY kind, owner \
-         ORDER BY kind, owner",
+    let (name, namespace) = match catalog.name {
+        "pg_class" => ("entry.relname::text", "entry.relnamespace"),
+        "pg_proc" => ("entry.proname::text", "entry.pronamespace"),
+        "pg_type" => ("entry.typname::text", "entry.typnamespace"),
+        _ => ("''::text", "0::oid"),
+    };
+    let (owners, scope) = match places {
+        Some(_) => (
+            OWNERS.replace(" AS (SELECT", " AS NOT MATERIALIZED (SELECT"),
+            "entry.ctid = ANY($1::tid[])".to_owned(),
+        ),
+        None => (
+            OWNERS.to_owned(),
+            format!("entry.{object} >= {FIRST_NORMAL_OBJECT_ID}"),
+        ),
+    };
+    let query = cached_sql::<Untyped>(format!(
+        "{owners} SELECT entry.{object}::oid AS object, {part} AS part, {kind} AS kind, \
+         {owner} AS owner, {name} AS name, {namespace} AS namespace, \
+         hashtidextended(entry.ctid, entry.xmin::text::bigint) AS version \
+         FROM {from} WHERE {scope} AND {}",
         catalog.rows
-    ))
-    .load(connection)?;
-    let mut owners: HashMap<Owner, String> = HashMap::new();
-    for row in rows {
-        // Rows of owners no partial read covers fold into one entry.
-        let entry = owners.entry(Owner::new(&row.kind, row.owner)).or_default();
-        entry.push_str(&row.version);
-        entry.push(' ');
+    ));
+    match places {
+        Some(places) => query.bind::<Text, _>(places).load(connection),
+        None => query.load(connection),
     }
-    Ok(OwnerList::Owners(owners))
+}
+
+/// The count of the rows of one catalog, and the rows recent transactions
+/// wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogRows {
+    /// The count of every row.
+    count: usize,
+    /// The count of the rows of the objects `initdb` creates.
+    builtin: usize,
+    /// The places of the rows a transaction not older than the horizon asked
+    /// for wrote, as a `tid[]` prints, `None` without any.
+    recent: Option<String>,
+}
+
+/// What a read compares with the one before to tell the rows written since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RecentRows {
+    /// What tells the server and the database from others.
+    server: String,
+    /// What tells the roles of one time from those of another.
+    roles: String,
+    /// The oldest transaction whose rows this session may not see yet, so a
+    /// row a later read sees and this one did not is not older.
+    horizon: String,
+    /// Whether the transaction reading had written.
+    written: bool,
+    /// The versions of every row, read in and right after a transaction that
+    /// had written, whose rollback can bring back rows older than the
+    /// horizon.
+    every: Option<CatalogVersions>,
+    /// The rows of each catalog of [`CATALOGS`], in its order.
+    catalogs: Vec<CatalogRows>,
+}
+
+impl RecentRows {
+    /// Reads the counts, and the rows written since `before` when given.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `diesel::result::Error` if the query fails.
+    pub(super) fn read(
+        before: Option<&Self>,
+        connection: &mut PgConnection,
+    ) -> Result<Self, diesel::result::Error> {
+        let mut parts: Vec<String> = vec![
+            SERVER.to_owned(),
+            ROLES.to_owned(),
+            "pg_snapshot_xmin(pg_current_snapshot())::text".to_owned(),
+            "(pg_current_xact_id_if_assigned() IS NOT NULL)::text".to_owned(),
+        ];
+        for catalog in &CATALOGS {
+            let builtin = catalog.object.map_or_else(
+                || "0".to_owned(),
+                |object| format!("count(*) FILTER (WHERE {object} < {FIRST_NORMAL_OBJECT_ID})"),
+            );
+            parts.push(format!(
+                "(SELECT concat_ws(' ', count(*), {builtin}, \
+                 array_agg(ctid) FILTER (WHERE age(xmin) <= age($1::xid8::xid))) \
+                 FROM pg_catalog.{} WHERE {})",
+                catalog.name, catalog.rows
+            ));
+        }
+        let query = cached_sql::<Array<Text>>(format!("ARRAY[{}]", parts.join(", ")))
+            .bind::<Nullable<Text>, _>(before.map(|before| before.horizon.as_str()));
+        let values: Vec<String> = diesel::select(query).get_result(connection)?;
+        let mut values = values.into_iter();
+        let server = values.next().unwrap_or_default();
+        let roles = values.next().unwrap_or_default();
+        let horizon = values.next().unwrap_or_default();
+        let written = values.next().is_none_or(|written| written != "false");
+        let catalogs = values
+            .filter_map(|value| {
+                let mut fields = value.splitn(3, ' ');
+                Some(CatalogRows {
+                    count: fields.next()?.parse().ok()?,
+                    builtin: fields.next()?.parse().ok()?,
+                    recent: fields.next().map(ToOwned::to_owned),
+                })
+            })
+            .collect();
+        Ok(Self {
+            server,
+            roles,
+            horizon,
+            written,
+            every: if written || before.is_some_and(|before| before.every.is_some()) {
+                Some(CatalogVersions::read(connection)?)
+            } else {
+                None
+            },
+            catalogs,
+        })
+    }
+
+    /// Returns whether these rows were read from the server and the database
+    /// `other` was.
+    pub(super) fn same_server(&self, other: &Self) -> bool {
+        self.server == other.server
+    }
+
+    /// Returns what tells the rows of the objects `initdb` creates from those
+    /// of another time or place.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `diesel::result::Error` if a query fails.
+    pub(super) fn builtin_fingerprint(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<String, diesel::result::Error> {
+        match &self.every {
+            Some(every) => Ok(every.builtin_fingerprint()),
+            None => Ok(CatalogVersions::read(connection)?.builtin_fingerprint()),
+        }
+    }
+
+    /// Returns what the next read compares with, which takes the versions of
+    /// every row only after a transaction that had written.
+    pub(super) fn into_held(mut self) -> Self {
+        if !self.written {
+            self.every = None;
+        }
+        self
+    }
+
+    /// Returns the catalogs whose rows moved since `before`, `None` when a
+    /// move calls for a whole read.
+    fn moved_since(&self, before: &Self) -> Option<Vec<Moved<'_>>> {
+        if let (Some(now), Some(then)) = (&self.every, &before.every) {
+            return now.moved_since(then);
+        }
+        if self.roles != before.roles || self.catalogs.len() != before.catalogs.len() {
+            return None;
+        }
+        let mut moved = Vec::new();
+        for ((catalog, now), then) in CATALOGS.iter().zip(&self.catalogs).zip(&before.catalogs) {
+            if now.builtin != then.builtin {
+                return None;
+            }
+            if now.recent.is_some() || now.count != then.count {
+                if catalog.reach == Reach::Whole {
+                    return None;
+                }
+                moved.push(Moved {
+                    catalog,
+                    recent: Some(now),
+                });
+            }
+        }
+        Some(moved)
+    }
+
+    /// Returns whether no row moved since `before`.
+    pub(super) fn unmoved_since(&self, before: &Self) -> bool {
+        self.moved_since(before)
+            .is_some_and(|moved| moved.is_empty())
+    }
 }
 
 /// The catalogs whose rows name objects, as [`name_clashes`] reads them.
@@ -570,6 +731,39 @@ pub(super) struct Changes {
 }
 
 impl Changes {
+    /// Adds the change of a row of the catalog `catalog` from `old` to `new`,
+    /// `None` for a row created or dropped.
+    fn add(&mut self, catalog: &'static str, old: Option<&OwnedRow>, new: Option<&OwnedRow>) {
+        for row in old.into_iter().chain(new) {
+            match (catalog, row.owner()) {
+                ("pg_trigger", Owner::Relation(oid)) => {
+                    self.triggers.insert(oid);
+                }
+                (_, owner) => {
+                    self.owners.insert(owner);
+                    if catalog == "pg_attribute"
+                        && let Owner::Relation(oid) = owner
+                    {
+                        self.attributes.insert(oid);
+                    }
+                }
+            }
+        }
+        if matches!(catalog, "pg_class" | "pg_proc" | "pg_type") {
+            let renamed = match (old, new) {
+                (Some(old), Some(new)) => old.name != new.name || old.namespace != new.namespace,
+                _ => true,
+            };
+            if renamed {
+                let (rows, names) = self.renamed.entry(NamedCatalog::of(catalog)).or_default();
+                for row in old.into_iter().chain(new) {
+                    rows.insert(row.object);
+                    names.insert(row.name.clone());
+                }
+            }
+        }
+    }
+
     /// Returns whether any change calls for a whole read.
     pub(super) fn needs_whole_read(&self) -> bool {
         self.owners.contains(&Owner::Other)
@@ -584,8 +778,8 @@ impl Changes {
 ///
 /// Returns a `diesel::result::Error` if a query fails.
 pub(super) fn changes(
-    before: &CatalogVersions,
-    now: &CatalogVersions,
+    before: &RecentRows,
+    now: &RecentRows,
     lists: &mut OwnerLists,
     connection: &mut PgConnection,
 ) -> Result<Option<Changes>, diesel::result::Error> {
@@ -593,54 +787,42 @@ pub(super) fn changes(
         return Ok(None);
     };
     let mut changes = Changes::default();
-    for catalog in moved {
+    for Moved { catalog, recent } in moved {
         changes.moved.insert(catalog.name);
-        let list = read_list(catalog, connection)?;
-        let Some(held) = lists.lists.insert(catalog.name, list) else {
+        let Some(held) = lists.lists.get_mut(catalog.name) else {
             return Ok(None);
         };
-        match (&held, &lists.lists[catalog.name]) {
-            (OwnerList::Owners(then), OwnerList::Owners(now)) => {
-                for owner in then.keys().chain(now.keys()) {
-                    if then.get(owner) != now.get(owner) {
-                        if let ("pg_trigger", Owner::Relation(oid)) = (catalog.name, owner) {
-                            changes.triggers.insert(*oid);
-                            continue;
-                        }
-                        changes.owners.insert(*owner);
-                        if catalog.name == "pg_attribute"
-                            && let Owner::Relation(oid) = owner
-                        {
-                            changes.attributes.insert(*oid);
-                        }
+        if let Some(rows) = recent {
+            if let Some(places) = &rows.recent {
+                for row in read_list(catalog, Some(places), connection)? {
+                    if row.object < FIRST_NORMAL_OBJECT_ID {
+                        return Ok(None);
+                    }
+                    let old = held.insert((row.object, row.part), row.clone());
+                    if old.as_ref() != Some(&row) {
+                        changes.add(catalog.name, old.as_ref(), Some(&row));
                     }
                 }
             }
-            (OwnerList::Named(then), OwnerList::Named(now)) => {
-                let kind = NamedCatalog::of(catalog.name);
-                for oid in then.keys().chain(now.keys()) {
-                    let (old, new) = (then.get(oid), now.get(oid));
-                    if old == new {
-                        continue;
-                    }
-                    for row in old.into_iter().chain(new) {
-                        changes.owners.insert(Owner::new(&row.kind, row.owner));
-                    }
-                    let renamed = match (old, new) {
-                        (Some(old), Some(new)) => {
-                            old.name != new.name || old.namespace != new.namespace
-                        }
-                        _ => true,
-                    };
-                    if renamed {
-                        let (rows, names) = changes.renamed.entry(kind).or_default();
-                        rows.insert(*oid);
-                        names.extend(old.into_iter().chain(new).map(|row| row.name.clone()));
-                    }
-                }
+            // `pg_inherits` lists each row under both its relations.
+            let listed = if catalog.name == "pg_inherits" { 2 } else { 1 };
+            if held.len() == (rows.count - rows.builtin) * listed {
+                continue;
             }
-            _ => return Ok(None),
         }
+        let now = by_key(read_list(catalog, None, connection)?);
+        for (key, row) in &now {
+            let old = held.get(key);
+            if old != Some(row) {
+                changes.add(catalog.name, old, Some(row));
+            }
+        }
+        for (key, row) in &*held {
+            if !now.contains_key(key) {
+                changes.add(catalog.name, Some(row), None);
+            }
+        }
+        *held = now;
     }
     let owners = &changes.owners;
     changes
