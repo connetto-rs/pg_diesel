@@ -15,7 +15,7 @@ use sqlparser::{
 
 use crate::cached_sql::{cached_sql, namespace_name};
 use crate::{
-    database::ParsedTexts,
+    database::{ParsedTexts, RelationFilter},
     model_metadata::{TargetRelation, decode_deferral},
     schema::pg_catalog::{pg_namespace::pg_namespace, pg_proc::pg_proc, pg_trigger::pg_trigger},
     shared::schema::pg_catalog::pg_class,
@@ -207,8 +207,7 @@ fn decode_enablement(tgenabled: &str) -> Option<TriggerEnablement> {
 
 impl TriggerMetadata {
     /// Loads the trigger rows of the tables, foreign tables and plain views
-    /// the schemas `schemas` hold, restricting the tables to the OIDs
-    /// `table_oids` when it names some.
+    /// the schemas `schemas` hold, for the relations `filter` names.
     ///
     /// A partition's copy of a trigger on its partitioned table is internal
     /// before `PostgreSQL` 15, and it is told apart from the engine's own
@@ -219,7 +218,7 @@ impl TriggerMetadata {
     /// Returns a `diesel::result::Error` if the query fails.
     pub(crate) fn load_filtered(
         schemas: &[String],
-        table_oids: Option<&[u32]>,
+        filter: RelationFilter<'_>,
         conn: &mut PgConnection,
     ) -> Result<Vec<TriggerRow>, diesel::result::Error> {
         let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
@@ -271,8 +270,12 @@ impl TriggerMetadata {
                 ),
             ))
             .into_boxed();
-        if let Some(oids) = table_oids {
-            query = query.filter(pg_class::relkind.eq("v").or(pg_class::oid.eq_any(oids)));
+        match filter {
+            RelationFilter::Every => {}
+            RelationFilter::Tables(oids) => {
+                query = query.filter(pg_class::relkind.eq("v").or(pg_class::oid.eq_any(oids)));
+            }
+            RelationFilter::Only(oids) => query = query.filter(pg_class::oid.eq_any(oids)),
         }
         query.load(conn)
     }

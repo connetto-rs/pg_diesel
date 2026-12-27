@@ -14,7 +14,7 @@ use crate::{
     PgDieselDatabase,
     database::{
         AclColumnGrant, AclExtensionGrant, AclSchemaGrant, AclTableGrant, PgSharedObjects,
-        RowScope, ServerVersion, VersionCatalog,
+        RelationFilter, RowScope, ServerVersion, VersionCatalog,
         builtin_rows::{BuiltinRows, with_builtin},
         catalog_cache::{CatalogCacheRows, TypeReach},
         catalog_reach::CatalogReach,
@@ -565,7 +565,11 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             Ok(QualifiedRows {
                 views: PgView::load_all(&schemas, connection)?,
                 materialized_views: PgMatview::load_all(&schemas, connection)?,
-                rules: PgRuleEntry::load_filtered(&schemas, table_oids.as_deref(), connection)?,
+                rules: PgRuleEntry::load_filtered(
+                    &schemas,
+                    RelationFilter::tables(table_oids.as_deref()),
+                    connection,
+                )?,
                 bound_definitions: PgProc::load_bound_definitions(
                     connection,
                     function_filter.as_deref(),
@@ -707,7 +711,11 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             )?,
             materialized_views,
             rules,
-            triggers: TriggerMetadata::load_filtered(&schemas, table_oids.as_deref(), connection)?,
+            triggers: TriggerMetadata::load_filtered(
+                &schemas,
+                RelationFilter::tables(table_oids.as_deref()),
+                connection,
+            )?,
             extensions: PgExtensionEntry::load_all(connection)?,
             domains: DomainRows::fetch(connection)?,
             user_defined_types: PgUserDefinedType::fetch_rows(&schemas, connection)?,
@@ -718,13 +726,13 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             role_settings: PgDbRoleSetting::fetch_rows(&catalog, connection)?,
             table_grants: AclTableGrant::load_filtered(
                 &schemas,
-                table_oids.as_deref(),
+                RelationFilter::tables(table_oids.as_deref()),
                 connection,
             )?,
             schema_grants: AclSchemaGrant::load(&schemas, connection)?,
             column_grants: AclColumnGrant::load_filtered(
                 &schemas,
-                table_oids.as_deref(),
+                RelationFilter::tables(table_oids.as_deref()),
                 connection,
             )?,
             stored: {

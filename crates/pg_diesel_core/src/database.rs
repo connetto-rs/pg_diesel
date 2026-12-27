@@ -38,6 +38,8 @@ mod server_version;
 mod shared_objects;
 pub(crate) use shared_objects::ParsedTexts;
 pub use shared_objects::PgSharedObjects;
+mod relation_filter;
+pub(crate) use relation_filter::RelationFilter;
 mod type_facts;
 mod written_collation;
 mod written_type;

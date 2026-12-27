@@ -562,6 +562,8 @@ pub(super) struct Changes {
     /// The relations of which nothing but the triggers changed, which
     /// `owners` leaves out.
     pub(super) triggers: HashSet<u32>,
+    /// The catalogs whose rows moved.
+    pub(super) moved: HashSet<&'static str>,
     /// The rows created, dropped, renamed or moved to another schema, by
     /// catalog, with their names before and after.
     pub(super) renamed: HashMap<NamedCatalog, (HashSet<u32>, HashSet<String>)>,
@@ -592,6 +594,7 @@ pub(super) fn changes(
     };
     let mut changes = Changes::default();
     for catalog in moved {
+        changes.moved.insert(catalog.name);
         let list = read_list(catalog, connection)?;
         let Some(held) = lists.lists.insert(catalog.name, list) else {
             return Ok(None);
