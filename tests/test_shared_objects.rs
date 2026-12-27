@@ -744,7 +744,8 @@ async fn builtin_rows_are_fetched_again_only_after_a_change() {
     connection
         .batch_execute("ALTER FUNCTION pg_catalog.abs(int) COST 7;")
         .expect("the built-in function changes");
-    assert_eq!(read(&mut connection), fetching);
+    // One query lists the changed functions and finds the built-in one.
+    assert_eq!(read(&mut connection), fetching + 1);
     connection
         .batch_execute("CREATE SCHEMA added;")
         .expect("the schema is created");
