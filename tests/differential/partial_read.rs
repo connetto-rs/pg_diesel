@@ -695,6 +695,21 @@ const CASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "rollback to a savepoint beside another change",
+        &[
+            "BEGIN",
+            "SAVEPOINT kept",
+            "DROP SEQUENCE app.counter",
+            "ROLLBACK TO SAVEPOINT kept; CREATE SEQUENCE app.other; DROP TABLE app.events_2026",
+            "ALTER TABLE app.items RENAME TO goods",
+            "ROLLBACK",
+        ],
+    ),
+    (
+        "an object replaced by another",
+        &["DROP TABLE app.events_2026; CREATE TABLE app.events_2027 (at date, amount int)"],
+    ),
+    (
         "default privileges",
         &["ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT SELECT ON TABLES TO reader"],
     ),
@@ -733,7 +748,11 @@ const CASES: &[(&str, &[&str])] = &[
     ),
     (
         "built-in objects",
-        &["ALTER FUNCTION pg_catalog.abs(int) COST 7"],
+        &[
+            "ALTER FUNCTION pg_catalog.abs(int) COST 7",
+            "COMMENT ON FUNCTION pg_catalog.abs(int) IS 'Magnitude'",
+            "REVOKE EXECUTE ON FUNCTION pg_catalog.abs(int) FROM PUBLIC",
+        ],
     ),
     (
         "session",
@@ -785,6 +804,44 @@ async fn partial_reads_answer_as_whole_ones_after_each_kind_of_statement() {
                 .expect("the case database drops");
             drop_document_roles(&mut maintenance);
         }
+        assert!(
+            report.is_empty(),
+            "the partial reads differ on PostgreSQL {major}:\n{}",
+            report.join("\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_reads_see_a_transaction_open_during_the_read_before() {
+    for &major in COMPILED_MAJORS {
+        let docker = reference_docker(major, MAINTENANCE)
+            .await
+            .expect("the container starts");
+        let [mut connection, mut other]: [PgConnection; 2] = [(); 2].map(|()| {
+            establish_connection(docker.port, MAINTENANCE)
+                .expect("the database accepts connections")
+        });
+        connection
+            .batch_execute(FIXTURE)
+            .expect("the fixture is created");
+        // A read waiting for a lock of the open transaction fails.
+        apply(&mut connection, "SET statement_timeout = '30s'");
+        let mut shared = PgSharedObjects::default();
+        let mut report = Vec::new();
+        let mut read = |connection: &mut PgConnection, moment: &str| {
+            for difference in partial_against_whole(connection, MAINTENANCE, &mut shared) {
+                report.push(format!("{moment}: {difference}"));
+            }
+        };
+        apply(&mut other, "BEGIN");
+        apply(&mut other, "CREATE TABLE app.late (id int PRIMARY KEY)");
+        apply(&mut other, "DROP FUNCTION app.counted()");
+        read(&mut connection, "before");
+        apply(&mut connection, "CREATE TABLE app.early (id int)");
+        read(&mut connection, "with the other transaction open");
+        apply(&mut other, "COMMIT");
+        read(&mut connection, "after the other transaction");
         assert!(
             report.is_empty(),
             "the partial reads differ on PostgreSQL {major}:\n{}",
