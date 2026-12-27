@@ -84,6 +84,8 @@ struct Reread {
     functions: HashSet<u32>,
     /// The types.
     types: HashSet<u32>,
+    /// The relations of which only the triggers are read again.
+    triggers: HashSet<u32>,
 }
 
 impl Reread {
@@ -174,7 +176,10 @@ fn closure(
     changes: &Changes,
     connection: &mut PgConnection,
 ) -> Result<Option<Reread>, diesel::result::Error> {
-    let mut reread = Reread::default();
+    let mut reread = Reread {
+        triggers: changes.triggers.clone(),
+        ..Reread::default()
+    };
     for owner in &changes.owners {
         if reread.add(*owner).is_none() {
             return Ok(None);
@@ -596,8 +601,12 @@ impl Replacement<'_> {
                 PgExtensionEntry::load_members("pg_class", Some(&relation_oids), connection)?
                     .into_iter()
                     .collect();
-            extras.extension_grants =
-                PgExtensionGrant::by_object(AclExtensionGrant::load_relations(connection)?)?;
+            let members: Vec<u32> = extras.extensions.keys().copied().collect();
+            if !members.is_empty() {
+                extras.extension_grants = PgExtensionGrant::by_object(
+                    AclExtensionGrant::load_relations(Some(&members), connection)?,
+                )?;
+            }
         }
         builder = assembly::add_sequences(builder, sequences, &mut extras.descriptions, &mut units);
         let all_sequences = units.sequence_list();
@@ -788,6 +797,32 @@ impl Replacement<'_> {
                 shared,
                 &mut units,
             );
+        }
+
+        let trigger_oids: Vec<u32> = reread
+            .triggers
+            .difference(&reread.relations)
+            .copied()
+            .collect();
+        if !trigger_oids.is_empty() {
+            let named: HashSet<RelationName> = relation_rows(&trigger_oids, schemas, connection)?
+                .into_iter()
+                .map(|relation| (relation.schema, relation.name))
+                .collect();
+            for name in &named {
+                for trigger in units.triggers.remove(name).unwrap_or_default() {
+                    builder.remove_trigger(&trigger);
+                }
+            }
+            let mut triggers =
+                TriggerMetadata::load_filtered(schemas, Some(&trigger_oids), connection)?;
+            triggers.retain(|row| {
+                let (schema, name) = row.relation();
+                named.contains(&(schema.to_owned(), name.to_owned()))
+            });
+            for row in triggers {
+                builder = assembly::add_trigger(builder, row, shared, &mut units)?;
+            }
         }
 
         // The objects calling a function by a name whose functions changed
