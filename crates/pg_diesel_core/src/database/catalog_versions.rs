@@ -300,11 +300,85 @@ const OWNERS: &str = "WITH relation_owner AS (\
      LEFT JOIN relation_owner AS relation ON con.conrelid <> 0 AND relation.oid = con.conrelid \
      LEFT JOIN type_owner AS type ON con.conrelid = 0 AND type.oid = con.contypid) ";
 
+/// Returns the subquery answering the `kind` and `owner` of the relation
+/// `oid`, as `relation_owner` of [`OWNERS`] does, found by OID whatever the
+/// statistics say.
+fn relation_at(oid: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN target.relkind = 'c' THEN 't' ELSE 'r' END AS kind, \
+         CASE WHEN target.relkind = 'c' THEN target.reltype \
+              WHEN target.relkind = 't' THEN coalesce((SELECT stored.oid \
+              FROM pg_catalog.pg_class AS stored WHERE stored.reltoastrelid = target.oid), \
+              target.oid) \
+              ELSE target.oid END AS owner \
+         FROM pg_catalog.pg_class AS relation \
+         LEFT JOIN pg_catalog.pg_index AS index ON index.indexrelid = relation.oid \
+         JOIN pg_catalog.pg_class AS target \
+         ON target.oid = coalesce(index.indrelid, relation.oid) \
+         WHERE relation.oid = {oid} OFFSET 0)"
+    )
+}
+
+/// Returns the subquery answering the `kind` and `owner` of the type `oid`,
+/// as `type_owner` of [`OWNERS`] does.
+fn type_at(oid: &str) -> String {
+    let relation = relation_at("element.typrelid");
+    format!(
+        "(SELECT CASE WHEN element.typrelid <> 0 AND relation.kind = 'r' THEN 'r' ELSE 't' END \
+         AS kind, \
+         CASE WHEN element.typrelid <> 0 AND relation.kind = 'r' THEN relation.owner \
+              ELSE element.oid END AS owner \
+         FROM pg_catalog.pg_type AS type \
+         LEFT JOIN pg_catalog.pg_type AS array_of \
+         ON array_of.oid = type.typelem AND array_of.typarray = type.oid \
+         JOIN pg_catalog.pg_type AS element ON element.oid = coalesce(array_of.oid, type.oid) \
+         LEFT JOIN LATERAL {relation} AS relation ON true \
+         WHERE type.oid = {oid} OFFSET 0)"
+    )
+}
+
+/// Returns the subquery answering the `kind` and `owner` of the constraint
+/// `oid`, as `constraint_owner` of [`OWNERS`] does.
+fn constraint_at(oid: &str) -> String {
+    let (relation, contained) = (relation_at("con.conrelid"), type_at("con.contypid"));
+    format!(
+        "(SELECT coalesce(relation.kind, type.kind, 'o') AS kind, \
+         coalesce(relation.owner, type.owner, 0::oid) AS owner \
+         FROM pg_catalog.pg_constraint AS con \
+         LEFT JOIN LATERAL {relation} AS relation ON con.conrelid <> 0 \
+         LEFT JOIN LATERAL {contained} AS type ON con.conrelid = 0 \
+         WHERE con.oid = {oid} OFFSET 0)"
+    )
+}
+
 /// Returns the joins resolving the owner of the object of class `class`
 /// and OID `object` beside the expressions of the owner's kind and OID.
-fn object_owner(class: &str, object: &str) -> (String, String, String) {
-    let joins = format!(
-        "LEFT JOIN pg_catalog.pg_trigger AS trigger \
+///
+/// With `each` the owner of each row is looked up by OID, which suits a few
+/// rows, and otherwise through the common table expressions of [`OWNERS`].
+fn object_owner(class: &str, object: &str, each: bool) -> (String, String, String) {
+    let joins = if each {
+        let relation = relation_at(&format!(
+            "CASE {class} \
+             WHEN 'pg_catalog.pg_class'::regclass THEN {object} \
+             WHEN 'pg_catalog.pg_trigger'::regclass THEN \
+             (SELECT tgrelid FROM pg_catalog.pg_trigger WHERE oid = {object}) \
+             WHEN 'pg_catalog.pg_policy'::regclass THEN \
+             (SELECT polrelid FROM pg_catalog.pg_policy WHERE oid = {object}) \
+             WHEN 'pg_catalog.pg_rewrite'::regclass THEN \
+             (SELECT ev_class FROM pg_catalog.pg_rewrite WHERE oid = {object}) \
+             WHEN 'pg_catalog.pg_attrdef'::regclass THEN \
+             (SELECT adrelid FROM pg_catalog.pg_attrdef WHERE oid = {object}) END"
+        ));
+        let (contained, con) = (type_at(object), constraint_at(object));
+        format!(
+            "LEFT JOIN LATERAL {relation} AS relation ON true \
+             LEFT JOIN LATERAL {contained} AS type ON {class} = 'pg_catalog.pg_type'::regclass \
+             LEFT JOIN LATERAL {con} AS con ON {class} = 'pg_catalog.pg_constraint'::regclass "
+        )
+    } else {
+        format!(
+            "LEFT JOIN pg_catalog.pg_trigger AS trigger \
          ON {class} = 'pg_catalog.pg_trigger'::regclass AND trigger.oid = {object} \
          LEFT JOIN pg_catalog.pg_policy AS policy \
          ON {class} = 'pg_catalog.pg_policy'::regclass AND policy.oid = {object} \
@@ -322,7 +396,8 @@ fn object_owner(class: &str, object: &str) -> (String, String, String) {
          ON {class} = 'pg_catalog.pg_type'::regclass AND type.oid = {object} \
          LEFT JOIN constraint_owner AS con \
          ON {class} = 'pg_catalog.pg_constraint'::regclass AND con.oid = {object} "
-    );
+        )
+    };
     let kind = format!(
         "CASE WHEN {class} = 'pg_catalog.pg_proc'::regclass THEN 'f'::text \
          ELSE coalesce(relation.kind, type.kind, con.kind, 'o') END"
@@ -336,26 +411,32 @@ fn object_owner(class: &str, object: &str) -> (String, String, String) {
 
 /// Returns the `FROM` of the rows of the per-object catalog `catalog`,
 /// aliased `entry`, beside the expressions of their owner's kind and OID.
-fn owned_rows(catalog: &str) -> (String, String, String) {
+fn owned_rows(catalog: &str, each: bool) -> (String, String, String) {
     let joined =
         |from: String, alias: &str| (from, format!("{alias}.kind"), format!("{alias}.owner"));
     let relation = |column: &str| {
-        joined(
+        let from = if each {
+            let relation = relation_at(&format!("entry.{column}"));
+            format!("pg_catalog.{catalog} AS entry JOIN LATERAL {relation} AS relation ON true")
+        } else {
             format!(
                 "pg_catalog.{catalog} AS entry \
                  JOIN relation_owner AS relation ON relation.oid = entry.{column}"
-            ),
-            "relation",
-        )
+            )
+        };
+        joined(from, "relation")
     };
     let typed = |column: &str| {
-        joined(
+        let from = if each {
+            let contained = type_at(&format!("entry.{column}"));
+            format!("pg_catalog.{catalog} AS entry JOIN LATERAL {contained} AS type ON true")
+        } else {
             format!(
                 "pg_catalog.{catalog} AS entry \
                  JOIN type_owner AS type ON type.oid = entry.{column}"
-            ),
-            "type",
-        )
+            )
+        };
+        joined(from, "type")
     };
     match catalog {
         "pg_class" => relation("oid"),
@@ -379,6 +460,13 @@ fn owned_rows(catalog: &str) -> (String, String, String) {
         "pg_type" => typed("oid"),
         "pg_enum" => typed("enumtypid"),
         "pg_range" => typed("rngtypid"),
+        "pg_constraint" if each => joined(
+            format!(
+                "pg_catalog.pg_constraint AS entry JOIN LATERAL {} AS con ON true",
+                constraint_at("entry.oid")
+            ),
+            "con",
+        ),
         "pg_constraint" => joined(
             "pg_catalog.pg_constraint AS entry \
              JOIN constraint_owner AS con ON con.oid = entry.oid"
@@ -396,7 +484,7 @@ fn owned_rows(catalog: &str) -> (String, String, String) {
             "entry.aggfnoid".to_owned(),
         ),
         _ => {
-            let (joins, kind, owner) = object_owner("entry.classoid", "entry.objoid");
+            let (joins, kind, owner) = object_owner("entry.classoid", "entry.objoid", each);
             (
                 format!("pg_catalog.{catalog} AS entry {joins}"),
                 kind,
@@ -488,7 +576,7 @@ fn read_list(
     places: Option<&str>,
     connection: &mut PgConnection,
 ) -> Result<Vec<OwnedRow>, diesel::result::Error> {
-    let (from, kind, owner) = owned_rows(catalog.name);
+    let (from, kind, owner) = owned_rows(catalog.name, places.is_some());
     let (object, part) = match catalog.name {
         "pg_inherits" => ("related", "entry.part"),
         "pg_attribute" => ("attrelid", "entry.attnum::bigint"),
@@ -503,7 +591,12 @@ fn read_list(
     };
     let (owners, scope) = match places {
         Some(_) => (
-            OWNERS.replace(" AS (SELECT", " AS NOT MATERIALIZED (SELECT"),
+            // `pg_inherits` alone is found through both its relations.
+            if catalog.name == "pg_inherits" {
+                OWNERS.to_owned()
+            } else {
+                String::new()
+            },
             "entry.ctid = ANY($1::tid[])".to_owned(),
         ),
         None => (
@@ -900,9 +993,9 @@ pub(super) fn dependents(
     referenced: &[u32],
     connection: &mut PgConnection,
 ) -> Result<Vec<Dependent>, diesel::result::Error> {
-    let (joins, kind, owner) = object_owner("dependency.classid", "dependency.objid");
+    let (joins, kind, owner) = object_owner("dependency.classid", "dependency.objid", true);
     cached_sql::<Untyped>(format!(
-        "{OWNERS} SELECT DISTINCT dependency.refobjid AS referenced, \
+        "SELECT DISTINCT dependency.refobjid AS referenced, \
          {kind} AS kind, {owner} AS owner \
          FROM pg_catalog.pg_depend AS dependency {joins}\
          WHERE dependency.refclassid IN ('pg_catalog.pg_class'::regclass, \
