@@ -384,6 +384,7 @@ impl Table {
                 continue;
             };
             let foreign_key = shared.share_value(PgForeignKey::new(
+                constraint.oid,
                 usage,
                 constraint.referenced_schema,
                 constraint.referenced_name,

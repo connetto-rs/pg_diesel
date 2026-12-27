@@ -367,6 +367,8 @@ fn fetch_constraint_descriptions(
 /// What `pg_constraint` records for a foreign key beyond the first
 /// `key_column_usage` row.
 pub(crate) struct ForeignKeyConstraint {
+    /// The OID of the constraint.
+    pub(crate) oid: u32,
     /// The row `information_schema.referential_constraints` holds for the
     /// key.
     pub(crate) referential_constraint: ReferentialConstraint,
@@ -390,6 +392,9 @@ pub(crate) struct ForeignKeyConstraint {
 #[derive(Debug, QueryableByName)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct ForeignKeyRow {
+    /// The OID of the constraint.
+    #[diesel(sql_type = Oid)]
+    oid: u32,
     /// The OID of the referencing table.
     #[diesel(sql_type = Oid)]
     table_oid: u32,
@@ -461,7 +466,7 @@ fn referential_rule(action: &str) -> String {
 /// `1`.
 fn foreign_key_rows(version: ServerVersion) -> String {
     format!(
-        "SELECT foreign_key.conrelid AS table_oid, foreign_key.conname::text AS name, \
+        "SELECT foreign_key.oid AS oid, foreign_key.conrelid AS table_oid, foreign_key.conname::text AS name, \
          {referenced_schema}::text AS referenced_schema, \
          referenced.relname::text AS referenced_name, \
          ARRAY(SELECT referenced_column.attname::text \
@@ -538,6 +543,7 @@ fn group_foreign_keys(
         constraints.entry(row.table_oid).or_default().insert(
             row.name,
             ForeignKeyConstraint {
+                oid: row.oid,
                 referential_constraint,
                 referenced_schema: row.referenced_schema,
                 referenced_name: row.referenced_name,

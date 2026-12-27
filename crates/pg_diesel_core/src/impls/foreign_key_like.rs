@@ -45,6 +45,11 @@ impl ForeignKeyLike for PgForeignKey {
         Ok(Some(Cow::Borrowed(self.model().constraint_name.as_str())))
     }
 
+    fn creation_order(&self, database: &Self::DB) -> Result<u64, LookupError> {
+        metadata(self, database)?;
+        Ok(u64::from(self.oid()))
+    }
+
     fn constraint_doc<'db>(
         &'db self,
         database: &'db Self::DB,
