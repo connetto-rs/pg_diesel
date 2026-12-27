@@ -7,7 +7,7 @@ use diesel::connection::{AnsiTransactionManager, TransactionManager};
 use pg_diesel::{
     database::PgSharedObjects,
     model_metadata::{IndexMetadata, IndexedRelation, PgFunction},
-    sql_traits::traits::{FunctionLike, PolicyLike, TableLike},
+    sql_traits::traits::{FunctionLike, PolicyLike, TableLike, ViewLike},
     sqlparser::{
         keywords::Keyword,
         tokenizer::{Token, Tokenizer},
@@ -240,11 +240,33 @@ fn unlisted_held_objects(database: &PgDieselDatabase) -> Vec<String> {
     unlisted
 }
 
+/// Returns the privileges an extension installed on each relation of
+/// `database`.
+fn installed_privileges(database: &PgDieselDatabase) -> Vec<String> {
+    let tables = database.tables().flat_map(|table| {
+        table
+            .extension_privileges(database)
+            .expect("the table is in the database")
+            .map(|grant| format!("{} {grant:?}", table.table_name()))
+    });
+    let views = database
+        .views()
+        .chain(database.materialized_views())
+        .flat_map(|view| {
+            view.extension_privileges(database)
+                .expect("the view is in the database")
+                .map(|grant| format!("{} {grant:?}", view.view_name()))
+        });
+    tables.chain(views).collect()
+}
+
 /// Returns the functions, the grants and the policies of each role of
-/// `database` in the order it lists them, and its [`descriptions`], by kind.
-fn listings(database: &PgDieselDatabase) -> [(&'static str, Vec<String>); 5] {
+/// `database` in the order it lists them, its [`descriptions`] and its
+/// [`installed_privileges`], by kind.
+fn listings(database: &PgDieselDatabase) -> [(&'static str, Vec<String>); 6] {
     [
         ("description", descriptions(database)),
+        ("installed privilege", installed_privileges(database)),
         (
             "function",
             database
@@ -719,6 +741,19 @@ const CASES: &[(&str, &[&str])] = &[
             "CREATE EXTENSION \"uuid-ossp\" SCHEMA extra",
             "ALTER EXTENSION \"uuid-ossp\" DROP FUNCTION extra.uuid_nil()",
             "DROP EXTENSION \"uuid-ossp\"",
+        ],
+    ),
+    (
+        "relations of an extension",
+        &[
+            "CREATE EXTENSION pg_stat_statements SCHEMA extra;
+             CREATE TABLE app.member (id int);
+             GRANT SELECT ON app.member TO reader;
+             ALTER EXTENSION pg_stat_statements ADD TABLE app.member",
+            "ALTER TABLE app.member ADD COLUMN label text",
+            "GRANT INSERT ON app.member TO reader",
+            "ALTER TABLE app.member RENAME TO renamed",
+            "GRANT DELETE ON extra.pg_stat_statements TO reader",
         ],
     ),
     (
