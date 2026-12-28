@@ -59,6 +59,15 @@ impl SequenceLike for PgSequenceEntry {
         let Some(owned) = self.owner() else {
             return Ok(None);
         };
+        if self.owner_hidden()
+            && let Some(column) = owned.column.as_deref()
+        {
+            return Ok(Some(SequenceOwner::Hidden {
+                schema: &owned.schema,
+                relation: &owned.name,
+                column,
+            }));
+        }
         let missing_column = || {
             let name = owned.column.as_deref().map_or_else(
                 || format!("{}.{} column {}", owned.schema, owned.name, owned.attnum),
