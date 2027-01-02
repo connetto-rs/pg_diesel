@@ -311,11 +311,22 @@ fn partial_against_whole(
     database: &str,
     shared: &mut PgSharedObjects,
 ) -> Vec<String> {
+    let schemas = document_scope(connection).schemas;
+    partial_against_whole_of(&schemas, connection, database, shared)
+}
+
+/// As [`partial_against_whole`], the reads naming the schemas `schemas`.
+fn partial_against_whole_of(
+    schemas: &[String],
+    connection: &mut PgConnection,
+    database: &str,
+    shared: &mut PgSharedObjects,
+) -> Vec<String> {
     let scope = document_scope(connection);
     let partial = PgDieselDatabaseBuilder::default()
         .connection(connection)
         .catalog(database)
-        .schemas(&scope.schemas)
+        .schemas(schemas)
         .read_shared(shared);
     let partial = match partial {
         Ok(partial) => partial,
@@ -324,7 +335,7 @@ fn partial_against_whole(
     let whole: PgDieselDatabase = PgDieselDatabaseBuilder::default()
         .connection(connection)
         .catalog(database)
-        .schemas(&scope.schemas)
+        .schemas(schemas)
         .try_into()
         .expect("the whole read succeeds");
     let whole_facts = match describe(&whole, &scope, &mut AlreadyStored) {
@@ -877,6 +888,65 @@ async fn partial_reads_see_a_transaction_open_during_the_read_before() {
         read(&mut connection, "with the other transaction open");
         apply(&mut other, "COMMIT");
         read(&mut connection, "after the other transaction");
+        assert!(
+            report.is_empty(),
+            "the partial reads differ on PostgreSQL {major}:\n{}",
+            report.join("\n")
+        );
+    }
+}
+
+/// A partial read follows the sequences and types of a schema the read does
+/// not name as a whole read does.
+#[tokio::test]
+async fn partial_reads_follow_objects_of_schemas_not_named() {
+    const STATEMENTS: &[&str] = &[
+        "SELECT 1",
+        "ALTER TABLE app.items ALTER COLUMN amount SET DEFAULT nextval('extra.drawn')",
+        "GRANT SELECT ON SEQUENCE extra.drawn TO reader",
+        "COMMENT ON SEQUENCE extra.drawn IS 'Counted'",
+        "ALTER SEQUENCE extra.drawn INCREMENT BY 2",
+        "ALTER SEQUENCE extra.drawn RENAME TO pulled",
+        "ALTER SEQUENCE extra.pulled SET SCHEMA app",
+        "ALTER SEQUENCE app.pulled SET SCHEMA extra",
+        "GRANT USAGE ON SEQUENCE extra.undrawn TO reader",
+        "ALTER TABLE app.items ALTER COLUMN amount SET DEFAULT nextval('extra.undrawn')",
+        "ALTER TABLE app.items ALTER COLUMN amount DROP DEFAULT",
+        "CREATE TYPE extra.size AS ENUM ('small')",
+        "ALTER TYPE extra.size ADD VALUE 'large'",
+        "CREATE TABLE app.sized (size extra.size)",
+        "DROP TYPE extra.size CASCADE",
+        "GRANT USAGE ON SCHEMA extra TO reader",
+    ];
+    for &major in COMPILED_MAJORS {
+        let docker = reference_docker(major, MAINTENANCE)
+            .await
+            .expect("the container starts");
+        let mut connection: PgConnection = establish_connection(docker.port, MAINTENANCE)
+            .expect("the database accepts connections");
+        connection
+            .batch_execute(FIXTURE)
+            .expect("the fixture is created");
+        connection
+            .batch_execute(
+                "CREATE SEQUENCE extra.drawn; CREATE SEQUENCE extra.undrawn;
+                 GRANT USAGE ON SEQUENCE extra.drawn TO reader;
+                 COMMENT ON SEQUENCE extra.drawn IS 'Drawn'",
+            )
+            .expect("the sequences are created");
+        let mut shared = PgSharedObjects::default();
+        let mut report = Vec::new();
+        for statement in STATEMENTS {
+            apply(&mut connection, statement);
+            for difference in partial_against_whole_of(
+                &["app".to_owned()],
+                &mut connection,
+                MAINTENANCE,
+                &mut shared,
+            ) {
+                report.push(format!("after {statement}: {difference}"));
+            }
+        }
         assert!(
             report.is_empty(),
             "the partial reads differ on PostgreSQL {major}:\n{}",

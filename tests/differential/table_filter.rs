@@ -8,8 +8,13 @@ use pg_diesel::{
 
 use pg_diesel::sql_traits::{
     errors::{LookupError, ObjectKind},
-    traits::{ForeignKeyLike, SequenceLike, SequenceOwner, TableLike, ViewLike},
+    structs::{Deployment, SessionSetting, SettingValue},
+    traits::{
+        ColumnLike, DataTypeLike, ForeignKeyLike, FunctionLike, SchemaLike, SequenceLike,
+        SequenceOwner, TableLike, UserDefinedTypeLike, ViewLike,
+    },
 };
+use pg_diesel::sqlparser::{ast::DataType, dialect::PostgreSqlDialect, parser::Parser};
 
 use super::{
     AlreadyStored, BTreeSet, COMPILED_MAJORS, DatabaseLike, Facts, PgConnection, PgDieselDatabase,
@@ -26,6 +31,14 @@ fn load(connection: &mut PgConnection, tables: &[(&str, &str)]) -> PgDieselDatab
         .tables(tables.iter().copied())
         .try_into()
         .expect("the selected tables load")
+}
+
+/// Returns how many grants `database` holds on a relation.
+fn relation_grants(database: &PgDieselDatabase) -> usize {
+    database
+        .table_grants()
+        .filter(|grant| grant.relation_name().is_some())
+        .count()
 }
 
 /// Selects facts owned by the named table.
@@ -77,7 +90,7 @@ async fn selected_tables_preserve_local_facts() {
             table_facts(selected_facts, "app.kept"),
             table_facts(whole_facts, "app.kept")
         );
-        assert_eq!(selected.table_grants().count(), 3);
+        assert_eq!(relation_grants(&selected), 3);
         assert_eq!(selected.column_grants().count(), 1);
         assert_eq!(selected.rules().count(), 1);
         assert_eq!(selected.views().count(), 1);
@@ -95,7 +108,7 @@ async fn selected_tables_preserve_local_facts() {
         assert_eq!(empty.tables().count(), 0);
         assert_eq!(empty.column_grants().count(), 0);
         assert_eq!(empty.rules().count(), 0);
-        assert_eq!(empty.table_grants().count(), 2);
+        assert_eq!(relation_grants(&empty), 2);
         let missing = load(&mut connection, &[("app", "missing")]);
         assert_eq!(missing.tables().count(), 0);
 
@@ -150,7 +163,7 @@ async fn sequences_require_loaded_owning_tables() {
             ObjectKind::Table.not_in_database("app.skipped")
         );
         assert_eq!(selected.sequences().count(), 1);
-        assert_eq!(selected.table_grants().count(), 3);
+        assert_eq!(relation_grants(&selected), 3);
     }
 }
 
@@ -478,6 +491,161 @@ async fn selected_tables_reach_views_of_other_schemas() {
                 readable.keys().any(|key| key.starts_with(kind)),
                 "PostgreSQL {major} loads a `{kind}` fact: {readable:#?}"
             );
+        }
+    }
+}
+
+/// Returns how many fields the composite type `written` names has, `None`
+/// when `database` holds no attributes for it.
+fn field_count(database: &PgDieselDatabase, written: &str) -> Option<usize> {
+    let written: DataType = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(written)
+        .and_then(|mut parser| parser.parse_data_type())
+        .unwrap();
+    database
+        .written_data_type(&written, &[("pg_catalog", false)])
+        .structured_fields(database)
+        .map(Iterator::count)
+}
+
+/// Checks that `database` lists the schemas a load does not name and refuses
+/// the helper whose owner lacks `USAGE` on one.
+fn assert_schema_usage(database: &PgDieselDatabase, deployment: &Deployment, context: &str) {
+    let schemas: Vec<_> = database
+        .schemas()
+        .map(|(schema, ())| schema.stored_name().into_owned())
+        .collect();
+    for declared in ["app", "public", "reach"] {
+        assert!(
+            schemas.iter().any(|name| name == declared),
+            "{context}: {schemas:?}"
+        );
+    }
+    for provided in ["pg_catalog", "pg_toast", "information_schema"] {
+        assert!(
+            schemas.iter().all(|name| name != provided),
+            "{context}: {schemas:?}"
+        );
+    }
+    let reach = database.schema("reach").unwrap();
+    let owner = database.role("schema_reach_owner").unwrap();
+    assert!(!reach.has_usage(owner, database), "{context}");
+    let error = database
+        .functions()
+        .find(|function| function.name() == "visible")
+        .unwrap()
+        .helper_set(&[], deployment, Some("schema_reach_reader"), database, &[])
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("lacks USAGE on schema `reach`"),
+        "{context}: {error}"
+    );
+}
+
+/// Checks that `database` lists the types of the schema it does not name and
+/// holds the fields of its composites and row types.
+fn assert_declared_types(database: &PgDieselDatabase, context: &str) {
+    let mut types: Vec<_> = database
+        .user_defined_types()
+        .filter(|listed| listed.stored_schema().as_deref() == Some("reach"))
+        .map(UserDefinedTypeLike::name)
+        .collect();
+    types.sort_unstable();
+    assert_eq!(types, ["mood", "packed", "pair"], "{context}");
+    let pairs = database
+        .tables()
+        .find(|table| table.table_name() == "pairs")
+        .unwrap();
+    let pair = pairs.of_type(database).unwrap().unwrap();
+    assert_eq!(UserDefinedTypeLike::name(pair), "pair", "{context}");
+    assert_eq!(field_count(database, "reach.packed"), Some(2), "{context}");
+    assert_eq!(field_count(database, "reach.members"), Some(2), "{context}");
+}
+
+/// A load naming one schema, with a table selection or without, holds the
+/// other schemas with their grants, the sequences its column defaults draw
+/// from there with their facts, and the types declared there, so what it
+/// answers about `USAGE` is what `PostgreSQL` enforces.
+#[tokio::test]
+async fn loads_hold_what_they_reach_in_schemas_they_do_not_name() {
+    for &major in COMPILED_MAJORS {
+        let docker = reference_docker(major, "schema_reach").await.unwrap();
+        let mut connection: PgConnection =
+            establish_connection(docker.port, "schema_reach").unwrap();
+        connection
+            .batch_execute(include_str!("schema_reach.sql"))
+            .unwrap();
+        connection
+            .batch_execute(
+                "BEGIN; SET LOCAL ROLE schema_reach_reader; SET LOCAL app.user_id = 'ann';",
+            )
+            .unwrap();
+        let refusal = connection
+            .batch_execute("SELECT app.visible()")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(refusal, "permission denied for schema reach");
+        connection.batch_execute("ROLLBACK").unwrap();
+
+        let mut read = |schemas: &[&str], tables: Option<&[(&str, &str)]>| -> PgDieselDatabase {
+            let mut builder = PgDieselDatabaseBuilder::default()
+                .connection(&mut connection)
+                .catalog("schema_reach")
+                .schemas(schemas);
+            if let Some(tables) = tables {
+                builder = builder.tables(tables.iter().copied());
+            }
+            builder.try_into().unwrap()
+        };
+        let whole = read(&["app", "reach"], None);
+        let named = read(&["app"], None);
+        let selected = read(
+            &["app"],
+            Some(&[("app", "notes"), ("app", "grants"), ("app", "pairs")]),
+        );
+
+        let caller =
+            SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text)).unwrap();
+        let deployment =
+            Deployment::new("schema_reach_reader", ["schema_reach_reader"], [caller]).unwrap();
+        let sequence_facts = |database: &PgDieselDatabase| {
+            let scope = Scope {
+                default_schema: "public".to_owned(),
+                schemas: vec!["app".to_owned(), "reach".to_owned()],
+                ignored_roles: vec![SUPERUSER.to_owned()],
+                extension_members: BTreeSet::new(),
+            };
+            describe(database, &scope, &mut AlreadyStored)
+                .unwrap()
+                .into_iter()
+                .filter(|(key, _)| key.contains("reach.ticket"))
+                .collect::<Facts>()
+        };
+        let ticket = sequence_facts(&whole);
+        assert!(
+            ticket.keys().any(|key| key.starts_with("grant ")),
+            "{ticket:#?}"
+        );
+
+        for (load, database) in [("named", &named), ("selected", &selected)] {
+            let context = format!("PostgreSQL {major}, {load}");
+            assert_schema_usage(database, &deployment, &context);
+            assert_declared_types(database, &context);
+
+            let sequences: Vec<_> = database
+                .sequences()
+                .map(SequenceLike::sequence_name)
+                .collect();
+            assert_eq!(sequences, ["ticket"], "{context}");
+            assert_eq!(sequence_facts(database), ticket, "{context}");
+            let number = database
+                .tables()
+                .flat_map(|table| table.columns(database).unwrap())
+                .find(|column| column.column_name() == "number")
+                .unwrap();
+            assert_eq!(number.drawn_sequences(database).count(), 1, "{context}");
         }
     }
 }

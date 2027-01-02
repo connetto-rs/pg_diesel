@@ -58,7 +58,8 @@ pub struct CompositeAttribute {
 /// attributes it reads are those these reach.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TypeReach<'a> {
-    /// The types the loaded columns and functions declare.
+    /// The types the loaded columns, views and functions declare, beside
+    /// every composite type a database lists.
     pub(crate) types: &'a [u32],
     /// The schemas whose every type the load reads.
     pub(crate) schemas: &'a [String],

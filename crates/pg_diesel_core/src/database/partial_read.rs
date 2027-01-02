@@ -516,17 +516,24 @@ impl Replacement<'_> {
         let mut descriptions: HashMap<u32, String> = HashMap::new();
         let mut sequences: Vec<Arc<PgSequenceEntry>> = Vec::new();
         let mut old_names: HashSet<RelationName> = HashSet::new();
+        let mut new_names: HashSet<RelationName> = HashSet::new();
+        // The sequences read again outside the schemas read, whose grants
+        // are read only while a default draws from them.
+        let mut drawn_outside: Vec<u32> = Vec::new();
+        let outside =
+            |sequence: &PgSequenceEntry| !schemas.iter().any(|schema| schema == sequence.schema());
         if relations_changed {
+            let rows = SequenceRows::fetch(schemas, RelationFilter::Every, connection)?;
             let described: Vec<u32> = reread
                 .relations
                 .iter()
-                .chain(units.sequences.keys())
                 .copied()
+                .chain(rows.oids())
                 .collect();
             descriptions = relation_descriptions(&described, connection)?;
             let mut read: HashSet<u32> = HashSet::new();
             let mut changed: Vec<u32> = Vec::new();
-            for sequence in PgSequenceEntry::from_rows(SequenceRows::fetch(schemas, connection)?) {
+            for sequence in PgSequenceEntry::from_rows(rows) {
                 let sequence = shared.share(sequence.oid(), sequence);
                 read.insert(sequence.oid());
                 // A sequence whose description changed reads as the held one.
@@ -539,6 +546,10 @@ impl Replacement<'_> {
                     continue;
                 }
                 changed.push(sequence.oid());
+                if outside(&sequence) {
+                    drawn_outside.push(sequence.oid());
+                    new_names.insert((sequence.schema().to_owned(), sequence.name().to_owned()));
+                }
                 sequences.push(sequence);
             }
             let replaced: Vec<u32> = units
@@ -551,7 +562,7 @@ impl Replacement<'_> {
                 if let Some(sequence) = units.sequences.remove(&oid) {
                     builder.remove_sequence(&sequence);
                     // The grants of any other sequence are not read again.
-                    if reread.relations.contains(&oid) {
+                    if reread.relations.contains(&oid) || outside(&sequence) {
                         old_names
                             .insert((sequence.schema().to_owned(), sequence.name().to_owned()));
                     }
@@ -592,10 +603,11 @@ impl Replacement<'_> {
                 units.forget_calls(Caller::MaterializedView(*oid));
             }
         }
-        let new_names: HashSet<RelationName> = relations
-            .iter()
-            .map(|relation| (relation.schema.clone(), relation.name.clone()))
-            .collect();
+        new_names.extend(
+            relations
+                .iter()
+                .map(|relation| (relation.schema.clone(), relation.name.clone())),
+        );
         let replaced_names: HashSet<RelationName> = old_names.union(&new_names).cloned().collect();
         for name in &replaced_names {
             for rule in units.rules.remove(name).unwrap_or_default() {
@@ -943,9 +955,10 @@ impl Replacement<'_> {
         }
 
         if relations_changed {
-            let mut rows = AclTableGrant::load_filtered(
+            let mut rows = AclTableGrant::load_beside(
                 schemas,
                 RelationFilter::Only(&relation_oids),
+                &drawn_outside,
                 connection,
             )?;
             rows.retain(|row| {

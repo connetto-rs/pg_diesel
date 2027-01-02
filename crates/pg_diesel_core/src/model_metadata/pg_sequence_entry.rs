@@ -32,6 +32,7 @@ use sqlparser_walk::walk_expressions;
 
 use crate::cached_sql::{cached_sql, column_readable, namespace_name};
 use crate::{
+    database::RelationFilter,
     impls::string_to_action,
     schema::pg_catalog::{
         pg_attrdef::pg_attrdef, pg_depend::pg_depend, pg_namespace::pg_namespace,
@@ -285,13 +286,16 @@ impl PgSequenceEntry {
         }
     }
 
-    /// The sequence's own rows, one per sequence of the requested schemas.
+    /// The sequence's own rows, one per sequence of the requested schemas
+    /// and per sequence of any other a column default of the relations
+    /// `filter` names draws from.
     ///
     /// # Errors
     ///
     /// Returns a `diesel::result::Error` if the query fails.
     fn sequence_rows(
         schemas: &[String],
+        filter: RelationFilter<'_>,
         conn: &mut PgConnection,
     ) -> Result<Vec<SequenceRow>, diesel::result::Error> {
         // `aclexplode` is a table function the DSL cannot place in a `FROM`,
@@ -306,7 +310,11 @@ impl PgSequenceEntry {
         pg_sequence::table
             .inner_join(pg_class::table.on(pg_sequence::seqrelid.eq(pg_class::oid)))
             .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
-            .filter(schema().eq_any(schemas))
+            .filter(
+                schema()
+                    .eq_any(schemas)
+                    .or(filter.defaults_draw_from(schemas)),
+            )
             .select((
                 pg_sequence::seqrelid,
                 pg_class::relname,
@@ -502,7 +510,7 @@ impl PgSequenceEntry {
     }
 }
 
-/// The catalog rows the sequences of a set of schemas are built from, as
+/// The catalog rows the sequences of a read are built from, as
 /// the server returned them.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -518,23 +526,39 @@ pub(crate) struct SequenceRows {
 }
 
 impl SequenceRows {
-    /// Reads every sequence of the schemas `schemas` names, with the rows
-    /// its owner and origin resolve from.
+    /// Reads every sequence of the schemas `schemas` names and every one of
+    /// any other schema a column default of the relations `filter` names
+    /// draws from, with the rows its owner and origin resolve from.
     ///
     /// # Errors
     ///
     /// Returns a `diesel::result::Error` if a query fails.
     pub(crate) fn fetch(
         schemas: &[String],
+        filter: RelationFilter<'_>,
         conn: &mut PgConnection,
     ) -> Result<Self, diesel::result::Error> {
-        let sequences = PgSequenceEntry::sequence_rows(schemas, conn)?;
+        let sequences = PgSequenceEntry::sequence_rows(schemas, filter, conn)?;
         let oids: Vec<u32> = sequences.iter().map(|row| row.seqrelid).collect();
         Ok(Self {
             owners: PgSequenceEntry::owner_rows(&oids, conn)?,
             default_draws: PgSequenceEntry::default_draws(&oids, conn)?,
             sequences,
         })
+    }
+
+    /// Returns the OID of each sequence.
+    pub(crate) fn oids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.sequences.iter().map(|row| row.seqrelid)
+    }
+
+    /// Returns the OIDs of the sequences outside `schemas`.
+    pub(crate) fn outside(&self, schemas: &[String]) -> Vec<u32> {
+        self.sequences
+            .iter()
+            .filter(|row| !schemas.contains(&row.nspname))
+            .map(|row| row.seqrelid)
+            .collect()
     }
 }
 

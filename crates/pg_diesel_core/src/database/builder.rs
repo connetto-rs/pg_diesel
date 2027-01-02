@@ -17,7 +17,7 @@ use crate::{
         RelationFilter, RowScope, ServerVersion, VersionCatalog,
         builtin_rows::{BuiltinRows, with_builtin},
         catalog_cache::{CatalogCacheRows, TypeReach},
-        catalog_reach::CatalogReach,
+        catalog_reach::{CatalogReach, column_types},
         catalog_rows::{
             FunctionRows, PgCatalogRows, PgCatalogRowsHeader, RowSelection, ViewFactsRow,
         },
@@ -277,6 +277,10 @@ impl<'conn, C> PgDieselDatabaseBuilder<'conn, C> {
     ///
     /// `pg_temp` names the reading session's own temporary schema, whose
     /// objects the database records under `pg_temp`.
+    ///
+    /// Every other schema is listed with its grants and its user-defined
+    /// types, except the temporary ones and those `PostgreSQL` provides. Its
+    /// sequences are loaded when a loaded column default draws from them.
     #[must_use]
     pub fn schema<S: AsRef<str>>(mut self, schema: S) -> Self {
         self.schemas.push(schema.as_ref().to_string());
@@ -586,9 +590,21 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             })
         })?;
         let relation_filter = RelationFilter::selection(relation_filter.as_deref());
+        let user_defined_types = PgUserDefinedType::fetch_rows(&schemas, connection)?;
+        let view_types = match &reach {
+            Some(reach) => column_types(connection, &reach.views)?,
+            None => Vec::new(),
+        };
         let reached_types: Vec<u32> = reach.as_ref().map_or_else(Vec::new, |reach| {
             table_rows
                 .attribute_type_oids()
+                .chain(view_types)
+                .chain(
+                    user_defined_types
+                        .iter()
+                        .filter(|(_, _, _, kind)| kind == "c")
+                        .map(|(oid, ..)| *oid),
+                )
                 .chain(reach.functions.iter().flat_map(|function| {
                     function
                         .proallargtypes
@@ -675,6 +691,12 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             })
             .collect();
 
+        let sequences = SequenceRows::fetch(&schemas, relation_filter, connection)?;
+        let declared_schemas: Vec<String> = schema_rows
+            .iter()
+            .map(|schema| schema.model().schema_name.clone())
+            .collect();
+
         Ok(PgCatalogRows {
             selection: RowSelection {
                 catalog: catalog.clone(),
@@ -703,7 +725,6 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             },
             casts: PgCastEntry::fetch_models(connection)?,
             type_facts: TypeFactsRows::fetch(connection)?,
-            sequences: SequenceRows::fetch(&schemas, connection)?,
             relation_descriptions: catalog_descriptions(connection, "pg_class")?,
             type_descriptions: catalog_descriptions(connection, "pg_type")?,
             constraint_descriptions: catalog_descriptions(connection, "pg_constraint")?,
@@ -721,14 +742,20 @@ impl<C: VersionCatalog> PgDieselDatabaseBuilder<'_, C> {
             triggers: TriggerMetadata::load_filtered(&schemas, relation_filter, connection)?,
             extensions: PgExtensionEntry::load_all(connection)?,
             domains: DomainRows::fetch(connection)?,
-            user_defined_types: PgUserDefinedType::fetch_rows(&schemas, connection)?,
+            user_defined_types,
             memberships: crate::models::pg_role::cached_queries::memberships(connection)?,
             membership_grants: self
                 .version_catalog
                 .membership_grants(version, connection)?,
             role_settings: PgDbRoleSetting::fetch_rows(&catalog, connection)?,
-            table_grants: AclTableGrant::load_filtered(&schemas, relation_filter, connection)?,
-            schema_grants: AclSchemaGrant::load(&schemas, connection)?,
+            table_grants: AclTableGrant::load_beside(
+                &schemas,
+                relation_filter,
+                &sequences.outside(&schemas),
+                connection,
+            )?,
+            sequences,
+            schema_grants: AclSchemaGrant::load(&declared_schemas, connection)?,
             column_grants: AclColumnGrant::load_filtered(&schemas, relation_filter, connection)?,
             stored: {
                 let types = with_builtin(

@@ -17,11 +17,11 @@ use std::sync::Arc;
 
 use diesel::{
     BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
-    sql_types::Text,
+    sql_types::{Array, Bool, Text},
 };
 use sql_traits::traits::UserDefinedTypeKind;
 
-use crate::cached_sql::{cached_sql, namespace_name};
+use crate::cached_sql::{cached_sql, declared_schema, namespace_name};
 use crate::database::{CatalogCache, FIRST_NORMAL_OBJECT_ID};
 use crate::{
     model_metadata::PgDataType,
@@ -148,9 +148,10 @@ impl PgUserDefinedType {
         self.composite.as_ref()
     }
 
-    /// Loads every user-defined type of the schemas `schemas` names, from
-    /// the rows `pg_type` holds for them, with the labels of each enum type
-    /// and the attributes of each composite type as `cache` holds them.
+    /// Loads every user-defined type, a temporary one only when `schemas`
+    /// names its schema, from the rows `pg_type` holds, with the labels of
+    /// each enum type and the attributes of each composite type as `cache`
+    /// holds them.
     ///
     /// # Errors
     ///
@@ -168,8 +169,8 @@ impl PgUserDefinedType {
         Self::from_rows(Self::fetch_rows(schemas, conn)?, cache)
     }
 
-    /// Reads the OID, name, schema and `typtype` of every user-defined type
-    /// of the schemas `schemas` names.
+    /// Reads the OID, name, schema and `typtype` of every user-defined type,
+    /// a temporary one only when `schemas` names its schema.
     ///
     /// # Errors
     ///
@@ -199,7 +200,10 @@ impl PgUserDefinedType {
         let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
         pg_type::table
             .inner_join(pg_namespace::table.on(pg_type::typnamespace.eq(pg_namespace::oid)))
-            .filter(schema().eq_any(schemas))
+            .filter(
+                cached_sql::<Bool>(declared_schema!("pg_namespace", "$1"))
+                    .bind::<Array<Text>, _>(schemas),
+            )
             .filter(
                 pg_type::oid.ge(FIRST_NORMAL_OBJECT_ID).and(
                     pg_type::typtype

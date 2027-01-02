@@ -6,11 +6,11 @@ use diesel::{
     sql_types::{Array, Bool, Text},
 };
 
-use crate::cached_sql::{cached_sql, namespace_name};
+use crate::cached_sql::{cached_sql, declared_schema, namespace_name};
 use crate::models::Schemata;
 
 /// The `information_schema.schemata` row of a schema, computed from
-/// `pg_namespace` as the view computes it, privilege filter included.
+/// `pg_namespace` as the view computes it, without its privilege filter.
 const SCHEMA_ROWS: &str = concat!(
     "SELECT current_database()::text AS catalog_name, ",
     namespace_name!("n"),
@@ -29,11 +29,8 @@ const SCHEMA_ROWS: &str = concat!(
      FROM pg_catalog.pg_namespace AS n \
      JOIN pg_catalog.pg_roles AS u ON u.oid = n.nspowner \
      WHERE current_database() = $1 AND ",
-    namespace_name!("n"),
-    " = ANY($2) \
-         AND (pg_has_role(n.nspowner, 'USAGE') \
-         OR has_schema_privilege(n.oid, 'CREATE, USAGE')) \
-     ORDER BY ",
+    declared_schema!("n", "$2"),
+    " ORDER BY ",
     namespace_name!("n")
 );
 
@@ -66,8 +63,11 @@ pub struct PgSchema {
 }
 
 impl PgSchema {
-    /// Loads the named schemas of the given catalog with their `USAGE`
-    /// facts.
+    /// Loads every schema of the given catalog with its `USAGE` facts, those
+    /// `PostgreSQL` provides and temporary ones only when `schemas` names
+    /// them.
+    ///
+    /// A schema the reading role may not use is loaded too.
     ///
     /// Only the built-in `public` schema, OID 2200, gives `PUBLIC` `USAGE`
     /// from creation. A `NULL` `nspacl` is the state a schema is created in,
