@@ -207,7 +207,7 @@ fn decode_enablement(tgenabled: &str) -> Option<TriggerEnablement> {
 
 impl TriggerMetadata {
     /// Loads the trigger rows of the tables, foreign tables and plain views
-    /// the schemas `schemas` hold, for the relations `filter` names.
+    /// `filter` names.
     ///
     /// A partition's copy of a trigger on its partitioned table is internal
     /// before `PostgreSQL` 15, and it is told apart from the engine's own
@@ -222,12 +222,12 @@ impl TriggerMetadata {
         conn: &mut PgConnection,
     ) -> Result<Vec<TriggerRow>, diesel::result::Error> {
         let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
-        let mut query = pg_trigger::table
+        pg_trigger::table
             .inner_join(pg_proc::table.on(pg_trigger::tgfoid.eq(pg_proc::oid)))
             .inner_join(pg_class::table.on(pg_trigger::tgrelid.eq(pg_class::oid)))
             .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
             .filter(pg_class::relkind.eq_any(&["r", "p", "f", "v"]))
-            .filter(schema().eq_any(schemas))
+            .filter(filter.matches(schemas))
             .filter(pg_trigger::tgisinternal.eq(false).or(cached_sql::<Bool>(
                 "EXISTS (SELECT 1 FROM pg_catalog.pg_depend \
                  WHERE pg_depend.objid = pg_trigger.oid \
@@ -269,15 +269,7 @@ impl TriggerMetadata {
                      AND pg_description.objsubid = 0)",
                 ),
             ))
-            .into_boxed();
-        match filter {
-            RelationFilter::Every => {}
-            RelationFilter::Tables(oids) => {
-                query = query.filter(pg_class::relkind.eq("v").or(pg_class::oid.eq_any(oids)));
-            }
-            RelationFilter::Only(oids) => query = query.filter(pg_class::oid.eq_any(oids)),
-        }
-        query.load(conn)
+            .load(conn)
     }
 
     /// Reads one trigger row, decoding the events, timing and orientation the

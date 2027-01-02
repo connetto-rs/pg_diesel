@@ -1,7 +1,15 @@
 //! Submodule providing the `PgMatview` struct representing a row of the
 //! `pg_matviews` view in `PostgreSQL`.
 
-use diesel::{Queryable, QueryableByName, Selectable};
+use diesel::{
+    Queryable, QueryableByName, Selectable,
+    sql_types::{Array, Bool, Nullable, Oid, Text},
+};
+
+use crate::{
+    cached_sql::{cached_sql, namespace_name},
+    database::RelationFilter,
+};
 
 /// Represents a row from the `pg_matviews` view.
 #[derive(Queryable, QueryableByName, Selectable, Debug, PartialEq, Eq, Clone, Hash)]
@@ -34,11 +42,36 @@ impl PgMatview {
         schemas: &[String],
         conn: &mut diesel::PgConnection,
     ) -> Result<Vec<Self>, diesel::result::Error> {
+        Self::load_filtered(schemas, RelationFilter::Every, conn)
+    }
+
+    /// Loads the materialized views `filter` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails.
+    pub(crate) fn load_filtered(
+        schemas: &[String],
+        filter: RelationFilter<'_>,
+        conn: &mut diesel::PgConnection,
+    ) -> Result<Vec<Self>, diesel::result::Error> {
         use crate::schema::pg_catalog::pg_matviews::pg_matviews;
-        use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper};
+        use diesel::{QueryDsl, RunQueryDsl, SelectableHelper};
 
         pg_matviews::table
-            .filter(pg_matviews::schemaname.eq_any(schemas))
+            .filter(
+                cached_sql::<Bool>(format!(
+                    "(pg_matviews.schemaname, pg_matviews.matviewname) IN (\
+                     SELECT namespace.nspname, class.relname \
+                     FROM pg_catalog.pg_class AS class \
+                     JOIN pg_catalog.pg_namespace AS namespace \
+                     ON namespace.oid = class.relnamespace \
+                     WHERE {})",
+                    filter.condition("class", namespace_name!("namespace"))
+                ))
+                .bind::<Array<Text>, _>(schemas)
+                .bind::<Nullable<Array<Oid>>, _>(filter.oids()),
+            )
             .order_by(pg_matviews::matviewname)
             .select(Self::as_select())
             .load::<Self>(conn)

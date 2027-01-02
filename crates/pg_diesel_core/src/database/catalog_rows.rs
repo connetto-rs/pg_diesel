@@ -262,9 +262,10 @@ pub struct PgCatalogRows {
     /// The name of the extension each member type belongs to, by the type's
     /// OID.
     pub(super) type_extensions: Vec<(u32, String)>,
-    /// The views of the schemas read.
+    /// The views of the schemas read, beside those a table selection reaches.
     pub(super) views: Vec<PgView>,
-    /// The materialized views of the schemas read.
+    /// The materialized views of the schemas read, beside those a table
+    /// selection reaches.
     pub(super) materialized_views: Vec<PgMatview>,
     /// The attributes and indexes of the materialized views.
     pub(super) materialized_view_indexes: RelationIndexRows,

@@ -80,15 +80,12 @@ impl AclTableGrant {
              LEFT JOIN pg_catalog.pg_roles AS grantee ON grantee.oid = entry.grantee \
              WHERE class.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') \
                AND entry.grantee <> class.relowner \
-               AND ",
-                namespace_name!("namespace"),
-                " = ANY($1) \
                AND {condition} \
              ORDER BY ",
                 namespace_name!("namespace"),
                 ", class.relname, grantee, privilege_type",
             ),
-            condition = filter.condition()
+            condition = filter.condition("class", namespace_name!("namespace"))
         );
         cached_sql::<Untyped>(sql)
         .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(table_schemas)
