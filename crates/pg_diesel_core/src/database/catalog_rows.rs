@@ -225,7 +225,8 @@ pub struct PgCatalogRows {
     pub(super) header: PgCatalogRowsHeader,
     /// What the builder was asked to read.
     pub(super) selection: RowSelection,
-    /// The schemas read.
+    /// Every schema but those `PostgreSQL` provides and temporary ones,
+    /// beside the schemas read.
     pub(super) schemas: Vec<PgSchema>,
     /// The tables read.
     pub(super) tables: Vec<Table>,
@@ -245,7 +246,8 @@ pub struct PgCatalogRows {
     pub(super) casts: Vec<PgCast>,
     /// The server facts type conversion reads.
     pub(super) type_facts: TypeFactsRows,
-    /// The sequences of the schemas read.
+    /// The sequences of the schemas read, beside those the column defaults
+    /// read draw from.
     pub(super) sequences: SequenceRows,
     /// The `COMMENT ON` text of each relation, by OID.
     pub(super) relation_descriptions: Vec<(u32, String)>,
@@ -277,7 +279,7 @@ pub struct PgCatalogRows {
     pub(super) extensions: Vec<PgExtensionEntry>,
     /// The domains of every schema.
     pub(super) domains: DomainRows,
-    /// The user-defined types of the schemas read.
+    /// The user-defined types of every schema.
     pub(super) user_defined_types: Vec<UserDefinedTypeRow>,
     /// One `(member, role)` OID pair per role membership.
     pub(super) memberships: Vec<(u32, u32)>,

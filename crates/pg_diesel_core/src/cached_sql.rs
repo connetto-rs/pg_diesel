@@ -31,6 +31,26 @@ macro_rules! namespace_name {
 }
 pub(crate) use namespace_name;
 
+/// SQL text telling whether the `pg_namespace` row `$alias` aliases is one of
+/// the schemas bound as `$schemas` or one `PostgreSQL` neither provides nor
+/// keeps temporary or `TOAST` relations in.
+macro_rules! declared_schema {
+    ($alias:literal, $schemas:literal) => {
+        concat!(
+            "(",
+            namespace_name!($alias),
+            " = ANY(",
+            $schemas,
+            ") OR (",
+            $alias,
+            ".nspname !~ '^pg_' AND ",
+            $alias,
+            ".nspname <> 'information_schema'))"
+        )
+    };
+}
+pub(crate) use declared_schema;
+
 /// SQL text telling whether the reading role owns the relation `$class`
 /// aliases or holds a privilege on its column `$attribute` aliases, the
 /// filter `information_schema.columns` applies.

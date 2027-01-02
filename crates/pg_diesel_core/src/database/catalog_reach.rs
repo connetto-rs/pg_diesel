@@ -312,6 +312,26 @@ fn readable_views(
     Ok((unmet, met))
 }
 
+/// Returns the types the columns of `relations` have, each once.
+///
+/// # Errors
+///
+/// Returns a `diesel::result::Error` if the query fails.
+pub(crate) fn column_types(
+    connection: &mut PgConnection,
+    relations: &[u32],
+) -> Result<Vec<u32>, diesel::result::Error> {
+    use crate::shared::schema::pg_catalog::pg_attribute;
+
+    pg_attribute::table
+        .filter(pg_attribute::attrelid.eq_any(relations))
+        .filter(pg_attribute::attnum.gt(0))
+        .filter(pg_attribute::attisdropped.eq(false))
+        .select(pg_attribute::atttypid)
+        .distinct()
+        .load(connection)
+}
+
 /// Returns the node trees of every stored expression of every domain.
 fn domain_seeds(connection: &mut PgConnection) -> Result<Vec<Seed>, diesel::result::Error> {
     use crate::{schema::pg_catalog::pg_type::pg_type, shared::schema::pg_catalog::pg_constraint};

@@ -2104,6 +2104,7 @@ async fn stored_names_keep_their_case() {
 
         let table_grantees: Vec<String> = database
             .table_grants()
+            .filter(|grant| grant.schema_name() == "Notes")
             .flat_map(|grant| grant.grantees(&database))
             .map(ToString::to_string)
             .collect();
@@ -2562,6 +2563,7 @@ async fn a_role_named_public_is_not_the_pseudo_role() {
 
         let mut table_grants: Vec<_> = database
             .table_grants()
+            .filter(|grant| grant.schema_name() == "vault")
             .map(|grant| grant_reach(grant, &database, outsider, named))
             .collect();
         table_grants.sort();
@@ -2856,6 +2858,7 @@ async fn typed_table_of_type() {
             ("readings_low", None),
             ("copied", None),
             ("plain", None),
+            ("pairs", Some(("elsewhere", "pair"))),
         ] {
             assert_eq!(
                 of_type(name).expect("in database"),
@@ -2863,13 +2866,6 @@ async fn typed_table_of_type() {
                 "{name} on PostgreSQL {major}"
             );
         }
-        assert!(
-            matches!(
-                of_type("pairs"),
-                Err(LookupError::ObjectNotInDatabase { .. })
-            ),
-            "a type of an unloaded schema is not in the database on PostgreSQL {major}"
-        );
     }
 }
 
@@ -4537,7 +4533,12 @@ async fn keys_follow_the_reader_privileges() {
             .schemas()
             .map(|(schema, ())| schema.stored_name().into_owned())
             .collect();
-        assert_eq!(schemas, ["app"], "PostgreSQL {major}");
+        for schema in ["app", "closed"] {
+            assert!(
+                schemas.iter().any(|listed| listed == schema),
+                "{schema} on PostgreSQL {major}: {schemas:?}"
+            );
+        }
         let mut tables: Vec<&str> = database.tables().map(TableLike::table_name).collect();
         tables.sort_unstable();
         assert_eq!(

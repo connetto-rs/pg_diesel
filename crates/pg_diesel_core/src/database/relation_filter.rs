@@ -45,6 +45,32 @@ impl<'a> RelationFilter<'a> {
         }
     }
 
+    /// Returns the condition a `pg_class` row of a sequence meets when a
+    /// column default of a relation the filter names draws from it.
+    pub(crate) fn defaults_draw_from<'query>(
+        self,
+        schemas: &'query [String],
+    ) -> CachedSql<'query, Bool>
+    where
+        'a: 'query,
+    {
+        cached_sql(format!(
+            "pg_class.oid IN (SELECT dependency.refobjid \
+             FROM pg_catalog.pg_depend AS dependency \
+             JOIN pg_catalog.pg_attrdef AS attribute_default \
+             ON attribute_default.oid = dependency.objid \
+             JOIN pg_catalog.pg_class AS drawing ON drawing.oid = attribute_default.adrelid \
+             JOIN pg_catalog.pg_namespace AS drawing_schema \
+             ON drawing_schema.oid = drawing.relnamespace \
+             WHERE dependency.classid = 'pg_catalog.pg_attrdef'::regclass \
+             AND dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+             AND {})",
+            self.condition("drawing", namespace_name!("drawing_schema"))
+        ))
+        .bind::<Array<Text>, _>(schemas)
+        .bind::<Nullable<Array<Oid>>, _>(self.oids())
+    }
+
     /// Returns [`Self::condition`] for a query over `pg_class` joined with
     /// `pg_namespace`, reading the schemas `schemas`.
     pub(crate) fn matches<'query>(self, schemas: &'query [String]) -> CachedSql<'query, Bool>

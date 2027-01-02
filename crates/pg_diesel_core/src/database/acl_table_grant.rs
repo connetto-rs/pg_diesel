@@ -56,6 +56,29 @@ impl AclTableGrant {
         Self::load_filtered(table_schemas, RelationFilter::Every, conn)
     }
 
+    /// Loads the grants of the relations `filter` names and of the sequences
+    /// `sequences` of any schema, ordered by schema and relation.
+    pub(crate) fn load_beside(
+        table_schemas: &[String],
+        filter: RelationFilter<'_>,
+        sequences: &[u32],
+        conn: &mut PgConnection,
+    ) -> Result<Vec<Self>, diesel::result::Error> {
+        let mut grants = Self::load_filtered(table_schemas, filter, conn)?;
+        if !sequences.is_empty() {
+            grants.extend(Self::load_filtered(
+                &[],
+                RelationFilter::Selected(sequences),
+                conn,
+            )?);
+            grants.sort_by(|left, right| {
+                (&left.table_schema, &left.table_name)
+                    .cmp(&(&right.table_schema, &right.table_name))
+            });
+        }
+        Ok(grants)
+    }
+
     /// Loads relation grants, for the relations `filter` names.
     pub(crate) fn load_filtered(
         table_schemas: &[String],

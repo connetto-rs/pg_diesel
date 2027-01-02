@@ -126,10 +126,13 @@ async fn written_types_resolve_along_the_given_search_path() {
     assert!(element.enumeration(&database).is_some());
     assert_eq!(element.typmod(&database), None);
 
-    // A table selection reads no attribute of a composite outside its schemas.
-    let unread = resolve("other.pair", &app);
-    assert_eq!(unread.name(&database), "other.pair");
-    assert!(unread.structured_fields(&database).is_none());
+    // A composite outside the schemas a table selection reads has its fields.
+    let outside = resolve("other.pair", &app);
+    assert_eq!(outside.name(&database), "other.pair");
+    assert_eq!(
+        outside.structured_fields(&database).map(Iterator::count),
+        Some(1)
+    );
 
     let catalog_qualified = resolve("postgres.app.score", &app);
     assert_eq!(catalog_qualified.name(&database), "postgres.app.score");
