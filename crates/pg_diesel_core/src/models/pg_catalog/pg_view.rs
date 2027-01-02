@@ -2,10 +2,13 @@
 
 use diesel::{
     prelude::*,
-    sql_types::{Array, Text, Untyped},
+    sql_types::{Array, Nullable, Oid, Text, Untyped},
 };
 
-use crate::cached_sql::{cached_sql, namespace_name};
+use crate::{
+    cached_sql::{cached_sql, namespace_name},
+    database::RelationFilter,
+};
 
 #[derive(
     Queryable, QueryableByName, Selectable, Identifiable, Debug, PartialEq, Eq, Clone, Hash,
@@ -35,22 +38,38 @@ impl PgView {
         schemas: &[String],
         conn: &mut diesel::PgConnection,
     ) -> Result<Vec<Self>, diesel::result::Error> {
+        Self::load_filtered(schemas, RelationFilter::Every, conn)
+    }
+
+    /// Loads the views `filter` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails.
+    pub(crate) fn load_filtered(
+        schemas: &[String],
+        filter: RelationFilter<'_>,
+        conn: &mut diesel::PgConnection,
+    ) -> Result<Vec<Self>, diesel::result::Error> {
         // The rows `pg_views` computes, with the schema named as every other
         // read of the catalog names it.
-        cached_sql::<Untyped>(concat!(
-            "SELECT ",
-            namespace_name!("namespace"),
-            "::text AS schemaname, class.relname::text AS viewname, \
+        let sql = format!(
+            concat!(
+                "SELECT ",
+                namespace_name!("namespace"),
+                "::text AS schemaname, class.relname::text AS viewname, \
              pg_get_userbyid(class.relowner)::text AS viewowner, \
              pg_get_viewdef(class.oid) AS definition \
              FROM pg_catalog.pg_class AS class \
              LEFT JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = class.relnamespace \
-             WHERE class.relkind = 'v' AND ",
-            namespace_name!("namespace"),
-            " = ANY($1) \
+             WHERE class.relkind = 'v' AND {condition} \
              ORDER BY class.relname"
-        ))
-        .bind::<Array<Text>, _>(schemas)
-        .load::<Self>(conn)
+            ),
+            condition = filter.condition("class", namespace_name!("namespace"))
+        );
+        cached_sql::<Untyped>(sql)
+            .bind::<Array<Text>, _>(schemas)
+            .bind::<Nullable<Array<Oid>>, _>(filter.oids())
+            .load::<Self>(conn)
     }
 }

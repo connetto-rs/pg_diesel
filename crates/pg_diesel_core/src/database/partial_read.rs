@@ -719,7 +719,7 @@ impl Replacement<'_> {
             let (facts, mut view_rows, mut materialized_rows) =
                 under_empty_search_path(connection, |connection| {
                     Ok((
-                        view_facts(connection, schemas)?,
+                        view_facts(connection, schemas, RelationFilter::Every)?,
                         PgView::load_all(schemas, connection)?,
                         PgMatview::load_all(schemas, connection)?,
                     ))

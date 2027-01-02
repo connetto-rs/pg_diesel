@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use diesel::{
-    BoolExpressionMethods, ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
+    ExpressionMethods, JoinOnDsl, PgConnection, QueryDsl, RunQueryDsl,
     sql_types::{Array, Text},
 };
 use sqlparser::{
@@ -161,19 +161,19 @@ impl PgRuleEntry {
         Self::load_filtered(schemas, RelationFilter::Every, conn)
     }
 
-    /// Loads relation rules, for the relations `filter` names.
+    /// Loads the rule rows of the relations `filter` names.
     pub(crate) fn load_filtered(
         schemas: &[String],
         filter: RelationFilter<'_>,
         conn: &mut PgConnection,
     ) -> Result<Vec<RuleRow>, diesel::result::Error> {
         let schema = || cached_sql::<Text>(namespace_name!("pg_namespace"));
-        let query = pg_rewrite::table
+        pg_rewrite::table
             .inner_join(pg_class::table.on(pg_rewrite::ev_class.eq(pg_class::oid)))
             .inner_join(pg_namespace::table.on(pg_class::relnamespace.eq(pg_namespace::oid)))
             .filter(pg_rewrite::rulename.ne("_RETURN"))
             .filter(pg_class::relkind.eq_any(&["r", "v", "f", "p"]))
-            .filter(schema().eq_any(schemas))
+            .filter(filter.matches(schemas))
             .select((
                 pg_rewrite::oid,
                 pg_rewrite::rulename,
@@ -183,14 +183,8 @@ impl PgRuleEntry {
                 cached_sql::<Text>("pg_get_ruledef(pg_rewrite.oid)"),
                 cached_sql::<Array<Text>>(visible_source_names!(rule_dependencies!())),
                 cached_sql::<Array<Text>>(visible_source_schemas!(rule_dependencies!())),
-            ));
-        match filter {
-            RelationFilter::Tables(oids) => query
-                .filter(pg_class::relkind.eq("v").or(pg_class::oid.eq_any(oids)))
-                .load(conn),
-            RelationFilter::Only(oids) => query.filter(pg_class::oid.eq_any(oids)).load(conn),
-            RelationFilter::Every => query.load(conn),
-        }
+            ))
+            .load(conn)
     }
 
     /// Reads one rule row into an entry, parsing the definition it carries,

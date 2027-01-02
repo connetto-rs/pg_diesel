@@ -369,3 +369,115 @@ async fn unfiltered_readers_return_all_schema_metadata() {
         );
     }
 }
+
+/// Selects the facts about the plain or materialized view `view`.
+fn view_facts(facts: Facts, view: &str) -> Facts {
+    let prefixes = ["view", "materialized view"].map(|kind| format!("{kind} {view} / "));
+    let grant_target = format!(" on {view} to ");
+    let column_target = format!(" on {view}.");
+    let rule_target = format!(" on {view} / ");
+    facts
+        .into_iter()
+        .filter(|(key, _)| {
+            prefixes.iter().any(|prefix| key.starts_with(prefix))
+                || (key.starts_with("grant ")
+                    && (key.contains(&grant_target) || key.contains(&column_target)))
+                || (key.starts_with("rule ") && key.contains(&rule_target))
+        })
+        .collect()
+}
+
+/// The sorted qualified names of `views`.
+fn view_names<'view, V: ViewLike + 'view>(
+    views: impl Iterator<Item = &'view V>,
+) -> Vec<(String, String)> {
+    let mut names: Vec<(String, String)> = views
+        .map(|view| {
+            (
+                view.stored_view_schema().unwrap_or_default().into_owned(),
+                view.stored_view_name().into_owned(),
+            )
+        })
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// A selection loads the views its policies reach in a schema it does not
+/// select, through other views and through bound and written function
+/// bodies, with the facts a read of that schema gives them, and neither the
+/// other relations of that schema, the views `PostgreSQL` provides nor a
+/// temporary view of another session.
+#[tokio::test]
+async fn selected_tables_reach_views_of_other_schemas() {
+    for &major in COMPILED_MAJORS {
+        let docker = reference_docker(major, "view_reach").await.unwrap();
+        let mut connection: PgConnection = establish_connection(docker.port, "view_reach").unwrap();
+        connection
+            .batch_execute(include_str!("view_reach.sql"))
+            .unwrap();
+        let mut other_session: PgConnection =
+            establish_connection(docker.port, "view_reach").unwrap();
+        other_session
+            .batch_execute("CREATE TEMPORARY VIEW folded AS SELECT 1 AS note")
+            .unwrap();
+        let whole: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut connection)
+            .catalog("view_reach")
+            .schemas(["app", "reach"])
+            .try_into()
+            .unwrap();
+        let selected: PgDieselDatabase = PgDieselDatabaseBuilder::default()
+            .connection(&mut connection)
+            .catalog("view_reach")
+            .schema("app")
+            .tables([("app", "notes")])
+            .try_into()
+            .unwrap();
+
+        let reached = |name: &str| ("reach".to_owned(), name.to_owned());
+        assert_eq!(
+            view_names(selected.views()),
+            ["Written", "bound", "folded", "nested", "readable"].map(reached),
+            "PostgreSQL {major}"
+        );
+        assert_eq!(
+            view_names(selected.materialized_views()),
+            [reached("ranked")],
+            "PostgreSQL {major}"
+        );
+        assert_eq!(
+            selected
+                .tables()
+                .map(TableLike::table_name)
+                .collect::<Vec<_>>(),
+            ["notes"],
+            "PostgreSQL {major}"
+        );
+
+        let scope = Scope {
+            default_schema: "public".to_owned(),
+            schemas: vec!["app".to_owned(), "reach".to_owned()],
+            ignored_roles: vec![SUPERUSER.to_owned()],
+            extension_members: BTreeSet::new(),
+        };
+        let whole_facts = describe(&whole, &scope, &mut AlreadyStored).unwrap();
+        let selected_facts = describe(&selected, &scope, &mut AlreadyStored).unwrap();
+        for view in ["reach.readable", "reach.ranked"] {
+            let facts = view_facts(whole_facts.clone(), view);
+            assert!(!facts.is_empty(), "the whole read describes {view}");
+            assert_eq!(
+                view_facts(selected_facts.clone(), view),
+                facts,
+                "PostgreSQL {major} {view}"
+            );
+        }
+        let readable = view_facts(selected_facts, "reach.readable");
+        for kind in ["grant ", "rule ", "view reach.readable / trigger "] {
+            assert!(
+                readable.keys().any(|key| key.starts_with(kind)),
+                "PostgreSQL {major} loads a `{kind}` fact: {readable:#?}"
+            );
+        }
+    }
+}
