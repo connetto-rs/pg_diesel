@@ -414,7 +414,7 @@ async fn selected_tables_reach_views_of_other_schemas() {
         let docker = reference_docker(major, "view_reach").await.unwrap();
         let mut connection: PgConnection = establish_connection(docker.port, "view_reach").unwrap();
         connection
-            .batch_execute(include_str!("corpus/relations/view_reach.sql"))
+            .batch_execute(include_str!("view_reach.sql"))
             .unwrap();
         let mut other_session: PgConnection =
             establish_connection(docker.port, "view_reach").unwrap();
